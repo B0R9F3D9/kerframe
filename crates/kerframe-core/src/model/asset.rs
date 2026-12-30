@@ -10,7 +10,9 @@ use crate::ids::{AssetId, MediaBinId};
 use crate::time::{Rational, TimeUs};
 
 /// YUV matrix metadata of a source stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ColorMatrix {
     Bt709,
@@ -21,7 +23,9 @@ pub enum ColorMatrix {
 }
 
 /// YUV quantization range of a source stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ColorRange {
     Limited,
@@ -30,7 +34,9 @@ pub enum ColorRange {
     Unknown,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ColorPrimaries {
     Bt709,
@@ -41,7 +47,9 @@ pub enum ColorPrimaries {
     Unknown,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum TransferFunction {
     Bt709,
@@ -53,7 +61,9 @@ pub enum TransferFunction {
 }
 
 /// Color metadata preserved from probe / decode into the renderer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default,
+)]
 pub struct ColorMetadata {
     #[serde(default)]
     pub matrix: ColorMatrix,
@@ -164,7 +174,7 @@ impl<'de> Deserialize<'de> for PixelFormat {
 }
 
 /// Audio stream descriptor from probe metadata.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AudioStreamInfo {
     pub stream_index: u32,
     #[serde(default)]
@@ -178,7 +188,7 @@ pub struct AudioStreamInfo {
 }
 
 /// Probe results for an imported asset.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema, Default)]
 pub struct AssetMetadata {
     #[serde(default)]
     pub duration_us: TimeUs,
@@ -193,6 +203,7 @@ pub struct AssetMetadata {
     #[serde(default)]
     pub video_codec: Option<String>,
     #[serde(default)]
+    #[schemars(with = "String")]
     pub pixel_format: PixelFormat,
     #[serde(default)]
     pub color: ColorMetadata,
@@ -254,7 +265,7 @@ impl AssetMetadata {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AssetKind {
     Video,
@@ -277,7 +288,9 @@ impl AssetKind {
 }
 
 /// Runtime availability of an asset. Never serialized into `.kerframe.json`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum AssetStatus {
     Online,
@@ -286,7 +299,7 @@ pub enum AssetStatus {
 }
 
 /// Imported source media.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Asset {
     pub id: AssetId,
     pub kind: AssetKind,
@@ -350,7 +363,7 @@ impl Asset {
 }
 
 /// Folder in the Media Pool (`Project.bins`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MediaBin {
     pub id: MediaBinId,
     pub name: String,

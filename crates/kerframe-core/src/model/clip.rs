@@ -11,7 +11,7 @@ use crate::ids::{AssetId, ClipId, CompoundId, EffectId, LinkGroupId};
 use crate::time::{TimeUs, scale_time_us};
 
 /// Which edge of a clip `TrimClip` changes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TrimEdge {
     Start,
@@ -22,14 +22,16 @@ pub enum TrimEdge {
 pub const MAX_CLIP_SPEED: f64 = 1000.0;
 
 /// Word-level timing relative to the start of a text clip.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct WordTiming {
     pub text: String,
     pub start_us: TimeUs,
     pub end_us: TimeUs,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum TextAlign {
     Left,
@@ -38,7 +40,7 @@ pub enum TextAlign {
     Right,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TextStyle {
     #[serde(default)]
     pub font_family: Option<String>,
@@ -99,7 +101,7 @@ impl TextStyle {
 }
 
 /// Inline text content of a text clip (`asset_id == None`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TextClipData {
     #[serde(default)]
     pub text: String,
@@ -120,7 +122,9 @@ impl TextClipData {
 }
 
 /// Routes a clip's decoded audio to the stereo mixer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum AudioChannelMode {
     #[default]
@@ -131,7 +135,9 @@ pub enum AudioChannelMode {
 }
 
 /// Shape of the overlap between two touching audio clips.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum CrossfadeCurve {
     #[default]
@@ -141,7 +147,7 @@ pub enum CrossfadeCurve {
 }
 
 /// An outgoing transition to the next clip on the same audio track.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AudioCrossfade {
     pub next_clip_id: ClipId,
     pub duration_us: TimeUs,
@@ -179,7 +185,7 @@ fn is_default_micro_fade_us(value: &TimeUs) -> bool {
 }
 
 /// Per-clip audio parameters. Only relevant for clips on `Audio` tracks.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AudioParams {
     #[serde(default = "default_volume")]
     pub volume: Animated<f32>,
@@ -278,7 +284,7 @@ impl AudioParams {
 }
 
 /// What a clip contains. Serialized with an internal `kind` tag.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ClipContent {
     Media { asset_id: AssetId },
@@ -288,7 +294,7 @@ pub enum ClipContent {
 }
 
 /// One control point `(time_us, speed)` of a piecewise-linear speed curve.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SpeedPoint {
     #[serde(default)]
     pub time_us: TimeUs,
@@ -297,7 +303,7 @@ pub struct SpeedPoint {
 }
 
 /// Piecewise-linear speed function over clip-local timeline time.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SpeedCurve {
     #[serde(default = "default_speed_points")]
     pub points: Vec<SpeedPoint>,
@@ -484,7 +490,7 @@ fn floor_microseconds(value: f64) -> Option<TimeUs> {
     Some(value.floor() as TimeUs)
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TimeRemap {
     Constant {
@@ -603,7 +609,7 @@ impl TimeRemap {
 }
 
 /// A timeline clip with tagged content, time remapping and optional mask.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Clip {
     pub id: ClipId,
     pub content: ClipContent,

@@ -105,6 +105,15 @@ fn authorize(headers: &HeaderMap, port: u16, secret: &str) -> Result<(), StatusC
     Ok(())
 }
 
+pub(super) fn connection_builder() -> http1::Builder {
+    let mut builder = http1::Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(5));
+
+    builder
+}
+
 pub(super) async fn bind(
     port: u16,
     server: Server,
@@ -163,9 +172,7 @@ pub(super) async fn bind(
                     }
                 });
 
-                let _ = http1::Builder::new()
-                    .timer(TokioTimer::new())
-                    .header_read_timeout(Duration::from_secs(5))
+                let _ = connection_builder()
                     .serve_connection(TokioIo::new(stream), handler)
                     .await;
             }

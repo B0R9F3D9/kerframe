@@ -541,7 +541,7 @@ fn run_editor(
     let export_bridge = export_service.bridge();
     tracing::info!("export_service_ready");
 
-    let (supervisor, bridge) = mcp::spawn_mcp_supervisor();
+    let (supervisor, bridge) = mcp::spawn_mcp_supervisor(export_bridge.clone());
     let result = kerframe_ui::app::run_editor_with_diagnostics_and_export(
         options,
         Some(playback_factory),

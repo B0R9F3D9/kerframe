@@ -2002,6 +2002,7 @@ name = "kerframe-core"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "schemars",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -2036,6 +2037,7 @@ dependencies = [
  "kerframe-core",
  "rmcp",
  "rustix 1.1.6",
+ "schemars",
  "serde",
  "serde_json",
  "subtle",

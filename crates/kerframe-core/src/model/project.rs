@@ -16,7 +16,7 @@ use super::clip::Clip;
 use super::timeline::{CanvasSettings, ColorSpace, Marker, Timeline, Track, TrackKind};
 
 /// Project-wide metadata that never affects rendering.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ProjectMetadata {
     #[serde(default = "default_project_name")]
     pub name: String,

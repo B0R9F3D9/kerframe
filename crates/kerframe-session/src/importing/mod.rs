@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 
 use kerframe_core::settings::MatchFirstClipPolicy;
 use kerframe_core::{
-    Asset, AssetId, AssetKind, AssetMetadata, CanvasSettings, Clip, CoreError, EditCommand,
-    EditSource, MediaLayoutRequest, Project, ProjectEngine, TextClipData, TimeUs, Track, TrackId,
-    TrackKind, Transaction,
+    Asset, AssetId, AssetKind, AssetMetadata, AssetStatus, CanvasSettings, Clip, CoreError,
+    EditCommand, EditSource, MediaLayoutRequest, Project, ProjectEngine, TextClipData, TimeUs,
+    Track, TrackId, TrackKind, Transaction,
 };
 use kerframe_media::{ProbeResult, probe_file};
 
@@ -50,6 +50,20 @@ fn extension_lower(path: &Path) -> Option<String> {
         .map(str::to_ascii_lowercase)
 }
 
+fn timestamp_us(hours: i64, minutes: i64, seconds: i64, millis: i64) -> Option<TimeUs> {
+    if hours < 0
+        || !(0..60).contains(&minutes)
+        || !(0..60).contains(&seconds)
+        || !(0..1000).contains(&millis)
+    {
+        return None;
+    }
+
+    hours
+        .checked_mul(3_600_000_000)?
+        .checked_add((minutes * 60 + seconds) * 1_000_000 + millis * 1000)
+}
+
 fn parse_timestamp_srt(value: &str) -> Option<TimeUs> {
     let value = value.trim();
     let (clock, millis) = value.split_once(',').or_else(|| value.split_once('.'))?;
@@ -61,10 +75,7 @@ fn parse_timestamp_srt(value: &str) -> Option<TimeUs> {
         return None;
     }
     let millis_value = format!("{:0<3}", millis.trim()).parse::<i64>().ok()?;
-    if hours < 0 || minutes < 0 || seconds < 0 || millis_value < 0 {
-        return None;
-    }
-    Some((((hours * 60 + minutes) * 60 + seconds) * 1000 + millis_value) * 1000)
+    timestamp_us(hours, minutes, seconds, millis_value)
 }
 
 fn parse_timestamp_ass(value: &str) -> Option<TimeUs> {
@@ -87,7 +98,7 @@ fn parse_timestamp_ass(value: &str) -> Option<TimeUs> {
     } else {
         fraction.parse::<i64>().ok()?
     };
-    Some((((hours * 60 + minutes) * 60 + seconds) * 1000 + centis) * 1000)
+    timestamp_us(hours, minutes, seconds, centis)
 }
 
 /// Parses SubRip (`.srt`) cues into timeline intervals.
@@ -261,48 +272,89 @@ fn relative_to_dir(path: &Path, directory: &Path) -> String {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum ImportError {
+    #[error("{0}")]
+    Validation(String),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Media(#[from] kerframe_media::MediaError),
+}
+
 pub fn prepare_import(path: &Path, project_dir: Option<&Path>) -> Result<PreparedImport, String> {
+    prepare_file(path, project_dir, None).map_err(|error| error.to_string())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ImportType {
+    Asset,
+    Subtitles,
+}
+
+pub fn prepare_file(
+    path: &Path,
+    project_dir: Option<&Path>,
+    expected: Option<ImportType>,
+) -> Result<PreparedImport, ImportError> {
     let extension = extension_lower(path).unwrap_or_default();
+    let subtitles = matches!(extension.as_str(), "srt" | "ssa" | "ass" | "json");
+    if expected.is_some_and(|kind| (kind == ImportType::Subtitles) != subtitles) {
+        return Err(ImportError::Validation(
+            "unexpected file type for import".into(),
+        ));
+    }
+
     let absolute = absolute_normalized(path);
+    if subtitles {
+        let content = std::fs::read_to_string(path)?;
+        let cues = match extension.as_str() {
+            "srt" => parse_srt(&content).map_err(ImportError::Validation)?,
+            "ass" | "ssa" => parse_ass(&content).map_err(ImportError::Validation)?,
+            _ => {
+                let cues: Vec<SubtitleCue> = serde_json::from_str(&content)
+                    .map_err(|error| ImportError::Validation(error.to_string()))?;
+                if cues.is_empty()
+                    || cues.iter().any(|cue| {
+                        cue.start_us < 0 || cue.end_us <= cue.start_us || cue.text.trim().is_empty()
+                    })
+                {
+                    return Err(ImportError::Validation("invalid JSON subtitle cues".into()));
+                }
+                cues
+            }
+        };
+
+        return Ok(PreparedImport::Subtitles {
+            path: absolute,
+            cues,
+        });
+    }
+
     let fallback_absolute_path = absolute.to_string_lossy().into_owned();
     let base_dir = project_dir
         .map(Path::to_path_buf)
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
-    match extension.as_str() {
-        "srt" => {
-            let content = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
-            Ok(PreparedImport::Subtitles {
-                path: absolute,
-                cues: parse_srt(&content)?,
-            })
-        }
-        "ass" | "ssa" => {
-            let content = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
-            Ok(PreparedImport::Subtitles {
-                path: absolute,
-                cues: parse_ass(&content)?,
-            })
-        }
-        "cube" => {
-            validate_cube(path)?;
-            Ok(PreparedImport::Lut {
-                relative_path: relative_to_dir(&absolute, &base_dir),
-                fallback_absolute_path,
-                path: absolute,
-            })
-        }
-        _ => {
-            let probe: ProbeResult = probe_file(path).map_err(|error| error.to_string())?;
-            Ok(PreparedImport::Media {
-                relative_path: relative_to_dir(&absolute, &base_dir),
-                fallback_absolute_path,
-                path: absolute,
-                kind: probe.kind,
-                metadata: probe.metadata,
-            })
-        }
+    let relative_path = relative_to_dir(&absolute, &base_dir);
+
+    if extension == "cube" {
+        validate_cube(path).map_err(ImportError::Validation)?;
+        return Ok(PreparedImport::Lut {
+            relative_path,
+            fallback_absolute_path,
+            path: absolute,
+        });
     }
+
+    let probe: ProbeResult = probe_file(path)?;
+    Ok(PreparedImport::Media {
+        relative_path,
+        fallback_absolute_path,
+        path: absolute,
+        kind: probe.kind,
+        metadata: probe.metadata,
+    })
 }
 
 fn asset_base_name(path: &Path) -> String {
@@ -449,30 +501,8 @@ fn plan_subtitles_import(
             track.kind == TrackKind::OverlayText && !track.locked && track.clips.is_empty()
         })
         .map(|track| track.id.clone());
-    let mut commands = Vec::new();
-    let track_id = if let Some(id) = existing_empty_track {
-        id
-    } else {
-        let id = context.engine.fresh_track_id("track_subtitles");
-        commands.push(EditCommand::AddTrack {
-            track: Track::new(id.clone(), TrackKind::OverlayText, "Subtitles"),
-        });
-        id
-    };
-    let mut clips = Vec::with_capacity(cues.len());
-    for (index, cue) in cues.into_iter().enumerate() {
-        let duration = cue.end_us.saturating_sub(cue.start_us).max(1);
-        let id = context
-            .engine
-            .fresh_clip_id(&format!("subtitle_{}", index + 1));
-        clips.push(Clip::new_text(
-            id,
-            TextClipData::plain(cue.text),
-            cue.start_us,
-            duration,
-        ));
-    }
-    commands.push(EditCommand::ImportSubtitles { track_id, clips });
+    let commands = subtitle_commands(context.engine, cues, existing_empty_track);
+
     Ok(ImportPlan {
         transaction: Some(Transaction::new(
             "Import subtitles",
@@ -483,6 +513,85 @@ fn plan_subtitles_import(
         message: format!("Imported subtitles from {}", path.display()),
         match_canvas: None,
     })
+}
+
+fn subtitle_commands(
+    engine: &ProjectEngine,
+    cues: Vec<SubtitleCue>,
+    target: Option<TrackId>,
+) -> Vec<EditCommand> {
+    let mut commands = Vec::new();
+    let track_id = if let Some(id) = target {
+        id
+    } else {
+        let id = engine.fresh_track_id("track_subtitles");
+        commands.push(EditCommand::AddTrack {
+            track: Track::new(id.clone(), TrackKind::OverlayText, "Subtitles"),
+        });
+        id
+    };
+    let mut clips = Vec::with_capacity(cues.len());
+    for (index, cue) in cues.into_iter().enumerate() {
+        let duration = cue.end_us.saturating_sub(cue.start_us).max(1);
+        let id = engine.fresh_clip_id(&format!("subtitle_{}", index + 1));
+        clips.push(Clip::new_text(
+            id,
+            TextClipData::plain(cue.text),
+            cue.start_us,
+            duration,
+        ));
+    }
+    commands.push(EditCommand::ImportSubtitles { track_id, clips });
+
+    commands
+}
+
+pub fn agent_import_transaction(
+    engine: &ProjectEngine,
+    prepared: PreparedImport,
+    target: Option<TrackId>,
+) -> Result<Transaction, CoreError> {
+    let mut asset = match prepared {
+        PreparedImport::Subtitles { cues, .. } => {
+            let commands = subtitle_commands(engine, cues, target);
+            return Ok(Transaction::new(
+                "import_subtitles",
+                EditSource::Agent,
+                commands,
+            ));
+        }
+        PreparedImport::Media {
+            path,
+            kind,
+            metadata,
+            relative_path,
+            fallback_absolute_path,
+        } => {
+            let id = engine.fresh_asset_id(&asset_base_name(&path));
+            Asset::new(id, kind, relative_path, fallback_absolute_path, metadata)
+        }
+        PreparedImport::Lut {
+            path,
+            relative_path,
+            fallback_absolute_path,
+        } => {
+            let id = engine.fresh_asset_id(&format!("lut_{}", asset_base_name(&path)));
+            Asset::new(
+                id,
+                AssetKind::Lut,
+                relative_path,
+                fallback_absolute_path,
+                AssetMetadata::default(),
+            )
+        }
+    };
+    asset.status = AssetStatus::Online;
+
+    Ok(Transaction::new(
+        "import_asset",
+        EditSource::Agent,
+        vec![EditCommand::AddAsset { asset }],
+    ))
 }
 
 fn plan_media_import(
@@ -590,7 +699,7 @@ fn resolve_import_media_asset(
         if existing.metadata != request.metadata
             || existing.relative_path != relative_path
             || existing.fallback_absolute_path != fallback_absolute_path
-            || existing.status != kerframe_core::AssetStatus::Online
+            || existing.status != AssetStatus::Online
         {
             commands.push(EditCommand::RelinkAsset {
                 asset_id: existing.id.clone(),
@@ -608,7 +717,7 @@ fn resolve_import_media_asset(
             kind: request.kind,
             relative_path: request.relative_path.clone(),
             fallback_absolute_path: request.fallback_absolute_path.clone(),
-            status: kerframe_core::AssetStatus::Online,
+            status: AssetStatus::Online,
             metadata: request.metadata.clone(),
         },
     });

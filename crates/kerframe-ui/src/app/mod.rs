@@ -289,15 +289,11 @@ pub struct App {
 
 impl App {
     pub(crate) fn configure_export_bridge(&mut self) {
-        let Some(tx) = self
-            .export_bridge
-            .as_ref()
-            .map(|bridge| bridge.command_tx.clone())
-        else {
+        let Some(bridge) = self.export_bridge.clone() else {
             return;
         };
         self.hud.jobs.on_cancel_export(move |command| {
-            let _ = tx.try_send(command);
+            let _ = bridge.try_submit(command);
         });
         self.publish_export_snapshot();
     }

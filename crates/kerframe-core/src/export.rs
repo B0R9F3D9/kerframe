@@ -25,7 +25,9 @@ const MIN_TARGET_VIDEO_BITRATE_KBPS: u32 = 100;
 const MAX_DTO_QP: u32 = 63;
 
 /// Container (muxer) family for an export.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ExportContainer {
     #[default]
@@ -121,7 +123,9 @@ fn canonical_video_codec(codec: &str) -> Option<&'static str> {
 }
 
 /// Output pixel format for YUV420 exports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ExportPixelFormat {
     Nv12,
@@ -151,7 +155,9 @@ impl ExportPixelFormat {
 }
 
 /// Hardware/archival speed-vs-quality preset for encoders (e.g. NVENC split defaults).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum EncoderSpeed {
     #[default]
@@ -160,7 +166,7 @@ pub enum EncoderSpeed {
 }
 
 /// Audio encoder family used when muxing audio into the export container.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AudioCodec {
     Aac,
@@ -198,7 +204,7 @@ pub enum RateControlKind {
 }
 
 /// Rate-control mode of the video encoder.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum RateControl {
     Cbr {
@@ -281,7 +287,7 @@ impl Default for RateControl {
 }
 
 /// Explicit encoder selection policy.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum EncoderSelection {
     #[default]
@@ -290,7 +296,9 @@ pub enum EncoderSelection {
 }
 
 /// Scaling quality used by export pipelines (`render_frame` always uses `HighQuality`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ResampleQuality {
     #[default]
@@ -299,7 +307,9 @@ pub enum ResampleQuality {
 }
 
 /// Keyframe interval override.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyframeInterval {
     #[default]
@@ -324,7 +334,7 @@ fn default_target_lufs() -> Option<f32> {
 }
 
 /// Named built-in export preset with target-size bitrate calculation (`CORE_SCHEMA.md` 3.7).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ExportPreset {
     YouTube1080p60,
@@ -425,7 +435,7 @@ impl ExportPreset {
 }
 
 /// Full export configuration shared by UI, CLI, render and MCP (`CORE_SCHEMA.md` 3.7.1).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct ExportConfig {
     pub output_path: String,

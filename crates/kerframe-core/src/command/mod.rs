@@ -57,7 +57,7 @@ impl Transaction {
 }
 
 /// Typed identifier of an animatable clip property.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "property", rename_all = "snake_case")]
 pub enum AnimatedProperty {
     TransformPosition,
@@ -75,7 +75,7 @@ pub enum AnimatedProperty {
 }
 
 /// Strictly typed property change used by `SetProperty` (no string paths).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "property", rename_all = "snake_case")]
 pub enum PropertyChange {
     ClipEnabled {
@@ -297,7 +297,7 @@ impl PropertyChange {
 }
 
 /// Serializable public edit intent (used by UI, MCP `apply_edits` and JSON logs).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum EditCommand {
     AddAsset {

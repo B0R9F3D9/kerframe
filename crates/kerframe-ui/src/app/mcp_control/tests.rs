@@ -15,11 +15,12 @@ use iced::{
     advanced::subscription::into_recipes,
     futures::{StreamExt, stream},
 };
-use kerframe_core::ProjectEvent;
 use kerframe_core::{
     ApplyOutcome, ClipId, EditCommand, EditSource, Track, TrackId, TrackKind, Transaction,
 };
+use kerframe_core::{AssetKind, AssetMetadata, CoreError, ProjectEvent};
 use kerframe_render::PreviewOverride;
+use kerframe_session::importing::{PreparedImport, SubtitleCue, prepare_import};
 use std::sync::Arc;
 use tokio::sync::oneshot;
 use tokio::sync::{mpsc, watch};
@@ -114,6 +115,7 @@ fn mcp_edits_share_history_and_respect_transient_gestures() -> Result<(), Box<dy
     let undone = request(&mut app, |reply| Request::Undo { reply })??;
     assert_eq!(undone.revision, revision + 2);
     assert_eq!(app.snapshot().project(), initial.project());
+    retry_imports(&mut app)?;
 
     Ok(())
 }
@@ -192,6 +194,24 @@ fn assert_read_only(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     let apply = request(app, edit(revision))?;
     let undo = request(app, |reply| Request::Undo { reply })?;
 
+    let preflight = request(app, |reply| Request::BeginImport { reply })?;
+
+    assert!(
+        matches!(preflight,Err(UiControlError::BusyInteractiveEdit { revision: busy }) if busy == revision)
+    );
+    for prepared in imports() {
+        let import = request(app, |reply| Request::Import {
+            base: Arc::clone(&initial),
+            prepared: Box::new(prepared),
+            track_id: None,
+            reply,
+        })?;
+
+        assert!(
+            matches!(import,Err(UiControlError::BusyInteractiveEdit { revision: busy }) if busy == revision)
+        );
+    }
+
     for result in [apply, undo] {
         assert!(
             matches!(result,Err(UiControlError::BusyInteractiveEdit{revision:busy}) if busy==revision)
@@ -214,6 +234,7 @@ fn pending_recovery_preserves_snapshot_and_rejects_mutations()
 
     assert_read_only(&mut app)?;
     app.recovery_prompt = None;
+    retry_imports(&mut app)?;
     let revision = app.snapshot().revision();
     request(&mut app, edit(revision))??;
 
@@ -302,5 +323,170 @@ fn port_changes_only_on_current_draft_commit() -> Result<(), Box<dyn std::error:
     let _ = app.update(Message::Settings(Settings::Close));
 
     assert_eq!(app.settings.mcp.loopback_port, 9434);
+    Ok(())
+}
+
+fn imports() -> [PreparedImport; 2] {
+    [
+        PreparedImport::Media {
+            path: "still.png".into(),
+            kind: AssetKind::Image,
+            metadata: AssetMetadata {
+                width: 128,
+                height: 128,
+                ..Default::default()
+            },
+            relative_path: "still.png".into(),
+            fallback_absolute_path: "/still.png".into(),
+        },
+        PreparedImport::Subtitles {
+            path: "title.srt".into(),
+            cues: vec![SubtitleCue {
+                start_us: 0,
+                end_us: 500_000,
+                text: "Title".into(),
+            }],
+        },
+    ]
+}
+
+fn retry_imports(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
+    let exports = kerframe_session::ExportService::new();
+    let bridge = exports.bridge();
+    app.attach_export_bridge_for_test(bridge.clone());
+
+    for prepared in imports() {
+        let (base, _) = request(app, |reply| Request::BeginImport { reply })??;
+        let result = request(app, |reply| Request::Import {
+            base: Arc::clone(&base),
+            prepared: Box::new(prepared),
+            track_id: None,
+            reply,
+        })??;
+
+        assert!(matches!(
+            result.event,
+            ProjectEvent::TransactionApplied {
+                source: EditSource::Agent,
+                ..
+            }
+        ));
+        assert_eq!(result.revision, base.revision() + 1);
+        assert!(Arc::ptr_eq(
+            &bridge.current_snapshot()?.project,
+            &result.snapshot
+        ));
+        assert!(
+            result.snapshot.assets.len() == base.assets.len() + 1
+                || result.snapshot.timeline.tracks.len() == base.timeline.tracks.len() + 1
+        );
+
+        request(app, |reply| Request::Undo { reply })??;
+        assert_eq!(app.snapshot().project(), base.project());
+        assert!(Arc::ptr_eq(
+            &bridge.current_snapshot()?.project,
+            &app.snapshot()
+        ));
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn competing_revisions_and_atomic_failure_share_the_editor_queue()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut app = test_app_with_project(move_test_project())?;
+    let initial = app.snapshot();
+    let revision = initial.revision();
+    let (a, first) = oneshot::channel();
+    let (b, second) = oneshot::channel();
+    let (control, mut requests) = mpsc::channel(2);
+
+    let (one, two) = tokio::join!(
+        control.send(edit(revision)(a)),
+        control.send(edit(revision)(b))
+    );
+    one?;
+    two?;
+    for _ in 0..2 {
+        app.mcp_event(UiEvent::Request(requests.try_recv()?));
+    }
+
+    let results = [first.await?, second.await?];
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    assert!(results.iter().any(|r| matches!(r, Err(UiControlError::RevisionMismatch { expected, actual }) if *expected == revision && *actual == revision + 1)));
+
+    let committed = app.snapshot();
+    let failed = request(&mut app, |reply| Request::ApplyTransaction {
+        tx: Transaction::new(
+            "batch",
+            EditSource::Agent,
+            vec![
+                EditCommand::SetWorkArea {
+                    range: Some((0, 1000)),
+                },
+                EditCommand::RemoveTrack {
+                    track_id: "missing".into(),
+                },
+            ],
+        ),
+        expected_revision: Some(committed.revision()),
+        reply,
+    })?;
+
+    assert!(matches!(failed, Err(UiControlError::Core(_))));
+    assert!(Arc::ptr_eq(&committed, &app.snapshot()));
+    request(&mut app, |reply| Request::Undo { reply })??;
+    assert_eq!(app.snapshot().project(), initial.project());
+    assert!(matches!(
+        request(&mut app, |reply| Request::Undo { reply })?,
+        Err(UiControlError::Core(CoreError::NothingToUndo))
+    ));
+    Ok(())
+}
+
+#[test]
+fn json_cues_use_requested_overlay_and_reject_incompatible_tracks()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut app = test_app_with_project(move_test_project())?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("captions.json");
+    std::fs::write(&path, r#"[{"start_us":100,"end_us":900,"text":"First"}]"#)?;
+    let prepared = prepare_import(&path, None)?;
+    let initial = app.snapshot();
+
+    let imported = request(&mut app, |reply| Request::Import {
+        base: Arc::clone(&initial),
+        prepared: Box::new(prepared.clone()),
+        track_id: Some("t2".into()),
+        reply,
+    })??;
+
+    assert_eq!(
+        imported.snapshot.timeline.tracks.len(),
+        initial.timeline.tracks.len()
+    );
+    assert_eq!(
+        imported
+            .snapshot
+            .find_track(&"t2".into())
+            .ok_or("missing t2")?
+            .1
+            .clips
+            .len(),
+        1
+    );
+
+    request(&mut app, edit(imported.revision))??;
+    let base = app.snapshot();
+    let rejected = request(&mut app, |reply| Request::Import {
+        base: Arc::clone(&base),
+        prepared: Box::new(prepared),
+        track_id: Some("mcp".into()),
+        reply,
+    })?;
+
+    assert!(matches!(rejected, Err(UiControlError::Core(_))));
+    assert!(Arc::ptr_eq(&app.snapshot(), &base));
     Ok(())
 }

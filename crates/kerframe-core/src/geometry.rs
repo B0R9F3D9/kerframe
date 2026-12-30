@@ -20,7 +20,7 @@ use crate::error::CoreError;
 use crate::time::TimeUs;
 
 /// A 2D vector in normalized canvas coordinates (`+x` right, `+y` down).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, schemars::JsonSchema, Default)]
 pub struct Vec2 {
     pub x: f32,
     pub y: f32,
@@ -39,7 +39,7 @@ impl Vec2 {
 }
 
 /// Straight-alpha RGBA color with components in `[0.0; 1.0]`.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Rgba {
     pub r: f32,
     pub g: f32,
@@ -102,7 +102,7 @@ impl Animatable for Vec2 {
 }
 
 /// Typed animated value used by the generic `AddKeyframe` command.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum AnimatedValue {
     Float(f32),
@@ -134,7 +134,7 @@ impl AnimatedValue {
 }
 
 /// Normalized crop fractions of the untransformed logical layer.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, schemars::JsonSchema, Default)]
 pub struct Crop {
     #[serde(default)]
     pub left: f32,
@@ -176,7 +176,9 @@ impl Crop {
 }
 
 /// Layer blending mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum BlendMode {
     #[default]
@@ -187,7 +189,7 @@ pub enum BlendMode {
 }
 
 /// Parameters of the Layer Uber-Shader that are not part of `Transform`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct LayerParams {
     /// Corner radius as a fraction of the min layer dimension in `[0.0; 0.5]`.
     #[serde(default = "default_zero_animated")]
@@ -214,7 +216,7 @@ impl Default for LayerParams {
 }
 
 /// Animatable layer parameters.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LayerParam {
     CornerRadius,
@@ -270,7 +272,9 @@ pub struct SampledLayerParams {
 }
 
 /// How the logical source layer is fitted into the logical canvas.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum FitMode {
     /// Fit the whole source inside the canvas without distortion (letterbox/pillarbox).
@@ -281,7 +285,7 @@ pub enum FitMode {
 }
 
 /// Animated transform of a clip. `rotation` is in degrees clockwise.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Transform {
     #[serde(default = "default_position")]
     pub position: Animated<Vec2>,
@@ -425,7 +429,9 @@ pub(crate) fn finite_in_range(value: f32, min: f32, max: f32, name: &str) -> Res
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum MaskKind {
     #[default]
@@ -449,7 +455,7 @@ fn default_mask_feather() -> Animated<f32> {
     Animated::Static(0.0)
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Mask {
     #[serde(default)]
     pub kind: MaskKind,

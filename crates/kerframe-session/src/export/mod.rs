@@ -8,7 +8,7 @@ mod service;
 
 pub use audio::start_export_audio;
 pub use audio_source::AudioSampleSource;
-pub use bridge::{ExportBridge, ExportProjectSnapshot};
+pub use bridge::{ExportBridge, ExportProjectSnapshot, ExportRequest, ExportRequestError};
 pub use native::{
     CodecFamily, ExportFrameSample, ExportOptions, ExportPlan, ExportReport, ExportTimings,
     available_encoders, export_audio_only, export_range_us, export_video, export_video_prefetched,

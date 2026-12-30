@@ -399,6 +399,22 @@ impl AudioConformCache {
             .join(format!("{hash:016x}-s{stream}.conform"))
     }
 
+    pub fn cached_peaks(
+        &self,
+        asset: &Asset,
+        project_dir: Option<&Path>,
+        stream: u32,
+        step_ms: u32,
+        select: impl FnOnce(TimeUs) -> (u16, std::ops::Range<TimeUs>),
+    ) -> Result<Option<AudioPeaks>, MediaError> {
+        let source = source_path(asset, project_dir)?;
+        let path = peaks_cache_path_in_cache_dir(&self.root.join("peaks"), &source, stream);
+
+        Ok(super::peaks::cached_waveform(
+            &path, &source, &asset.id, step_ms, select,
+        ))
+    }
+
     /// No decoder is opened for a cache hit.
     pub fn open(
         &self,

@@ -29,7 +29,7 @@ use visibility::filmstrip_slot_plans;
 use visibility::visible_timeline_clips;
 
 /// Base `.peaks` resolution requested by the timeline.
-pub const TIMELINE_PEAK_STEP_MS: u32 = 10;
+pub use kerframe_session::control::audio::PEAK_STEP_MS as TIMELINE_PEAK_STEP_MS;
 const MAX_PENDING_PEAKS: usize = 8;
 const MAX_PENDING_THUMBNAILS: usize = 4;
 const MAX_THUMBNAIL_TARGETS_PER_BATCH: usize = 32;

@@ -1,0 +1,115 @@
+use std::path::Path;
+
+use kerframe_core::AssetId;
+use kerframe_media::{AudioConformCache, asset_from_probe, probe_file};
+use kerframe_session::control::audio::AudioAnalysis;
+
+#[test]
+fn cold_waveform_prepares_conform_and_selects_range_mipmaps()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../kerframe-cli/tests/fixtures/offline-tones.mp4");
+    let asset = asset_from_probe(
+        AssetId::from("tones"),
+        &path,
+        dir.path(),
+        &probe_file(&path)?,
+    );
+    let audio = AudioAnalysis {
+        asset: &asset,
+        project_dir: None,
+        cache: AudioConformCache::new(dir.path()),
+    };
+
+    assert!(audio.cache.open(&asset, None, 0)?.is_none());
+    let full = audio.peaks(None, None, None, None)?;
+    let range = audio.peaks(Some(15_000), Some(215_000), Some(30), Some(4))?;
+    let single = audio.peaks(None, None, None, Some(1))?;
+
+    assert!(audio.cache.open(&asset, None, 0)?.is_some());
+    assert!(full.duration_us >= 5_000_000);
+    assert!((500..=1000).contains(&full.peaks.len()));
+    assert_eq!(full.step_ms, 10);
+    assert_eq!(range.duration_us, 200_000);
+    assert_eq!(range.step_ms, 80);
+    assert_eq!(range.peaks.len(), 3);
+    assert_eq!(single.peaks.len(), 1);
+    assert_eq!(
+        single.peaks[0].max,
+        full.peaks.iter().map(|p| p.max).fold(0., f32::max)
+    );
+    assert!(
+        audio
+            .peaks(Some(100), Some(100), None, None)?
+            .peaks
+            .is_empty()
+    );
+    assert!(audio.peaks(None, None, Some(0), None).is_err());
+    assert!(audio.peaks(None, None, None, Some(0)).is_err());
+    assert!(audio.peaks(None, None, None, Some(10_001)).is_err());
+    assert!(audio.peaks(Some(200), Some(100), None, None).is_err());
+    assert!(audio.detect_silences(Some(10), None, None, None).is_err());
+
+    let quiet = audio.detect_silences(Some(1), Some(0.), None, None)?;
+    assert!(audio.cache.open(&asset, None, 1)?.is_some());
+    assert_eq!(quiet.len(), 1);
+    assert_eq!(quiet[0].0, 100_000);
+    assert!(quiet[0].1 > 2_500_000);
+    Ok(())
+}
+
+fn silent_wav(path: &Path, seconds: u32, channels: u16) -> std::io::Result<()> {
+    let stride = channels * 2;
+    let rate = 8000_u32;
+    let bytes = rate * u32::from(stride);
+    let len = seconds * bytes;
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((36 + len).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16_u32.to_le_bytes());
+    wav.extend(1_u16.to_le_bytes());
+    wav.extend(channels.to_le_bytes());
+    wav.extend(rate.to_le_bytes());
+    wav.extend(bytes.to_le_bytes());
+    wav.extend(stride.to_le_bytes());
+    wav.extend(16_u16.to_le_bytes());
+    wav.extend(b"data");
+    wav.extend(len.to_le_bytes());
+    wav.resize(44 + len as usize, 0);
+
+    std::fs::write(path, wav)
+}
+
+#[test]
+fn cold_long_and_multichannel_streams_have_peaks_without_eager_conform()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (seconds, channels) in [(901, 1), (101, 6)] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("silence.wav");
+        silent_wav(&path, seconds, channels)?;
+        let asset = asset_from_probe("silence".into(), &path, dir.path(), &probe_file(&path)?);
+        let audio = AudioAnalysis {
+            asset: &asset,
+            project_dir: Some(dir.path()),
+            cache: AudioConformCache::new(dir.path()),
+        };
+
+        let one = audio.peaks(Some(15_000), Some(25_000), None, Some(1))?;
+        let many = audio.peaks(Some(5_000), Some(100_005_000), None, Some(10_000))?;
+        let default = audio.peaks(None, None, None, None)?;
+
+        assert_eq!(one.peaks.len(), 1);
+        assert_eq!(one.step_ms, 40);
+        assert_eq!(many.step_ms, 20);
+        assert_eq!(many.peaks.len(), 5001);
+        assert!((1..=1000).contains(&default.peaks.len()));
+        assert!(audio.cache.open(&asset, Some(dir.path()), 0)?.is_none());
+        assert_eq!(
+            audio.detect_silences(None, None, None, None)?,
+            [(100_000, i64::from(seconds) * 1_000_000 - 100_000)]
+        );
+    }
+
+    Ok(())
+}

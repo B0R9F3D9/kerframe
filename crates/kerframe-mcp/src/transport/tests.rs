@@ -1,8 +1,20 @@
 use super::*;
 use crate::{HostProjectSnapshot, McpError};
-use kerframe_core::{ApplyOutcome, Transaction};
+use crate::{PeaksRequest, SilenceRequest};
+use http_body_util::Empty;
+use hyper::{Response, service::service_fn};
+use hyper_util::rt::TokioIo;
+use kerframe_core::export::{EncoderInfo, ExportConfig, ExportStatus};
+use kerframe_core::frames::AudioPeaks;
+use kerframe_core::{
+    ApplyOutcome, Asset, AssetKind, AssetMetadata, Clip, EditCommand, EditSource, Project,
+    ProjectEngine, TextClipData, TimeUs, Track, TrackId, TrackKind, Transaction,
+};
+use serde_json::{Value, json};
 #[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::PathBuf;
+use std::time::Duration;
 #[cfg(windows)]
 use tokio::net::windows::named_pipe::ClientOptions;
 #[cfg(unix)]
@@ -15,32 +27,277 @@ use tokio::{
 
 const INIT: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#;
 
-struct Host;
+struct Host(tokio::sync::Mutex<ProjectEngine>);
 
 #[async_trait::async_trait]
 impl McpHost for Host {
     async fn project_snapshot(&self) -> Result<HostProjectSnapshot, McpError> {
-        Err(McpError::Unsupported("test".into()))
+        Ok(HostProjectSnapshot {
+            snapshot: self.0.lock().await.snapshot(),
+            project_dir: None,
+        })
     }
 
     async fn apply_transaction(
         &self,
-        _: Transaction,
-        _: Option<u64>,
+        tx: Transaction,
+        expected_revision: Option<u64>,
     ) -> Result<ApplyOutcome, McpError> {
-        Err(McpError::Unsupported("test".into()))
+        let mut engine = self.0.lock().await;
+        if let Some(expected) = expected_revision
+            && engine.revision() != expected
+        {
+            return Err(McpError::RevisionMismatch {
+                expected,
+                actual: engine.revision(),
+            });
+        }
+
+        engine
+            .apply(tx)
+            .map_err(|error| McpError::Validation(error.to_string()))
     }
 
     async fn undo(&self) -> Result<ApplyOutcome, McpError> {
-        Err(McpError::Unsupported("test".into()))
+        self.0
+            .lock()
+            .await
+            .undo()
+            .map_err(|error| McpError::NotFound(error.to_string()))
+    }
+
+    async fn import_asset(&self, path: PathBuf) -> Result<ApplyOutcome, McpError> {
+        let asset = Asset::new(
+            "source".into(),
+            AssetKind::Video,
+            path.to_string_lossy(),
+            "",
+            AssetMetadata {
+                width: 128,
+                height: 128,
+                duration_us: 500_000,
+                is_vfr: true,
+                ..Default::default()
+            },
+        );
+
+        self.apply_transaction(
+            Transaction::new(
+                "import_asset",
+                EditSource::Agent,
+                vec![EditCommand::AddAsset { asset }],
+            ),
+            None,
+        )
+        .await
+    }
+
+    async fn import_subtitles(
+        &self,
+        _: PathBuf,
+        target: Option<TrackId>,
+    ) -> Result<ApplyOutcome, McpError> {
+        let track_id = target.unwrap_or_else(|| "titles".into());
+        let track = Track::new(track_id.clone(), TrackKind::OverlayText, "Subtitles");
+        let clip = Clip::new_text("title".into(), TextClipData::plain("Title"), 0, 1000);
+
+        self.apply_transaction(
+            Transaction::new(
+                "import_subtitles",
+                EditSource::Agent,
+                vec![
+                    EditCommand::AddTrack { track },
+                    EditCommand::ImportSubtitles {
+                        track_id,
+                        clips: vec![clip],
+                    },
+                ],
+            ),
+            None,
+        )
+        .await
+    }
+
+    async fn audio_peaks(&self, request: PeaksRequest) -> Result<AudioPeaks, McpError> {
+        Ok(AudioPeaks {
+            asset_id: request.asset_id,
+            step_ms: request.step_ms.unwrap_or(10),
+            duration_us: 0,
+            peaks: vec![],
+        })
+    }
+
+    async fn detect_silences(&self, _: SilenceRequest) -> Result<Vec<(TimeUs, TimeUs)>, McpError> {
+        Ok(vec![(1000, 4000)])
+    }
+
+    async fn encoders(&self) -> Result<Vec<EncoderInfo>, McpError> {
+        Ok(vec![])
+    }
+
+    async fn start_export(&self, config: ExportConfig) -> Result<String, McpError> {
+        assert!(config.smart_cut);
+        assert!(config.range.is_none());
+        Ok("job".into())
+    }
+
+    async fn export_status(&self, _: Option<String>) -> Result<ExportStatus, McpError> {
+        Err(McpError::NotFound("export".into()))
+    }
+
+    async fn cancel_export(&self, _: Option<String>) -> Result<ExportStatus, McpError> {
+        Err(McpError::NotFound("export".into()))
     }
 }
 
 fn server() -> Server {
+    let engine = ProjectEngine::new(Project::new(Default::default())).unwrap();
+
     Server {
-        host: Arc::new(Host),
+        host: Arc::new(Host(tokio::sync::Mutex::new(engine))),
         log: mpsc::channel(1).0,
     }
+}
+
+async fn rpc(
+    client: &mut BufReader<tokio::io::DuplexStream>,
+    request: &Value,
+) -> io::Result<Value> {
+    client.write_all(format!("{request}\n").as_bytes()).await?;
+    let mut line = String::new();
+    client.read_line(&mut line).await?;
+
+    Ok(serde_json::from_str(&line)?)
+}
+
+fn call(name: &str, arguments: Value) -> Value {
+    let mut request = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":name}});
+    request["params"]["arguments"] = arguments;
+    request
+}
+
+#[tokio::test]
+async fn ipc_tools_publish_typed_schemas_and_share_one_history() -> io::Result<()> {
+    let (stream, peer) = tokio::io::duplex(8192);
+    let task = tokio::spawn(ipc(peer, server(), CancellationToken::new()));
+    let mut client = BufReader::new(stream);
+    rpc(&mut client, &serde_json::from_str(INIT)?).await?;
+    client
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        .await?;
+
+    let list = rpc(
+        &mut client,
+        &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+    )
+    .await?;
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 12);
+    let schema = |name| &tools.iter().find(|t| t["name"] == name).unwrap()["inputSchema"];
+    let defs = &schema("apply_edits")["$defs"];
+    assert!(defs["EditCommand"]["oneOf"].is_array());
+    assert!(defs["PropertyChange"].is_object());
+    assert!(defs["AnimatedProperty"].is_object());
+    assert!(schema("start_export")["$defs"]["ExportConfig"]["properties"]["smart_cut"].is_object());
+
+    let track = json!({"command":"add_track","track":{"id":"a","kind":"audio"}});
+    let edit = call(
+        "apply_edits",
+        json!({"label":"sound","commands":[track],"expected_revision":0}),
+    );
+    let applied = rpc(&mut client, &edit).await?;
+    let stale = rpc(&mut client, &edit).await?;
+    let state = rpc(&mut client, &call("get_project_state", json!({}))).await?;
+
+    assert_eq!(applied["result"]["structuredContent"]["source"], "agent");
+    assert_eq!(stale["error"]["data"]["code"], "revision_mismatch");
+    assert_eq!(
+        state["result"]["structuredContent"]["timeline"]["tracks"][0]["id"],
+        "a"
+    );
+
+    let undo = call("undo", json!({}));
+    let undone = rpc(&mut client, &undo).await?;
+    let empty = rpc(&mut client, &undo).await?;
+
+    assert_eq!(undone["result"]["structuredContent"]["label"], "sound");
+    assert_eq!(empty["error"]["data"]["code"], "not_found");
+
+    let silences = rpc(
+        &mut client,
+        &call("detect_silences", json!({"asset_id":"a"})),
+    )
+    .await?;
+    assert_eq!(
+        silences["result"]["structuredContent"]["intervals"][0]["end_us"],
+        4000
+    );
+    let started = rpc(
+        &mut client,
+        &call("start_export", json!({"config":{"output_path":"test.mp4"}})),
+    )
+    .await?;
+    assert_eq!(started["result"]["structuredContent"]["job_id"], "job");
+
+    drop(client);
+    task.await.map_err(io::Error::other)
+}
+
+#[tokio::test]
+async fn ipc_imports_expose_asset_status_cues_peaks_and_encoders() -> io::Result<()> {
+    let (stream, peer) = tokio::io::duplex(8192);
+    let task = tokio::spawn(ipc(peer, server(), CancellationToken::new()));
+    let mut client = BufReader::new(stream);
+    rpc(&mut client, &serde_json::from_str(INIT)?).await?;
+    client
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        .await?;
+
+    let imported = rpc(
+        &mut client,
+        &call("import_asset", json!({"path":"source.mp4"})),
+    )
+    .await?;
+    let state = rpc(&mut client, &call("get_project_state", json!({}))).await?;
+    let captions = rpc(
+        &mut client,
+        &call("import_subtitles", json!({"path":"test.srt"})),
+    )
+    .await?;
+    let slice = rpc(
+        &mut client,
+        &call("get_timeline_slice", json!({"start_us":0,"end_us":1000})),
+    )
+    .await?;
+    let peaks = rpc(
+        &mut client,
+        &call("get_audio_peaks", json!({"asset_id":"source","step_ms":40})),
+    )
+    .await?;
+    let encoders = rpc(&mut client, &call("get_encoders", json!({}))).await?;
+
+    assert!(
+        imported["result"]["structuredContent"]["warning"]
+            .as_str()
+            .is_some_and(|s| s.contains("VFR"))
+    );
+    assert_eq!(
+        state["result"]["structuredContent"]["assets"][0]["status"],
+        "online"
+    );
+    assert_eq!(captions["result"]["structuredContent"]["revision"], 2);
+    assert_eq!(
+        slice["result"]["structuredContent"]["tracks"][0]["clips"][0]["content"]["text"],
+        "Title"
+    );
+    assert_eq!(peaks["result"]["structuredContent"]["step_ms"], 40);
+    assert_eq!(
+        encoders["result"]["structuredContent"]["encoders"],
+        json!([])
+    );
+
+    drop(client);
+    task.await.map_err(io::Error::other)
 }
 
 async fn post(endpoint: &str, headers: &str) -> io::Result<String> {
@@ -121,7 +378,7 @@ async fn handshake(mut stream: impl AsyncRead + AsyncWrite + Unpin) -> io::Resul
     stream.write_all(format!("{INIT}\n").as_bytes()).await?;
     let mut line = String::new();
     BufReader::new(stream).read_line(&mut line).await?;
-    let response: serde_json::Value = serde_json::from_str(&line)?;
+    let response: Value = serde_json::from_str(&line)?;
 
     assert_eq!(response["result"]["serverInfo"]["name"], "kerframe");
     assert!(response["result"]["capabilities"]["tools"].is_object());
@@ -245,19 +502,23 @@ async fn accept_retries_without_cancelling_pending_connection() -> io::Result<()
 }
 
 #[tokio::test(start_paused = true)]
-async fn http_releases_idle_connections_and_rejects_large_bodies() -> io::Result<()> {
+async fn http_releases_idle_connections_after_header_timeout() -> io::Result<()> {
+    let (mut idle, peer) = tokio::io::duplex(1024);
+    let handler = service_fn(|_| async {
+        Ok::<_, io::Error>(Response::new(Empty::<hyper::body::Bytes>::new()))
+    });
+    let connection = http::connection_builder().serve_connection(TokioIo::new(peer), handler);
+
+    let result = tokio::time::timeout(Duration::from_secs(6), connection).await?;
+
+    assert!(result.is_err_and(|error| error.is_timeout()));
+    assert_eq!(idle.read(&mut [0]).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_rejects_large_bodies() -> io::Result<()> {
     let (bridge, status) = http::bind(0, server()).await?;
-    let mut idle = TcpStream::connect(&status.endpoint).await?;
-    tokio::task::yield_now().await;
-    tokio::time::advance(std::time::Duration::from_secs(6)).await;
-    let mut buf = Vec::new();
-
-    tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        idle.read_to_end(&mut buf),
-    )
-    .await??;
-
     let token = status
         .bearer_token
         .as_ref()

@@ -34,7 +34,7 @@ pub const fn frame_target_ceiling(target_us: TimeUs) -> TimeUs {
 }
 
 /// Exact rational number, used for frame rates such as `30000/1001`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Rational {
     pub num: i64,
     pub den: i64,
