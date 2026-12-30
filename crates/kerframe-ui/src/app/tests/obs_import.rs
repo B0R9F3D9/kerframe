@@ -991,3 +991,77 @@ fn obs_layout_mix_routes_each_stream_and_mutes_video_track()
     }
     Ok(())
 }
+
+#[test]
+fn obs_linked_and_single_cuts_publish_atomic_export_snapshots()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("obs.mkv");
+    let metadata = obs_metadata(AssetKind::Video, 3, 1, 12_000_000);
+    let prepared = obs_prepared(&path, AssetKind::Video, metadata);
+    let mut settings = Settings::default();
+    settings.general.match_first_clip = MatchFirstClipPolicy::Never;
+    let mut app = obs_app(Project::new(CanvasSettings::default()), settings)?;
+    let service = kerframe_session::ExportService::new();
+    let bridge = service.bridge();
+    app.attach_export_bridge_for_test(bridge.clone());
+
+    import_media(&mut app, path, prepared);
+    let imported = &bridge.current_snapshot()?.project;
+    let ids = all_clip_ids(&app);
+    let video = imported
+        .project()
+        .find_track(&TrackId::from("track_video"))
+        .ok_or("missing video track")?
+        .1;
+    let clip_id = video.clips[0].id.clone();
+    let _ = app.update(Message::SelectMany(ids, false));
+    let _ = app.update(Message::SetTrackHeight {
+        track_id: video.id.clone(),
+        height: 110.0,
+    });
+
+    assert_eq!(app.selected_clips.len(), 4);
+    assert_eq!(app.engine.undo_depth(), 1);
+    assert_eq!(app.snapshot().revision(), imported.revision());
+
+    let _ = app.update(Message::SplitClip {
+        clip_id: clip_id.clone(),
+        at_us: 4_000_000,
+    });
+    let linked = &bridge.current_snapshot()?.project;
+
+    assert_eq!(app.engine.undo_depth(), 2);
+    assert_eq!(linked.revision(), imported.revision() + 1);
+    for track in &linked.project().timeline.tracks {
+        assert_eq!(track.clips.len(), 2);
+        assert_eq!(track.clips[1].timeline_start, 4_000_000);
+    }
+
+    let _ = app.update(Message::SplitClipSingle {
+        clip_id,
+        at_us: 2_000_000,
+    });
+    let single = &bridge.current_snapshot()?.project;
+
+    for track in &single.project().timeline.tracks {
+        assert_eq!(
+            track.clips.len(),
+            if track.kind == TrackKind::Video { 3 } else { 2 }
+        );
+    }
+
+    app.undo()?;
+    assert_eq!(
+        bridge.current_snapshot()?.project.project(),
+        linked.project()
+    );
+
+    app.undo()?;
+    assert_eq!(
+        bridge.current_snapshot()?.project.project(),
+        imported.project()
+    );
+
+    Ok(())
+}
