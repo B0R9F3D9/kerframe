@@ -1058,6 +1058,16 @@ impl App {
         self.preview_controller.current_request()
     }
 
+    fn sync_display_interval(&self) {
+        let interval = self.gpu_slot.frame_interval();
+        self.hud
+            .store
+            .set_budget(interval.as_secs_f32() * 1_000_000.0);
+        if let Some(preview) = &self.preview {
+            preview.update_vsync_interval(interval);
+        }
+    }
+
     pub(crate) fn install_preview_result(&mut self) {
         let result = self
             .preview_slot
@@ -1068,6 +1078,7 @@ impl App {
             Some(Ok(preview)) => {
                 preview.attach_telemetry(Arc::clone(&self.hud.store));
                 self.preview = Some(preview);
+                self.sync_display_interval();
                 self.preview_controller.set_backend(self.preview.clone());
                 self.preview_error = None;
                 self.submit_preview_request();

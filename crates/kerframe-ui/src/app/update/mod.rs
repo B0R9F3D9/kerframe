@@ -48,6 +48,7 @@ impl App {
                     | Message::RecoveryDiscardAll
                     | Message::AutosaveEvent(_)
                     | Message::WindowOpened(_)
+                    | Message::WindowMoved
                     | Message::WindowResized(_)
                     | Message::WindowScaleFactor(_)
                     | Message::DeviceLost(_)
@@ -78,11 +79,10 @@ impl App {
             message,
             Message::WindowOpened(_)
                 | Message::WindowScaleFactor(_)
-                | Message::PreviewInitialized
                 | Message::WindowResized(_)
                 | Message::ToggleTelemetry
         ) {
-            self.hud.store.set_budget(self.gpu_slot.frame_budget_us());
+            self.sync_display_interval();
         }
 
         let was_hidden = self.toast_hidden();
@@ -205,6 +205,7 @@ impl App {
                     | Message::Frame
                     | Message::ColorSpaceChecked { .. }
                     | Message::WindowOpened(_)
+                    | Message::WindowMoved
                     | Message::WindowResized(_)
                     | Message::WindowScaleFactor(_)
                     | Message::SystemFontsScan
@@ -239,6 +240,7 @@ impl App {
                 | Message::Frame
                 | Message::ColorSpaceChecked { .. }
                 | Message::WindowOpened(_)
+                | Message::WindowMoved
                 | Message::WindowResized(_)
                 | Message::WindowScaleFactor(_)
                 | Message::SystemFontsScan
@@ -371,7 +373,7 @@ impl App {
             m @ (M::PreviewInitialized | M::PlaybackInitialized) => self.handle_transport(m),
             m @ (M::WindowOpened(_) | M::DeviceLost(_) | M::Frame) => self.handle_window(m),
             m @ (M::ColorSpaceChecked { .. } | M::WindowResized(_)) => self.handle_window(m),
-            m @ M::WindowScaleFactor(_) => self.handle_window(m),
+            m @ (M::WindowMoved | M::WindowScaleFactor(_)) => self.handle_window(m),
             m @ (M::Select(_) | M::SelectToggle(_) | M::SelectRange(_)) => self.handle_selection(m),
             m @ M::SelectMany(..) => self.handle_selection(m),
             m @ (M::Edit(..) | M::MoveClips(..) | M::CommitGizmoEdit(_)) => self.handle_edit(m),

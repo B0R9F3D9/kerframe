@@ -5,7 +5,7 @@
 use std::cmp::Reverse;
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -558,7 +558,7 @@ pub trait PreviewBackend: Send + Sync {
     }
 
     fn request(&self, request: PreviewRequest);
-    /// Applies updated hardware decode settings to a live backend when supported.
+    fn update_vsync_interval(&self, _interval: Duration) {}
     fn update_hardware(&self, _hardware: HardwareSettings) {}
     fn clear(&self);
     fn frame_for_current(&self, playhead_us: TimeUs) -> Option<Arc<PreviewFrame<GpuPreviewImage>>>;
@@ -568,6 +568,10 @@ pub trait PreviewBackend: Send + Sync {
 }
 
 impl PreviewBackend for PreviewRenderer<GpuPreviewImage> {
+    fn update_vsync_interval(&self, interval: Duration) {
+        self.set_vsync_interval(interval);
+    }
+
     fn background_scheduler(&self) -> Option<MediaScheduler> {
         self.metrics.scheduler.try_lock().ok()?.clone()
     }
@@ -678,7 +682,7 @@ impl Drop for WorkerActivity<'_> {
 pub struct PreviewRenderer<I: PreviewImage = GpuPreviewImage> {
     shared: Arc<(Mutex<SharedState<I>>, Condvar)>,
     clock: Option<Arc<dyn MasterClock>>,
-    vsync_interval: Duration,
+    vsync_ns: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
     shutdown_wake: Option<ShutdownWake>,
     activity: Option<ActivityHook>,
@@ -797,11 +801,8 @@ impl<I: PreviewImage> PreviewRenderer<I> {
     where
         F: FnMut(&PreviewRequest) -> Result<I, RenderError> + Send + 'static,
     {
-        let vsync_interval = if config.vsync_interval.is_zero() {
-            DEFAULT_VSYNC_INTERVAL
-        } else {
-            config.vsync_interval
-        };
+        let vsync_ns = Arc::new(AtomicU64::new(interval_ns(config.vsync_interval)));
+        let worker_vsync = Arc::clone(&vsync_ns);
         let shared = Arc::new((Mutex::new(SharedState::new()), Condvar::new()));
         let worker_shared = Arc::clone(&shared);
         let worker_shutdown = Arc::clone(&shutdown);
@@ -820,7 +821,7 @@ impl<I: PreviewImage> PreviewRenderer<I> {
                             &mut render,
                             &worker_shared,
                             worker_clock.as_deref(),
-                            vsync_interval,
+                            &worker_vsync,
                             &worker_shutdown,
                             activity_guard.0.as_deref(),
                         );
@@ -830,7 +831,7 @@ impl<I: PreviewImage> PreviewRenderer<I> {
         Ok(Self {
             shared,
             clock,
-            vsync_interval,
+            vsync_ns,
             shutdown,
             shutdown_wake,
             activity,
@@ -842,7 +843,14 @@ impl<I: PreviewImage> PreviewRenderer<I> {
 
     #[must_use]
     pub fn vsync_interval(&self) -> Duration {
-        self.vsync_interval
+        Duration::from_nanos(self.vsync_ns.load(Ordering::Relaxed))
+    }
+
+    fn set_vsync_interval(&self, interval: Duration) {
+        let ns = interval_ns(interval);
+        if self.vsync_ns.swap(ns, Ordering::Relaxed) != ns {
+            self.wake();
+        }
     }
 
     /// Queues a hardware decode/cache configuration update for the preview worker without
@@ -1641,20 +1649,27 @@ where
     }
 }
 
+fn interval_ns(interval: Duration) -> u64 {
+    let interval = if interval.is_zero() {
+        DEFAULT_VSYNC_INTERVAL
+    } else {
+        interval
+    };
+
+    u64::try_from(interval.as_nanos()).unwrap_or(u64::MAX)
+}
+
 fn run_worker<I, F>(
     render: &mut F,
     shared: &Arc<(Mutex<SharedState<I>>, Condvar)>,
     clock: Option<&dyn MasterClock>,
-    vsync_interval: Duration,
+    vsync_ns: &AtomicU64,
     shutdown: &AtomicBool,
     activity: Option<&(dyn Fn(bool) + Send + Sync)>,
 ) where
     I: PreviewImage,
     F: FnMut(&PreviewRequest) -> Result<I, RenderError>,
 {
-    let vsync_us =
-        TimeUs::try_from(vsync_interval.as_nanos().div_ceil(1_000)).unwrap_or(TimeUs::MAX / 2);
-    let vsync_us = vsync_us.max(1);
     let mut next_slot = 0usize;
     let mut last_clock_playhead: Option<TimeUs> = None;
     let mut observed_wake = 0u64;
@@ -1670,6 +1685,9 @@ fn run_worker<I, F>(
             wait_worker(shared, shutdown, None, &mut observed_wake);
             continue;
         };
+        let ns = vsync_ns.load(Ordering::Relaxed);
+        let vsync_interval = Duration::from_nanos(ns);
+        let vsync_us = ns.div_ceil(1_000) as TimeUs;
         activity_state.set(true);
         let playing_at = sample.map(|s| s.playhead_us.max(0));
         let playhead = playing_at.unwrap_or(active.request.playhead_us);

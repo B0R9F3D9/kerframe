@@ -105,6 +105,7 @@ pub enum Message {
     ShuttleReverse,
     ShuttleStop,
     WindowOpened(iced::window::Id),
+    WindowMoved,
     DeviceLost(DeviceLostInfo),
     Frame,
     ColorSpaceChecked {
