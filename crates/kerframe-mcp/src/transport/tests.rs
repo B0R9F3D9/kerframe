@@ -6,6 +6,7 @@ use hyper::{Response, service::service_fn};
 use hyper_util::rt::TokioIo;
 use kerframe_core::export::{EncoderInfo, ExportConfig, ExportStatus};
 use kerframe_core::frames::AudioPeaks;
+use kerframe_core::model::render::{FrameImages, FrameOutput, FrameRenderRequest, TileGrid};
 use kerframe_core::{
     ApplyOutcome, Asset, AssetKind, AssetMetadata, Clip, EditCommand, EditSource, Project,
     ProjectEngine, TextClipData, TimeUs, Track, TrackId, TrackKind, Transaction,
@@ -118,6 +119,32 @@ impl McpHost for Host {
         .await
     }
 
+    async fn render_frames(&self, request: FrameRenderRequest) -> Result<FrameImages, McpError> {
+        assert!(request.validate().is_ok());
+        let (count, grid) = match request.output {
+            FrameOutput::Frames { .. } => (request.times_us.len(), None),
+            FrameOutput::ContactSheet {
+                columns,
+                tile_width,
+            } => (
+                1,
+                Some(TileGrid {
+                    columns,
+                    tile_width,
+                    tile_height: 180,
+                }),
+            ),
+        };
+
+        Ok(FrameImages {
+            width: 1280,
+            height: 720,
+            times_us: request.times_us,
+            grid,
+            jpeg: vec![vec![0xff, 0xd8, 0xff, 0xd9]; count],
+        })
+    }
+
     async fn audio_peaks(&self, request: PeaksRequest) -> Result<AudioPeaks, McpError> {
         Ok(AudioPeaks {
             asset_id: request.asset_id,
@@ -192,8 +219,16 @@ async fn ipc_tools_publish_typed_schemas_and_share_one_history() -> io::Result<(
     )
     .await?;
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 15);
     let schema = |name| &tools.iter().find(|t| t["name"] == name).unwrap()["inputSchema"];
+    assert_eq!(
+        schema("render_frames_batch")["properties"]["times_us"]["maxItems"],
+        32
+    );
+    assert_eq!(
+        schema("render_contact_sheet")["properties"]["times_us"]["maxItems"],
+        64
+    );
     let defs = &schema("apply_edits")["$defs"];
     assert!(defs["EditCommand"]["oneOf"].is_array());
     assert!(defs["PropertyChange"].is_object());
@@ -295,6 +330,59 @@ async fn ipc_imports_expose_asset_status_cues_peaks_and_encoders() -> io::Result
         encoders["result"]["structuredContent"]["encoders"],
         json!([])
     );
+
+    drop(client);
+    task.await.map_err(io::Error::other)
+}
+
+#[tokio::test]
+async fn ipc_render_limits_and_image_blocks() -> io::Result<()> {
+    let (stream, peer) = tokio::io::duplex(8192);
+    let task = tokio::spawn(ipc(peer, server(), CancellationToken::new()));
+    let mut client = BufReader::new(stream);
+    rpc(&mut client, &serde_json::from_str(INIT)?).await?;
+    client
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        .await?;
+
+    for (name, args) in [
+        ("render_frame", json!({"time_us": -1})),
+        ("render_frames_batch", json!({"times_us": []})),
+        ("render_frames_batch", json!({"times_us": vec![0;33]})),
+        ("render_contact_sheet", json!({"times_us": vec![0;65]})),
+        ("render_contact_sheet", json!({"times_us":[0],"columns":5})),
+    ] {
+        let response = rpc(&mut client, &call(name, args)).await?;
+
+        assert_eq!(response["error"]["data"]["code"], "validation");
+    }
+
+    for (name, args, count) in [
+        ("render_frame", json!({"time_us":21}), 1),
+        (
+            "render_frames_batch",
+            json!({"times_us":vec![21;32],"quality":"HighQuality"}),
+            32,
+        ),
+        ("render_contact_sheet", json!({"times_us":vec![21;64]}), 1),
+    ] {
+        let response = rpc(&mut client, &call(name, args)).await?;
+        let result = &response["result"];
+        let content = result["content"].as_array().unwrap();
+
+        assert_eq!(result["structuredContent"]["times_us"][0], 21);
+        assert!(result["structuredContent"].get("jpeg").is_none());
+        assert_eq!(content.len(), count + 1);
+        for block in &content[1..] {
+            assert_eq!(block["type"], "image");
+            assert_eq!(block["mimeType"], "image/jpeg");
+            assert_eq!(block["data"], "/9j/2Q==");
+        }
+        if name == "render_contact_sheet" {
+            assert_eq!(result["structuredContent"]["columns"], 4);
+            assert_eq!(result["structuredContent"]["tile_width"], 320);
+        }
+    }
 
     drop(client);
     task.await.map_err(io::Error::other)

@@ -21,6 +21,9 @@ pub enum UiControlError {
 type MutationReply = oneshot::Sender<Result<ApplyOutcome, UiControlError>>;
 
 pub enum UiMcpRequest {
+    GetRenderSource {
+        reply: oneshot::Sender<Option<super::render::RenderSource>>,
+    },
     GetSnapshot {
         reply: oneshot::Sender<(Arc<ProjectSnapshot>, Option<PathBuf>)>,
     },

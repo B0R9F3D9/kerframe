@@ -11,8 +11,10 @@ targets = [
 ignore = []
 
 [licenses]
-# Windows named pipe support in interprocess.
 exceptions = [
+    # JPEG transforms and quantization tables. Distribution notice in README.md.
+    { name = "jpeg-encoder", version = "=0.7.1", allow = ["IJG"] },
+    # Windows named pipe support in interprocess.
     { name = "doctest-file", allow = ["0BSD"] },
     { name = "recvmsg", allow = ["0BSD"] },
 ]

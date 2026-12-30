@@ -85,3 +85,7 @@ cargo run -p kerframe-cli -- render project.kerframe.json out.mp4 --encoder libo
 ## Лицензия
 
 Исходный код и документация распространяются по лицензии **MIT** (`LICENSE`). Официальные бинарные релизы используют LGPL-сборку FFmpeg с динамической линковкой (`libopenh264`/`libsvtav1`, без `libx264`/`libx265`); GPLv3-сборка FFmpeg в официальные релизы не включается. Уведомления сторонних компонентов (шрифты `Geist`/`Geist Mono` под SIL OFL 1.1, LGPL FFmpeg и др.) входят в `THIRD_PARTY_LICENSES` релизного архива. Подробности — в [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) 5.2.
+
+Уведомление `jpeg-encoder` (IJG)
+
+> This software is based in part on the work of the Independent JPEG Group.

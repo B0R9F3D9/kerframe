@@ -1,6 +1,6 @@
 //! Strict I-frame filmstrip thumbnails, `160×90` RGBA8 scaling and `.tpack` L3 cache.
 //!
-//! Video thumbnails are resolved through [`FramePtsIndex`] and decoded only from the preceding
+//! Video thumbnails are resolved through [`crate::FramePtsIndex`] and decoded only from the preceding
 //! keyframe with `AVDISCARD_NONKEY`; packets flagged as non-key are never sent to the decoder.
 //! Decorated tiles are cached as checksummed `.tpack` files keyed by
 //! `(asset_fingerprint, stream_index, pts_us)` under a dedicated Thumbnails quota so reopening a

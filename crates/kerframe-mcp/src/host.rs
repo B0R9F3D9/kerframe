@@ -1,6 +1,7 @@
 use crate::McpError;
 use kerframe_core::export::{EncoderInfo, ExportConfig, ExportStatus};
 use kerframe_core::frames::AudioPeaks;
+use kerframe_core::model::render::{FrameImages, FrameRenderRequest};
 use kerframe_core::{ApplyOutcome, AssetId, ProjectSnapshot, TimeUs, TrackId, Transaction};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -56,6 +57,8 @@ pub trait McpHost: Send + Sync + 'static {
         path: PathBuf,
         track_id: Option<TrackId>,
     ) -> Result<ApplyOutcome, McpError>;
+
+    async fn render_frames(&self, request: FrameRenderRequest) -> Result<FrameImages, McpError>;
 
     async fn audio_peaks(&self, request: PeaksRequest) -> Result<AudioPeaks, McpError>;
 

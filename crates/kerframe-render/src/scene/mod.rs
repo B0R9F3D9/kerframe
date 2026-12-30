@@ -1,5 +1,5 @@
 //! CPU-side scene preparation: walks the timeline at a given time, requests frames from the
-//! [`FrameProvider`] contract, resolves placeholder fallbacks and computes each layer's
+//! [`kerframe_core::frames::FrameProvider`] contract, resolves placeholder fallbacks and computes each layer's
 //! transform/crop affine geometry.
 //!
 //! This module is GPU-free so transform math, timing semantics and placeholder decisions can be

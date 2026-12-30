@@ -445,9 +445,50 @@ impl GpuContext {
         })
     }
 
-    /// Renders a full-resolution still frame at `time_us` through the shared compositor and
-    /// atomically writes PNG/JPEG. Runs as a paced background job so foreground preview work
-    /// keeps priority; call from a blocking worker, never directly on the UI thread.
+    /// Lazily creates one independent compositor per batch. Only a single frame holds a
+    /// pacing credit, so callers may perform CPU work between submissions.
+    pub fn background_renderer<'a>(
+        &'a self,
+        project: &'a Project,
+        provider: &'a mut dyn FrameProvider,
+        width: u32,
+        height: u32,
+    ) -> Result<impl FnMut(TimeUs) -> Result<RgbaFrame, RenderError> + 'a, RenderError> {
+        let limit = self.device.limits().max_texture_dimension_2d;
+        if width == 0 || height == 0 || width.max(height) > limit {
+            return Err(RenderError::InvalidConfig(format!(
+                "invalid GPU frame size {width}x{height}"
+            )));
+        }
+
+        let mut compositor = None;
+        Ok(move |time_us| {
+            self.run_background_job(|| {
+                if self.is_lost() {
+                    return Err(RenderError::DeviceLost(
+                        "GPU lost during frame sampling".into(),
+                    ));
+                }
+                let compositor = match &mut compositor {
+                    Some(existing) => existing,
+                    slot @ None => slot.insert(Compositor::new(&self.device)?),
+                };
+
+                compositor.render_rgba8_frame(
+                    &self.device,
+                    &self.queue,
+                    project,
+                    time_us,
+                    provider,
+                    width,
+                    height,
+                )
+            })
+            .ok_or_else(|| RenderError::DeviceLost("GPU context closed".into()))?
+        })
+    }
+
+    /// Renders and atomically writes a full-resolution PNG/JPEG on a paced blocking worker.
     pub fn export_still_frame(
         &self,
         project: &Project,
@@ -462,10 +503,7 @@ impl GpuContext {
             ));
         }
         let job = || {
-            let compositor = self
-                .compositor
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let compositor = Compositor::new(&self.device)?;
             crate::still::export_still_frame(
                 &self.device,
                 &self.queue,

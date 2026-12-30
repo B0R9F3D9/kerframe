@@ -2,6 +2,8 @@ use crate::app::App;
 
 pub(crate) mod subscription;
 use kerframe_core::EditSource;
+use kerframe_core::export::ExportStage;
+use kerframe_session::control::render::RenderSource;
 use kerframe_session::control::{Bridge, Delivery, UiControlError, UiEvent, UiMcpRequest};
 use kerframe_session::importing::agent_import_transaction;
 use std::sync::Arc;
@@ -69,6 +71,28 @@ impl App {
         };
 
         match request {
+            UiMcpRequest::GetRenderSource { reply } => {
+                let source = self.gpu_slot.current().map(|gpu| RenderSource {
+                    gpu,
+                    snapshot: Arc::clone(&self.snapshot),
+                    project_dir: self.project_dir.clone(),
+                    hardware: self.settings.hardware.clone(),
+                    scheduler: self
+                        .preview
+                        .as_ref()
+                        .and_then(|preview| preview.background_scheduler()),
+                    export_active: self.last_export_status.as_ref().is_some_and(|s| {
+                        matches!(
+                            s.stage,
+                            ExportStage::Preparing
+                                | ExportStage::Rendering
+                                | ExportStage::Finalizing
+                        )
+                    }),
+                });
+                let _ = reply.send(source);
+            }
+
             UiMcpRequest::GetSnapshot { reply } => {
                 let _ = reply.send((Arc::clone(&self.snapshot), self.project_dir.clone()));
             }
