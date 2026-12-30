@@ -30,6 +30,13 @@ impl App {
     }
 
     pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
+        if let Message::DismissAgentHighlight(revision) = message {
+            // A queued input from an older view must not erase a newer agent edit.
+            if revision == self.snapshot.revision() {
+                self.clear_agent_highlight();
+            }
+            return Task::none();
+        }
         if self.recovery_prompt.is_some()
             && !matches!(
                 message,
@@ -347,7 +354,9 @@ impl App {
             m @ (M::ToggleTelemetry | M::ToggleJobs | M::CloseHud) => self.handle_hud(&m),
             m @ (M::TelemetryTick | M::PurgeMemory | M::MemoryPurged(_)) => self.handle_hud(&m),
             m @ (M::ClearFinished | M::CancelJob(_)) => self.handle_hud(&m),
-            m @ (M::ExportModal(_) | M::Mcp(_) | M::OpenMcp) => self.handle_shell(m, renaming),
+            m @ (M::ExportModal(_) | M::Mcp(_) | M::DismissAgentHighlight(_) | M::OpenMcp) => {
+                self.handle_shell(m, renaming)
+            }
             m @ (M::ExportStatus(_) | M::Palette(_)) => self.handle_shell(m, renaming),
             m @ (M::Settings(_) | M::Browser(_) | M::Action(_)) => self.handle_shell(m, renaming),
             m @ (M::Menu(..) | M::GapMenu(..) | M::AddMarkerAt(_)) => self.handle_menu(m, renaming),

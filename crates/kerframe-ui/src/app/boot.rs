@@ -209,6 +209,7 @@ impl App {
             ruler_cache: canvas::Cache::new(),
             timeline_key: RefCell::new(None), timeline_view,
             timeline_tool: TimelineTool::Move,
+            agent_clips: BTreeSet::new(),
             selected_clips: BTreeSet::new(), selection_anchor: None,
             attributes_clipboard: None, proxy_assets: BTreeSet::new(),
             clipboard: TimelineClipboard::default(), menu: None, gap_menu: None,

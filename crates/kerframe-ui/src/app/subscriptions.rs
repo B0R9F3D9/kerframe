@@ -656,6 +656,22 @@ impl App {
     pub(crate) fn subscription(&self) -> Subscription<Message> {
         let mut subscriptions = self.shell_subscriptions();
         subscriptions.push(self.input_subscription());
+        if !self.agent_clips.is_empty() {
+            let input = iced::event::listen_with(|event, _, _| match event {
+                iced::Event::Mouse(
+                    iced::mouse::Event::ButtonPressed(_) | iced::mouse::Event::WheelScrolled { .. },
+                )
+                | iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { .. })
+                | iced::Event::Touch(iced::touch::Event::FingerPressed { .. })
+                | iced::Event::Window(iced::window::Event::FileDropped(_)) => Some(()),
+                _ => None,
+            });
+            subscriptions.push(
+                input
+                    .with(self.snapshot.revision())
+                    .map(|(revision, ())| Message::DismissAgentHighlight(revision)),
+            );
+        }
         subscriptions.extend(self.window_subscriptions());
         subscriptions.extend(self.event_stream_subscriptions());
         Subscription::batch(subscriptions)

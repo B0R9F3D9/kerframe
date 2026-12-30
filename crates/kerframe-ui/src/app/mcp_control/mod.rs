@@ -1,8 +1,8 @@
 use crate::app::App;
 
 pub(crate) mod subscription;
-use kerframe_core::EditSource;
 use kerframe_core::export::ExportStage;
+use kerframe_core::{EditSource, ProjectEvent};
 use kerframe_session::control::render::RenderSource;
 use kerframe_session::control::{Bridge, Delivery, UiControlError, UiEvent, UiMcpRequest};
 use kerframe_session::importing::agent_import_transaction;
@@ -12,6 +12,31 @@ use std::sync::Arc;
 mod tests;
 
 impl App {
+    pub(super) fn highlight_agent_edit(&mut self, event: &ProjectEvent) {
+        let ProjectEvent::TransactionApplied {
+            source: EditSource::Agent,
+            changed_entities,
+            ..
+        } = event
+        else {
+            return;
+        };
+
+        // Deleted IDs have no visible geometry. Resolving each ID here would rescan the timeline.
+        self.agent_clips
+            .extend(changed_entities.clips.iter().cloned());
+        if !self.agent_clips.is_empty() {
+            self.timeline_label_cache.clear();
+        }
+    }
+
+    pub(super) fn clear_agent_highlight(&mut self) {
+        if !self.agent_clips.is_empty() {
+            self.agent_clips.clear();
+            self.timeline_label_cache.clear();
+        }
+    }
+
     pub(crate) fn attach_mcp(&mut self, bridge: Option<Bridge>) {
         self.mcp_bridge = bridge;
         self.configure_mcp();

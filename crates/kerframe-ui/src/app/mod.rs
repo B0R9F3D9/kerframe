@@ -194,6 +194,7 @@ pub struct App {
     pub(crate) timeline_key: RefCell<Option<TimelineKey>>,
     pub(crate) timeline_view: TimelineView,
     pub(crate) timeline_tool: TimelineTool,
+    pub(crate) agent_clips: BTreeSet<ClipId>,
     pub(crate) selected_clips: BTreeSet<ClipId>,
     pub(crate) selection_anchor: Option<ClipId>,
     pub(crate) attributes_clipboard: Option<ClipAttributes>,
@@ -837,6 +838,7 @@ impl App {
         };
         self.action_error = None;
         self.sync_after_engine_change(&outcome.snapshot);
+        self.highlight_agent_edit(&outcome.event);
         if let Some(transaction) = journal_transaction {
             self.record_autosave_op(JournalOp::applied(transaction, &outcome), &outcome.snapshot);
         }
@@ -924,6 +926,7 @@ impl App {
     }
 
     pub(crate) fn sync_after_engine_change(&mut self, snapshot: &Arc<ProjectSnapshot>) {
+        self.clear_agent_highlight();
         inspector::reset_inspector_editing(self);
         self.menu = None;
         self.gap_menu = None;
