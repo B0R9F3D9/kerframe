@@ -56,6 +56,8 @@ cpal = "0.18.2"
 rtrb = "0.4.1"
 audio-stretch = "0.1.0"
 ebur128 = "0.1.11"
+base64 = "0.23"
+jpeg-encoder = "0.7"
 rayon = "1.12"
 tempfile = "3.27"
 

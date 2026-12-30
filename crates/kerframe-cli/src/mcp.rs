@@ -1,5 +1,6 @@
 use kerframe_core::export::{EncoderInfo, ExportConfig, ExportStatus};
 use kerframe_core::frames::AudioPeaks;
+use kerframe_core::model::render::{FrameImages, FrameRenderRequest};
 use kerframe_core::settings::McpSettings;
 use kerframe_core::{ApplyOutcome, AssetId, CoreError, TimeUs, TrackId, Transaction};
 use kerframe_mcp::{HostProjectSnapshot, McpCommandLogEntry, McpError, McpHost, McpServerHandle};
@@ -177,6 +178,18 @@ impl McpHost for GuiMcpHost {
         track_id: Option<TrackId>,
     ) -> Result<ApplyOutcome, McpError> {
         self.import(path, ImportType::Subtitles, track_id).await
+    }
+
+    async fn render_frames(&self, request: FrameRenderRequest) -> Result<FrameImages, McpError> {
+        let source = self
+            .request(|reply| Request::GetRenderSource { reply })
+            .await?
+            .ok_or_else(|| McpError::Render("Editor GPU unavailable".into()))?;
+
+        tokio::task::spawn_blocking(move || source.render(request))
+            .await
+            .map_err(|error| McpError::Internal(error.to_string()))?
+            .map_err(|error| McpError::Render(error.to_string()))
     }
 
     async fn audio_peaks(&self, request: PeaksRequest) -> Result<AudioPeaks, McpError> {

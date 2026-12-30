@@ -13,6 +13,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, bounded as channel_bounded};
+use kerframe_core::model::render::RenderQuality;
 use kerframe_core::settings::HardwareSettings;
 use kerframe_core::{Asset, AssetId, AssetKind, AssetStatus, Project, TimeUs, TrackKind};
 
@@ -363,6 +364,20 @@ impl MediaScheduler {
     #[must_use]
     pub fn with_shared_packet_rings(self, shared_rings: Arc<SharedPacketRingCache>) -> Self {
         Self::with_config_and_shared_rings(self.inner.config.clone(), shared_rings)
+    }
+
+    /// Independent decoder sessions share the viewport decode budget and optional L2 cache.
+    #[must_use]
+    pub fn background_engine(&self, engine: MediaEngine, quality: RenderQuality) -> MediaEngine {
+        let engine = engine
+            .with_hw_decode_limiter(Arc::clone(&self.inner.hw_limiter))
+            .with_cpu_decode_limiter(Arc::clone(&self.inner.cpu_limiter));
+
+        if quality == RenderQuality::Preview {
+            engine.with_shared_cache(Arc::clone(&self.inner.cache))
+        } else {
+            engine
+        }
     }
 
     fn cached(&self, request: &MediaRequest) -> Option<FrameSet> {

@@ -548,6 +548,10 @@ impl<I: PreviewImage> SharedState<I> {
 /// UI-facing preview source abstraction implemented by the GPU preview renderer and by the
 /// headless/raster test scheduler.
 pub trait PreviewBackend: Send + Sync {
+    fn background_scheduler(&self) -> Option<MediaScheduler> {
+        None
+    }
+
     fn attach_telemetry(&self, _store: Arc<kerframe_core::telemetry::TelemetryStore>) {}
     fn purge_l2(&self) -> u64 {
         0
@@ -564,6 +568,10 @@ pub trait PreviewBackend: Send + Sync {
 }
 
 impl PreviewBackend for PreviewRenderer<GpuPreviewImage> {
+    fn background_scheduler(&self) -> Option<MediaScheduler> {
+        self.metrics.scheduler.try_lock().ok()?.clone()
+    }
+
     fn attach_telemetry(&self, store: Arc<kerframe_core::telemetry::TelemetryStore>) {
         self.shared
             .0
@@ -1354,7 +1362,7 @@ impl GpuPreviewWorker {
 
 impl PreviewRenderer<GpuPreviewImage> {
     /// Spawns the real GPU preview worker backed by the shared [`GpuContext`] compositor and
-    /// a persistent [`MediaEngine`] owned by the worker thread. Frames are written directly into
+    /// a persistent [`kerframe_media::MediaEngine`] owned by the worker thread. Frames are written directly into
     /// the [`PREVIEW_RING_SLOTS`]-slot ring's `Rgba8UnormSrgb` (premultiplied linear encoded on
     /// store) textures and exposed as ordinary `wgpu::TextureView`s.
     pub fn spawn_gpu(

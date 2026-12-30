@@ -219,7 +219,7 @@ impl MediaRequest {
     }
 }
 
-/// Configuration for [`MediaScheduler`].
+/// Configuration for [`crate::MediaScheduler`].
 #[derive(Clone, Debug)]
 pub struct MediaSchedulerConfig {
     pub hardware: HardwareSettings,

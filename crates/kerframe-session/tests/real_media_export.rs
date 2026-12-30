@@ -22,12 +22,15 @@ use common::{
     media_clip, nv12_to_yuv420p, pixel_rgba, probe_video, psnr, require_ffmpeg, require_ffprobe,
     run_ffmpeg, srgb8_to_linear, track,
 };
+use kerframe_core::ProjectSnapshot;
 use kerframe_core::export::{ExportConfig, RateControl};
+use kerframe_core::model::render::{FrameOutput, FrameRenderRequest, RenderQuality};
 use kerframe_core::{Asset, AssetId, AssetKind, PixelFormat, Project, TrackKind};
 use kerframe_media::{
     FrameOffsets, FrameProvider, FrameRequest, MediaEngine, asset_from_probe, probe_file,
 };
-use kerframe_render::{Compositor, RenderDevice};
+use kerframe_render::{Compositor, GpuContext, RenderDevice};
+use kerframe_session::control::render::RenderSource;
 use kerframe_session::export::{available_encoders, export_video, plan_export};
 
 fn setup() -> (RenderDevice, Compositor) {
@@ -840,4 +843,154 @@ fn prefetched_export_reuses_session_across_jump_cut_clips() {
         decode.seeks <= 2,
         "sequential jump-cut clips reopened decoder sessions: {decode:?}"
     );
+}
+
+fn preview_pixel(
+    gpu: &GpuContext,
+    texture: &wgpu::Texture,
+) -> Result<[u8; 3], Box<dyn std::error::Error>> {
+    let buffer = gpu.device().create_buffer(&wgpu::BufferDescriptor {
+        label: Some("preview center pixel"),
+        size: 4,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = gpu.device().create_command_encoder(&Default::default());
+    let mut copy = texture.as_image_copy();
+    copy.origin.x = texture.width() / 2;
+    copy.origin.y = texture.height() / 2;
+    encoder.copy_texture_to_buffer(
+        copy,
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: Default::default(),
+        },
+        wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+
+    gpu.queue().submit([encoder.finish()]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    buffer
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+    gpu.device().poll(wgpu::PollType::wait_indefinitely())?;
+    rx.recv()??;
+    let mapped = buffer.slice(..).get_mapped_range();
+
+    Ok(mapped[..3].try_into()?)
+}
+
+#[test]
+fn paced_batch_and_sheet_match_preview_and_export_during_active_export()
+-> Result<(), Box<dyn std::error::Error>> {
+    require_ffmpeg();
+    let (encoder, lossless) = require_fixture_h264_encoder();
+    let dir = TempDir::new("paced_frames");
+    let path = write_fixture_mp4(&dir, encoder, lossless);
+    let project = mp4_fixture_project(decode_fixture_asset(&path, &dir, lossless));
+    let gpu = Arc::new(GpuContext::new()?);
+    let source = RenderSource {
+        gpu: Arc::clone(&gpu),
+        snapshot: Arc::new(ProjectSnapshot::new(1, project)),
+        project_dir: None,
+        hardware: Default::default(),
+        scheduler: None,
+        export_active: true,
+    };
+    let times_us = vec![500_000, 0, 500_000];
+    let request = FrameRenderRequest {
+        times_us: times_us.clone(),
+        output: FrameOutput::Frames {
+            max_width: None,
+            quality: RenderQuality::HighQuality,
+        },
+    };
+    let texture = gpu.allocate_preview_target(FIXTURE_WIDTH, FIXTURE_HEIGHT);
+    let mut engine = MediaEngine::new().with_hardware_decode(false);
+    let project = source.snapshot.project();
+
+    gpu.set_foreground_active(true);
+    gpu.foreground_frame_completed();
+    let batch = std::thread::scope(|scope| -> Result<_, Box<dyn std::error::Error>> {
+        let worker = scope.spawn(|| source.render(request));
+        while gpu.background_pacing_state().1 && !worker.is_finished() {
+            std::thread::yield_now();
+        }
+        let preview = gpu.render_preview_to_view(
+            project,
+            0,
+            &mut engine,
+            FIXTURE_WIDTH,
+            FIXTURE_HEIGHT,
+            None,
+            Default::default(),
+            &texture.create_view(&Default::default()),
+        );
+        if preview.is_err() {
+            gpu.close();
+        }
+        preview?;
+        worker
+            .join()
+            .map_err(|_| "sampling thread failed")?
+            .map_err(Into::into)
+    })?;
+
+    assert_eq!(gpu.background_pacing_state(), (true, false));
+    gpu.set_foreground_active(false);
+    assert_eq!(batch.times_us, times_us);
+    assert_eq!(batch.jpeg[0], batch.jpeg[2]);
+    assert_eq!((batch.width, batch.height), (160, 90));
+    let red = image::load_from_memory(&batch.jpeg[1])?
+        .to_rgb8()
+        .get_pixel(80, 45)
+        .0;
+    let green = image::load_from_memory(&batch.jpeg[0])?
+        .to_rgb8()
+        .get_pixel(80, 45)
+        .0;
+    assert!(red[0] > 200 && green[1] > 200 && green[0] < 60);
+    let preview = preview_pixel(&gpu, &texture)?;
+    assert!(
+        max_channel_diff(&red, &preview) <= 5,
+        "JPEG {red:?} preview {preview:?}"
+    );
+
+    let export = Compositor::new(gpu.device())?.render_nv12(
+        gpu.device(),
+        gpu.queue(),
+        project,
+        0,
+        &mut engine,
+        FIXTURE_WIDTH,
+        FIXTURE_HEIGHT,
+    )?;
+    let y = 16.
+        + 219. / 255.
+            * (0.2126 * f32::from(red[0])
+                + 0.7152 * f32::from(red[1])
+                + 0.0722 * f32::from(red[2]));
+    assert!((f32::from(export.y[45 * 160 + 80]) - y).abs() < 4.);
+
+    let sheet = source.render(FrameRenderRequest {
+        times_us,
+        output: FrameOutput::ContactSheet {
+            tile_width: 80,
+            columns: 3,
+        },
+    })?;
+    let image = image::load_from_memory(&sheet.jpeg[0])?.to_rgb8();
+
+    assert_eq!(image.dimensions(), (240, 138));
+    for (x, color) in [(40, green), (120, red), (200, green)] {
+        assert!(max_channel_diff(&image.get_pixel(x, 23).0, &color) <= 6);
+    }
+    assert_eq!(image.get_pixel(120, 100).0, [0, 0, 0]);
+    Ok(())
 }

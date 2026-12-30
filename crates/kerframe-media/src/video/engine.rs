@@ -943,7 +943,7 @@ impl MediaEngine {
         )
     }
 
-    /// Cooperative-cancellable scrub decode used by [`MediaScheduler`].
+    /// Cooperative-cancellable scrub decode used by [`crate::MediaScheduler`].
     pub fn decode_scrub_frame_cancellable(
         &mut self,
         asset: &Asset,

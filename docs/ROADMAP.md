@@ -2,7 +2,7 @@
 
 > Профильный документ к [`AGENTS.md`](../AGENTS.md). Живой чеклист: задача отмечается `[x]` только после фактической проверки и прохождения DoD; фаза закрывается, когда отмечены все её задачи и DoD. Профильные контракты — в [`ARCHITECTURE.md`](ARCHITECTURE.md), [`CORE_SCHEMA.md`](CORE_SCHEMA.md), [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md), [`DESIGN_SYSTEM.md`](DESIGN_SYSTEM.md), [`MCP_SPEC.md`](MCP_SPEC.md); в задачах ниже — только объём работ и ссылки.
 
-**Текущий статус:** Фазы 1 и 2, мини-шаг 1.5 и задачи `3.1`–`3.12`, `5.1`, `5.2A` завершены. Следующая задача — `5.2B`.
+**Текущий статус:** Фазы 1 и 2, мини-шаг 1.5 и задачи `3.1`–`3.12`, `5.1`, `5.2A` и `5.2B` завершены. Следующая задача — `5.3`.
 
 ## Правила и гейты
 
@@ -134,7 +134,7 @@
   - `get_audio_peaks` и `detect_silences` используют `.peaks`/`.conform`. В `kerframe-session` выбирать mipmap-уровень для диапазона `start_us`/`end_us` и `max_points` (по умолчанию 1000, максимум 10 000), вычислять интервалы тишины без ML. При холодном кэше запускать или дожидаться фоновой подготовки в `kerframe-media` вне UI-потока.
   - `get_encoders` использует пробы `kerframe-media`. `start_export`, `get_export_status` и `cancel_export` работают через `kerframe_session::ExportService`. Отражать `ExportConfig.smart_cut` и `SmartCutStats` согласно `CORE_SCHEMA.md` §3.7.1 (исполнение Smart Cut — v1.1, `4.20`). Отмена активной или указанной задачи через `ExportCommand::CancelExport` возвращает обновлённый статус.
   - **Приёмка.** Интеграционные тесты проверяют конкурирующие правки с одной ревизией, атомарный отказ и откат за один шаг, пустую историю, неизвестный `job_id` и холодный аудиокэш. При активном drag/gizmo с `PreviewOverride` или открытом `Recover / Discard` все четыре операции изменения проекта возвращают `BusyInteractiveEdit { revision }` без мутации. Чтение доступно, `ViewportDisplayOptions` (включая `bypass_all_fx`) правки не блокируют. Проверить успешный повтор запроса после `MouseUp`/`Escape` или закрытия диалога.
-- [ ] **5.2B. Рендер кадров и контакт-листов (3 инструмента).**
+- [x] **5.2B. Рендер кадров и контакт-листов (3 инструмента).**
   - `render_frame`, `render_frames_batch` и `render_contact_sheet` используют общую оркестрацию `kerframe-session`, пригодную для headless-режима `6.1`. В GUI передавать UI-`GpuContext` через хост. В фоновом потоке отправлять каждый кадр отдельно через `GpuContext::run_background_job` (`BackgroundPacer`). Между кадрами уступать очередь UI, в том числе при активном экспорте.
   - Фоновые GPU-задачи на UI-устройстве (`render_frame`, `render_frames_batch`, `render_contact_sheet`, `export_still_frame`) используют отдельный экземпляр `Compositor` с собственными `work_texture` и staging-пулом на том же `wgpu::Device`/`Queue`; координация с превью через `BackgroundPacer` (per-frame yield) без блокировки `PreviewRenderer` (`MEDIA_AND_RENDER.md` 2.1).
   - `Compositor` рендерит сразу в чётные `(target_w, target_h)` с сохранением пропорций без промежуточного 4K-кадра и CPU-ресайза. Для одиночного кадра и пакета `max_width` по умолчанию `min(1280, canvas.width)`, диапазон `[64; canvas.width]`. Для контакт-листа `tile_width` по умолчанию 320, диапазон `[64; 1024]`.
@@ -146,7 +146,7 @@
 
 - [ ] Внешний MCP-клиент (Claude Code / Cursor) управляет открытым редактором без рассинхрона UI; транспорт использует Unix Socket/Named Pipe или loopback TCP только с per-session Bearer-токеном и проверкой `Origin`/`Host`.
 - [ ] Любое действие агента откатывается одним `Ctrl+Z` или `undo`; невалидная транзакция не меняет проект; `BusyInteractiveEdit` защищает активный drag без потери правок; `cancel_export`/`undo` возвращают структурированные ошибки на неизвестный `job_id`/пустой `Undo`.
-- [ ] `render_frame`/`render_frames_batch`/`render_contact_sheet` совпадают с превью/экспортом; лимиты `render_*` (`max_width` в `[64; canvas.width]`, `tile_width` в `[64; 1024]`, `times_us` ≤ 32/64) соблюдаются и покрыты тестами; `kerframe-mcp` зависит только от `kerframe-core` (+ `McpHost`).
+- [x] `render_frame`/`render_frames_batch`/`render_contact_sheet` совпадают с превью/экспортом; лимиты `render_*` (`max_width` в `[64; canvas.width]`, `tile_width` в `[64; 1024]`, `times_us` ≤ 32/64) соблюдаются и покрыты тестами; `kerframe-mcp` зависит только от `kerframe-core` (+ `McpHost`).
 
 ### DoD
 

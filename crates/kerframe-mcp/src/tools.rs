@@ -1,11 +1,13 @@
 use crate::{McpError, McpHost, PeaksRequest, SilenceRequest};
+use base64::prelude::{BASE64_STANDARD, Engine as _};
+use kerframe_core::model::render::{FrameOutput, FrameRenderRequest, RenderQuality};
 use kerframe_core::{
     EditCommand, EditSource, ProjectEvent, ProjectSnapshot, TimeUs, TrackId, Transaction,
     export::ExportConfig,
 };
 use rmcp::{
     handler::server::common::schema_for_type,
-    model::{CallToolRequestParams, CallToolResponse, CallToolResult, Tool},
+    model::{CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Tool},
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, de::DeserializeOwned};
@@ -56,6 +58,91 @@ struct Job {
     job_id: Option<String>,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RenderFrame {
+    #[schemars(range(min = 0))]
+    time_us: TimeUs,
+    max_width: Option<u32>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RenderBatch {
+    #[schemars(length(min = 1, max = 32))]
+    times_us: Vec<TimeUs>,
+    max_width: Option<u32>,
+    #[serde(default)]
+    quality: RenderQuality,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ContactSheet {
+    #[schemars(length(min = 1, max = 64))]
+    times_us: Vec<TimeUs>,
+    tile_width: Option<u32>,
+    #[schemars(range(min = 3, max = 4))]
+    columns: Option<u32>,
+}
+
+async fn render(host: &dyn McpHost, name: &str, args: Value) -> Result<CallToolResponse, McpError> {
+    let request = match name {
+        "render_frame" => {
+            let frame: RenderFrame = parse(args)?;
+            FrameRenderRequest {
+                times_us: vec![frame.time_us],
+                output: FrameOutput::Frames {
+                    max_width: frame.max_width,
+                    quality: RenderQuality::HighQuality,
+                },
+            }
+        }
+        "render_frames_batch" => {
+            let batch: RenderBatch = parse(args)?;
+            FrameRenderRequest {
+                times_us: batch.times_us,
+                output: FrameOutput::Frames {
+                    max_width: batch.max_width,
+                    quality: batch.quality,
+                },
+            }
+        }
+        "render_contact_sheet" => {
+            let sheet: ContactSheet = parse(args)?;
+            let columns = sheet
+                .columns
+                .unwrap_or(if sheet.times_us.len() <= 9 { 3 } else { 4 });
+            FrameRenderRequest {
+                times_us: sheet.times_us,
+                output: FrameOutput::ContactSheet {
+                    tile_width: sheet.tile_width.unwrap_or(320),
+                    columns,
+                },
+            }
+        }
+        _ => return Err(McpError::Unsupported("Unknown tool".into())),
+    };
+    request
+        .validate()
+        .map_err(|reason| McpError::Validation(reason.to_string()))?;
+
+    let images = host.render_frames(request).await?;
+    let mut metadata = json!(images);
+    if name == "render_frame" {
+        metadata["time_us"] = json!(images.times_us.first());
+    }
+    let mut response = CallToolResult::structured(metadata);
+    response.content.extend(
+        images
+            .jpeg
+            .into_iter()
+            .map(|bytes| ContentBlock::image(BASE64_STANDARD.encode(bytes), "image/jpeg")),
+    );
+
+    Ok(response.into())
+}
+
 fn tool<T: JsonSchema + 'static>(name: &'static str, description: &'static str) -> Tool {
     Tool::new(name, description, schema_for_type::<T>())
 }
@@ -82,6 +169,18 @@ pub(super) fn catalog() -> Vec<Tool> {
         tool::<ImportSubtitles>(
             "import_subtitles",
             "Import SRT, ASS or JSON cues into an overlay text track. Omit track_id to create a track.",
+        ),
+        tool::<RenderFrame>(
+            "render_frame",
+            "Render one JPEG at a timeline time in microseconds. Default maximum width is 1280.",
+        ),
+        tool::<RenderBatch>(
+            "render_frames_batch",
+            "Render up to 32 JPEGs in request order. Preview uses cached frames. HighQuality renders directly.",
+        ),
+        tool::<ContactSheet>(
+            "render_contact_sheet",
+            "Render up to 64 samples into a JPEG grid in request order. Default tile width is 320.",
         ),
         tool::<PeaksRequest>(
             "get_audio_peaks",
@@ -226,6 +325,9 @@ pub(super) async fn dispatch(
                     .await?
                     .event
             )
+        }
+        "render_frame" | "render_frames_batch" | "render_contact_sheet" => {
+            return render(host, &request.name, args).await;
         }
         "get_audio_peaks" => json!(host.audio_peaks(parse(args)?).await?),
         "detect_silences" => {
