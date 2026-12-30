@@ -1190,3 +1190,35 @@ fn paused_seek_preempts_prefetch_without_switching_to_keyframes() {
     );
     assert!(!MediaRequest::from_frame_request(&frame, priority, mode).latest_wins);
 }
+
+#[test]
+fn changing_display_rate_retargets_the_next_frame_at_a_fixed_clock()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut project = project_with_canvas(16, 16);
+    project.canvas.fps = Rational::new(120, 1);
+    let project = snapshot(project);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let renderer = PreviewRenderer::spawn_with_config(
+        move |request: &PreviewRequest| {
+            let _ = tx.send(request.playhead_us);
+            raster(request)
+        },
+        PreviewRendererConfig {
+            clock: Some(Arc::new(TestClock::new(6_000, true))),
+            vsync_interval: Duration::ZERO,
+        },
+    )?;
+    let timeout = Duration::from_secs(2);
+
+    renderer.request(request(&project, 0, PreviewScale::Full));
+
+    assert_eq!(rx.recv_timeout(timeout)?, 0);
+    assert_eq!(rx.recv_timeout(timeout)?, 16_667);
+
+    renderer.set_vsync_interval(Duration::from_nanos(2_777_778));
+
+    assert_eq!(rx.recv_timeout(timeout)?, 8_333);
+    assert_eq!(renderer.vsync_interval(), Duration::from_nanos(2_777_778));
+
+    Ok(())
+}

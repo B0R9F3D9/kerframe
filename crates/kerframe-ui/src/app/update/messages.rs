@@ -434,6 +434,10 @@ impl App {
                 }
                 Task::none()
             }
+            Message::WindowMoved => {
+                self.sync_display_interval();
+                Task::none()
+            }
             Message::WindowResized(size) => {
                 self.viewport_size = size;
                 if let Some(state) = self.settings_modal.as_mut() {

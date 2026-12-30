@@ -777,6 +777,10 @@ impl App {
     fn window_subscriptions(&self) -> Vec<Subscription<Message>> {
         let window_open = iced::window::open_events().map(Message::WindowOpened);
         let window_close = iced::window::close_requests().map(|_| Message::CloseRequested);
+        let window_move = iced::event::listen_with(|event, _, _| {
+            matches!(event, iced::Event::Window(iced::window::Event::Moved(_)))
+                .then_some(Message::WindowMoved)
+        });
         let window_resize =
             iced::window::resize_events().map(|(_, size)| Message::WindowResized(size));
         let color_space = if cfg!(target_os = "macos")
@@ -787,7 +791,13 @@ impl App {
         } else {
             Subscription::none()
         };
-        vec![window_open, window_close, window_resize, color_space]
+        vec![
+            window_open,
+            window_close,
+            window_move,
+            window_resize,
+            color_space,
+        ]
     }
 
     fn event_stream_subscriptions(&self) -> Vec<Subscription<Message>> {

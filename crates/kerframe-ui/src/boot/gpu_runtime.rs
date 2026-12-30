@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use kerframe_core::settings::GpuAdapterPolicy;
 use kerframe_render::GpuContext;
+use std::time::Duration;
 use tokio::sync::Notify;
 
 /// Device-lost information delivered to the UI thread.
@@ -26,8 +27,16 @@ pub struct GpuContextSlot {
     notify: Notify,
 }
 
+fn display_interval(millihertz: Option<u32>) -> Duration {
+    let Some(rate) = millihertz.filter(|rate| *rate > 0) else {
+        return kerframe_session::DEFAULT_VSYNC_INTERVAL;
+    };
+
+    Duration::from_nanos(1_000_000_000_000_u64.div_ceil(u64::from(rate)))
+}
+
 impl GpuContextSlot {
-    pub(crate) fn frame_budget_us(&self) -> f32 {
+    pub(crate) fn frame_interval(&self) -> Duration {
         let window = self
             .window
             .lock()
@@ -35,10 +44,9 @@ impl GpuContextSlot {
             .upgrade();
         let mhz = window
             .and_then(|w| w.current_monitor())
-            .and_then(|m| m.refresh_rate_millihertz())
-            .filter(|hz| *hz > 0)
-            .unwrap_or(60000);
-        1e9 / mhz as f32
+            .and_then(|m| m.refresh_rate_millihertz());
+
+        display_interval(mhz)
     }
 
     #[must_use]
@@ -328,6 +336,26 @@ fn editor_backends() -> wgpu::Backends {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn display_interval_preserves_fractional_refresh_and_defaults_to_sixty_hz() {
+        assert_eq!(
+            super::display_interval(None),
+            Duration::from_nanos(16_666_667)
+        );
+        assert_eq!(
+            super::display_interval(Some(0)),
+            super::display_interval(None)
+        );
+        assert_eq!(
+            super::display_interval(Some(59_940)),
+            Duration::from_nanos(16_683_351)
+        );
+        assert_eq!(
+            super::display_interval(Some(360_000)),
+            Duration::from_nanos(2_777_778)
+        );
+    }
+
     #[test]
     fn editor_uses_native_backend_only() {
         let backends = super::editor_backends();
