@@ -96,7 +96,7 @@ check-dag: ## Enforce workspace dependencies and UI module boundaries
 		crate="$$1"; depth="$$2"; \
 		set -- -p "$$crate" --all-features --edges normal --prefix none -f '{p}'; \
 		if [ -n "$$depth" ]; then set -- "$$@" --depth "$$depth"; fi; \
-		tree="$$($(CARGO) tree "$$@")" || exit 1; \
+		tree="$$($(CARGO) tree --locked "$$@")" || exit 1; \
 		printf '%s\n' "$$tree" | awk 'NF {print $$1}' | sort -u; \
 	}; \
 	check_internal() { \
@@ -119,7 +119,7 @@ check-dag: ## Enforce workspace dependencies and UI module boundaries
 		fi; \
 	}; \
 	check_direct_forbidden() { \
-		direct="$$($(CARGO) tree -p "$$1" --all-features --edges normal --depth 1 --prefix none -f '{p}' | awk 'NF {print $$1}' | sort -u)"; \
+		direct="$$($(CARGO) tree --locked -p "$$1" --all-features --edges normal --depth 1 --prefix none -f '{p}' | awk 'NF {print $$1}' | sort -u)"; \
 		bad="$$(printf '%s\n' "$$direct" | grep -E "$$2" | grep -Ev "^$$1$$" || true)"; \
 		if [ -n "$$bad" ]; then \
 			echo "DAG violation: $$1 has disallowed direct dependencies:"; \
@@ -146,7 +146,7 @@ check-dag: ## Enforce workspace dependencies and UI module boundaries
 	check_direct_forbidden kerframe-ui '^kerframe-(media|audio)$$'; \
 	check_internal kerframe-cli '^kerframe-(core|media|audio|render|session|design|ui|mcp|cli)$$'; \
 	check_forbidden kerframe-cli '^kerframe-design$$' 1; \
-	workspace="$$($(CARGO) tree --workspace --edges normal --depth 0 --prefix none -f '{p}')"; \
+	workspace="$$($(CARGO) tree --locked --workspace --edges normal --depth 0 --prefix none -f '{p}')"; \
 	members="$$(printf '%s\n' "$$workspace" | awk 'NF {print $$1}' | sort -u)"; \
 	if [ "$$members" != "$$(printf '%s\n' $$checked | sort -u)" ]; then \
 		echo "DAG violation: workspace members differ from checked crates:"; \
@@ -159,7 +159,7 @@ check-dag: ## Enforce workspace dependencies and UI module boundaries
 
 check-wgpu: ## Ensure exactly one wgpu version (and one major) in the workspace
 	@set -eu; \
-	versions="$$($(CARGO) tree --workspace --edges normal --prefix none --no-dedupe -f '{p}' | awk '$$1 == "wgpu" {print $$2}' | sed 's/^v//' | sort -u)"; \
+	versions="$$($(CARGO) tree --locked --workspace --edges normal --prefix none --no-dedupe -f '{p}' | awk '$$1 == "wgpu" {print $$2}' | sed 's/^v//' | sort -u)"; \
 	count="$$(echo "$$versions" | grep -c . || true)"; \
 	majors="$$(echo "$$versions" | awk -F. 'NF {print $$1}' | sort -u | grep -c . || true)"; \
 	if [ "$$count" -ne 1 ] || [ "$$majors" -ne 1 ]; then \

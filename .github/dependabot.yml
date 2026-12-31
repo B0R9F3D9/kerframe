@@ -1,28 +1,43 @@
 version: 2
 updates:
-  - package-ecosystem: "cargo"
-    directory: "/"
+  - package-ecosystem: cargo
+    directory: /
     schedule:
-      interval: "monthly"
-      day: "sunday"
-    open-pull-requests-limit: 1
+      interval: monthly
+    open-pull-requests-limit: 4
+    commit-message:
+      prefix: build
     ignore:
-      # wgpu is pinned to iced_wgpu 0.14 (^27.0)
-      - dependency-name: "wgpu"
-        update-types: ["version-update:semver-major"]
-      # rsmpeg ABI is pinned to FFmpeg 8.x
-      - dependency-name: "rsmpeg"
-        update-types: ["version-update:semver-major"]
+      - dependency-name: wgpu
+        update-types: [version-update:semver-major]
+      - dependency-name: rsmpeg
+        update-types: [version-update:semver-major, version-update:semver-minor]
+      # Patch releases may supersede the local 0.14.0 patches in Cargo.lock.
+      - dependency-name: "iced*"
+        update-types:
+          [version-update:semver-major, version-update:semver-minor, version-update:semver-patch]
+      - dependency-name: "bindgen*"
+        update-types:
+          [version-update:semver-major, version-update:semver-minor, version-update:semver-patch]
     groups:
-      rust-deps:
+      rust-patches:
         patterns: ["*"]
+        update-types: [patch]
+      async-runtime:
+        patterns: ["tokio*", "hyper*", "tower-*"]
+        update-types: [minor]
+      serialization:
+        patterns: ["serde*", "schemars*"]
+        update-types: [minor]
 
-  - package-ecosystem: "github-actions"
-    directory: "/"
+  - package-ecosystem: github-actions
+    directory: /
     schedule:
-      interval: "monthly"
-      day: "sunday"
-    open-pull-requests-limit: 1
+      interval: monthly
+    open-pull-requests-limit: 2
+    commit-message:
+      prefix: ci
     groups:
       actions:
         patterns: ["*"]
+        update-types: [minor, patch]

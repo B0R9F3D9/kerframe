@@ -1,0 +1,22 @@
+Kerframe third-party notices
+
+FFmpeg is dynamically linked under the GNU Lesser General Public License.
+See FFMPEG-LICENSE.txt in the distribution and https://ffmpeg.org/.
+Linux and Windows use the BtbN LGPL shared builds from
+https://github.com/BtbN/FFmpeg-Builds/releases/tag/autobuild-2026-02-28-12-59
+Build recipes and patches: https://github.com/BtbN/FFmpeg-Builds
+macOS uses https://ffmpeg.org/releases/ffmpeg-8.0.1.tar.xz.
+The build configuration is included in FFMPEG-CONFIG.txt.
+
+This software is based in part on the work of the Independent JPEG Group.
+
+Rust dependencies
+{{#each licenses}}
+
+{{name}} ({{id}})
+{{#each used_by}}
+  {{crate.name}} {{crate.version}}
+{{/each}}
+
+{{{text}}}
+{{/each}}

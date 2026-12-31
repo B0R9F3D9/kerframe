@@ -35,10 +35,6 @@ crc32fast = "1"
 
 # Media (all FFmpeg/rsmpeg FFI stays in kerframe-media)
 rsmpeg = { version = "0.18.0", features = ["link_system_ffmpeg"] }
-bindgen_upstream = { package = "bindgen", version = "=0.73.2", default-features = false, features = [
-  "logging",
-  "runtime",
-] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 blake3 = "1"
 directories = "6"
@@ -152,10 +148,6 @@ kerframe-audio = { path = "crates/kerframe-audio" }
 kerframe-design = { path = "crates/kerframe-design" }
 kerframe-ui = { path = "crates/kerframe-ui" }
 kerframe-mcp = { path = "crates/kerframe-mcp" }
-
-[workspace.lints.cargo]
-# The dependency catalog is pre-declared for Phases 1-3; crates pull entries as they are implemented.
-unused_workspace_dependencies = "allow"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
