@@ -81,6 +81,7 @@ struct ControlState {
     scrub_last_seek_at: Option<Instant>,
     deadline: Option<(u64, Instant)>,
     preroll: Option<PrerollWait>,
+    preroll_timeout: Duration,
     next_preroll_token: u64,
     has_timer: bool,
     shutdown: bool,
@@ -261,7 +262,7 @@ impl ControllerInner {
             state.preroll = Some(PrerollWait {
                 token,
                 view_key,
-                deadline: Instant::now() + PREROLL_TIMEOUT,
+                deadline: Instant::now() + state.preroll_timeout,
             });
             self.wake.notify_all();
         } else {
@@ -317,6 +318,7 @@ impl PreviewController {
                 scrub_last_seek_at: None,
                 deadline: None,
                 preroll: None,
+                preroll_timeout: PREROLL_TIMEOUT,
                 next_preroll_token: 0,
                 has_timer: false,
                 shutdown: false,
@@ -485,6 +487,11 @@ impl PreviewController {
 
     pub fn set_backend(&self, backend: Option<Arc<dyn PreviewBackend>>) {
         self.inner.lock_state().backend = backend;
+    }
+
+    #[cfg(test)]
+    fn set_preroll_timeout(&self, timeout: Duration) {
+        self.inner.lock_state().preroll_timeout = timeout;
     }
 
     #[must_use]
@@ -1341,6 +1348,7 @@ mod tests {
         let snapshot = snapshot();
         let controller =
             PreviewController::new(snapshot, PreviewScale::Full, Arc::clone(&transport));
+        controller.set_preroll_timeout(Duration::from_secs(5));
         let backend = Arc::new(GatedBackend {
             complete: std::sync::atomic::AtomicBool::new(false),
             view_key: Mutex::new(None),
