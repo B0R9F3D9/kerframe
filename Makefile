@@ -170,7 +170,12 @@ check-wgpu: ## Ensure exactly one wgpu version (and one major) in the workspace
 		echo "$$versions"; \
 		exit 1; \
 	fi; \
-	echo "wgpu OK: $$versions"
+	naga="$$(awk '$$1 == "name" && $$3 == "\"naga\"" {getline; gsub(/"/, "", $$3); print $$3}' Cargo.lock)"; \
+	if [ "$$(echo "$$naga" | grep -c . || true)" -ne 1 ] || [ "$${naga%.*}" != "$${versions%.*}" ]; then \
+		echo "Expected one Naga version matching wgpu $$versions major.minor, found $$naga"; \
+		exit 1; \
+	fi; \
+	echo "wgpu $$versions and Naga $$naga OK"
 
 lint-default: ## Clippy on default features (all targets, warnings denied)
 	$(CARGO) clippy --workspace --all-targets -- -D warnings

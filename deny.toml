@@ -51,6 +51,7 @@ workspace-default-features = "allow"
 external-default-features = "allow"
 # FFmpeg access is centralized through rsmpeg/rusty_ffmpeg inside kerframe-media.
 deny = [
+    { name = "naga", deny-multiple-versions = true },
     "ffmpeg-next",
     "ffmpeg-sys-next",
     "ffmpeg-sys",
