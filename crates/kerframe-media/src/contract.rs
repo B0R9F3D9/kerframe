@@ -42,6 +42,9 @@ pub enum MediaError {
     #[error("decode failed: {0}")]
     Decode(String),
 
+    #[error("unsupported color matrix: BT.2020 constant luminance")]
+    UnsupportedConstantLuminance,
+
     #[error("unsupported media: {0}")]
     Unsupported(String),
 
@@ -84,6 +87,7 @@ impl From<MediaError> for FrameError {
         match error {
             MediaError::AssetOffline(id) | MediaError::AssetNotFound(id) => Self::Offline(id),
             MediaError::Decode(message) => Self::Decode(message),
+            MediaError::UnsupportedConstantLuminance => Self::UnsupportedConstantLuminance,
             MediaError::Unsupported(message) => Self::Unsupported(message),
             MediaError::InvalidData(message) => Self::InvalidData(message),
             MediaError::Cancelled(message) => Self::Cancelled(message),
@@ -97,6 +101,7 @@ impl From<FrameError> for MediaError {
         match error {
             FrameError::Offline(id) => Self::AssetOffline(id),
             FrameError::Decode(message) => Self::Decode(message),
+            FrameError::UnsupportedConstantLuminance => Self::UnsupportedConstantLuminance,
             FrameError::Unsupported(message) => Self::Unsupported(message),
             FrameError::InvalidData(message) => Self::InvalidData(message),
             FrameError::Cancelled(message) => Self::Cancelled(message),

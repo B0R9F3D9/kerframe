@@ -362,6 +362,9 @@ impl SceneEncodeState<'_> {
                 )?;
                 (Some(view), uploaded_bytes)
             }
+            LayerContent::UnsupportedConstantLuminance => {
+                return Err(RenderError::UnsupportedConstantLuminance);
+            }
             LayerContent::Placeholder => (None, None),
         };
         if let Some(bytes) = uploaded {

@@ -188,7 +188,7 @@ fn color_from_frames(
         .or_else(|| secondary.and_then(matrix_from_frame))
         .unwrap_or(fallback.matrix);
     if matrix == ColorMatrix::Bt2020Cl {
-        return Err(MediaError::Unsupported("BT.2020 constant luminance".into()));
+        return Err(MediaError::UnsupportedConstantLuminance);
     }
 
     let range = range_from_frame(primary)
@@ -762,7 +762,7 @@ fn sws_colorspace(matrix: ColorMatrix, width: usize, height: usize) -> Result<i3
         ColorMatrix::Bt709 => ffi::SWS_CS_ITU709,
         ColorMatrix::Bt601 => ffi::SWS_CS_ITU601,
         ColorMatrix::Bt2020Cl => {
-            return Err(MediaError::Unsupported("BT.2020 constant luminance".into()));
+            return Err(MediaError::UnsupportedConstantLuminance);
         }
         ColorMatrix::Bt2020Ncl => ffi::SWS_CS_BT2020,
         ColorMatrix::Unknown => {

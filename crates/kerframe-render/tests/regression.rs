@@ -1706,3 +1706,34 @@ fn masked_chroma_key_and_grade_follow_stack_order_on_premultiplied_input() -> Re
     assert_eq!(pixel_rgba(&last, 32, 8, 16), pixel_rgba(&first, 32, 24, 16));
     Ok(())
 }
+
+#[test]
+fn constant_luminance_errors_reach_compositor_without_a_placeholder() {
+    struct Unsupported;
+    impl FrameProvider for Unsupported {
+        fn frames(&mut self, _: &FrameRequest<'_>) -> Result<FrameSet, FrameError> {
+            Err(FrameError::UnsupportedConstantLuminance)
+        }
+    }
+    let (gpu, compositor) = setup();
+    let project = single_layer_project(8);
+    let frame = solid_p010(
+        8,
+        8,
+        512,
+        512,
+        512,
+        color_meta(ColorMatrix::Bt2020Cl, ColorRange::Limited),
+    );
+    let mut supplied = MockProvider::new().with("src", frame);
+
+    let providers: [&mut dyn FrameProvider; 2] = [&mut Unsupported, &mut supplied];
+    for provider in providers {
+        let result = compositor.render_rgba8(&gpu.device, &gpu.queue, &project, 0, provider, 8, 8);
+
+        assert!(matches!(
+            result,
+            Err(RenderError::UnsupportedConstantLuminance)
+        ));
+    }
+}

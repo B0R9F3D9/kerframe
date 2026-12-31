@@ -1308,6 +1308,7 @@ fn layer_makes_backdrop_opaque(layer: &PreparedLayer) -> bool {
             .any(|fx| matches!(fx.kind, crate::scene::PreEffect::ChromaKey { .. }))
         && layer.geometry.covers_clip_viewport()
         && match &layer.content {
+            LayerContent::UnsupportedConstantLuminance => false,
             LayerContent::Placeholder => true,
             LayerContent::Frame(frame) => frame_alpha_is_opaque(frame),
         }

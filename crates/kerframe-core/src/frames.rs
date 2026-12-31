@@ -676,6 +676,9 @@ pub enum FrameError {
     #[error("decode failed: {0}")]
     Decode(String),
 
+    #[error("unsupported color matrix: BT.2020 constant luminance")]
+    UnsupportedConstantLuminance,
+
     #[error("unsupported media: {0}")]
     Unsupported(String),
 

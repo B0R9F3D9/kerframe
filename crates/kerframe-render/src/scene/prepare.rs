@@ -24,6 +24,8 @@ use super::preview::{PreviewOverride, video_fade_factor_with_override};
 
 /// Source content of a prepared layer.
 pub enum LayerContent {
+    /// Unsupported source color must abort delivery even when the decoder returns no pixels.
+    UnsupportedConstantLuminance,
     /// A validated decoded frame rendered through the input path (Input Convert Pass, or a
     /// direct sRGB upload for fully opaque RGBA/BGRA).
     Frame(VideoFrame),
@@ -599,6 +601,14 @@ fn resolve_content(
             );
             placeholder_layer(fallback_dims.0, fallback_dims.1, quarters)
         }
+        Err(kerframe_core::frames::FrameError::UnsupportedConstantLuminance) => (
+            LayerContent::UnsupportedConstantLuminance,
+            fallback_dims.0,
+            fallback_dims.1,
+            sar_unit,
+            quarters,
+            None,
+        ),
         Err(error) => {
             tracing::debug!(
                 asset = %asset.id,
