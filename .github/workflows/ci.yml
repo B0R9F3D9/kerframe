@@ -55,11 +55,16 @@ jobs:
               - 'Makefile'
               - 'release-please-config.json'
               - '.release-please-manifest.json'
+              - '!.github/dependabot.yml'
+              - '!.github/workflows/pr-title.yml'
+              - '!.github/workflows/advisories.yml'
+              - '!scripts/lucide-font.py'
             package:
               - 'scripts/**'
               - '.github/actions/setup-ffmpeg/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
+              - 'crates/**/build.rs'
               - 'about.toml'
               - 'assets/fonts/**'
               - 'vendor/**/LICENSE'
@@ -95,6 +100,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-targets: false
+          cache-directories: ~/.cargo/advisory-dbs
           save-if: ${{ github.ref == 'refs/heads/main' }}
           key: static
       - uses: taiki-e/install-action@2e53f2042a857e0917426871cbe3f2a9280eba17 # v2.91.14
@@ -119,9 +125,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: linux, os: ubuntu-24.04, label: Linux llvmpipe, backend: vulkan, software: "1", ffmpeg_script: scripts/setup-ffmpeg-linux.sh }
-          - { id: windows, os: windows-2025, label: Windows WARP, backend: dx12, software: "1", ffmpeg_script: scripts/setup-ffmpeg-win.ps1 }
-          - { id: macos, os: macos-15, label: macOS Metal, backend: metal, software: "0", ffmpeg_script: scripts/ci/macos-ffmpeg.sh }
+          - { id: linux, os: ubuntu-24.04, label: Linux llvmpipe, backend: vulkan, software: "1" }
+          - { id: windows, os: windows-2025, label: Windows WARP, backend: dx12, software: "1" }
+          - { id: macos, os: macos-15, label: macOS Metal, backend: metal, software: "0" }
     env:
       WGPU_BACKEND: ${{ matrix.backend }}
       KERFRAME_FORCE_SOFTWARE_ADAPTER: ${{ matrix.software }}
@@ -129,6 +135,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Exclude build paths from Windows Defender scanning
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE" -ErrorAction SilentlyContinue
+          Add-MpPreference -ExclusionPath "$env:USERPROFILE\.cargo" -ErrorAction SilentlyContinue
       - uses: ./.github/actions/setup-ffmpeg
       - uses: taiki-e/install-action@2e53f2042a857e0917426871cbe3f2a9280eba17 # v2.91.14
         with:
@@ -139,7 +151,7 @@ jobs:
         with:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          key: ffmpeg-${{ env.FFMPEG_BUILD }}-${{ hashFiles(matrix.ffmpeg_script) }}
+          key: ffmpeg-${{ env.FFMPEG_BUILD }}
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: Default and minimal feature checks
@@ -158,20 +170,6 @@ jobs:
           cargo build --locked --all-features -p kerframe-cli
           target/debug/kerframe doctor --skip-encoder-probe --output "$RUNNER_TEMP/doctor-bundle.zip"
           target/debug/kerframe bench --resolution 1080p --frames 12 --warmup 2 --format nv12 --json > "$RUNNER_TEMP/bench.json"
-      - uses: taiki-e/install-action@2e53f2042a857e0917426871cbe3f2a9280eba17 # v2.91.14
-        if: runner.os != 'Linux' && (github.event_name != 'pull_request' || needs.changes.outputs.package == 'true')
-        with:
-          tool: cargo-about@0.9.3
-      - name: Bundle smoke
-        if: runner.os != 'Linux' && (github.event_name != 'pull_request' || needs.changes.outputs.package == 'true')
-        shell: bash
-        env:
-          CARGO_PROFILE_DIST_OPT_LEVEL: "1"
-          CARGO_PROFILE_DIST_LTO: "false"
-          CARGO_PROFILE_DIST_CODEGEN_UNITS: "16"
-        run: |
-          bash scripts/ci/bundle.sh smoke
-          rm -rf target/dist
       - name: Upload diagnostics
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -180,9 +178,6 @@ jobs:
           path: |
             ${{ runner.temp }}/doctor-bundle.zip
             ${{ runner.temp }}/bench.json
-            ${{ runner.temp }}/linked.txt
-            ${{ runner.temp }}/kerframe-smoke/FFMPEG-CONFIG.txt
-            ${{ runner.temp }}/bundle-doctor.zip
             target/nextest/ci/junit.xml
           if-no-files-found: ignore
       - name: Test and timing summary
@@ -205,6 +200,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-ffmpeg
+        with:
+          linker: none
+          vulkan: "false"
       - name: Install minimum supported Rust
         run: |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["rust-version"])')
@@ -216,14 +214,24 @@ jobs:
         with:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          key: msrv-${{ env.FFMPEG_BUILD }}-${{ hashFiles('scripts/setup-ffmpeg-linux.sh') }}
+          key: msrv-${{ env.FFMPEG_BUILD }}
       - run: cargo check --workspace --locked
 
   dist:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-24.04
+    if: >-
+      needs.changes.outputs.code == 'true' &&
+      (github.event_name != 'pull_request' || needs.changes.outputs.package == 'true')
+    name: Dist smoke (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { id: linux, os: ubuntu-24.04, label: Linux }
+          - { id: windows, os: windows-2025, label: Windows }
+          - { id: macos, os: macos-15, label: macOS }
     env:
       CARGO_PROFILE_DIST_OPT_LEVEL: "1"
       CARGO_PROFILE_DIST_LTO: "false"
@@ -241,16 +249,18 @@ jobs:
         with:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          key: dist-${{ env.FFMPEG_BUILD }}-${{ hashFiles('scripts/setup-ffmpeg-linux.sh') }}
+          key: dist-${{ env.FFMPEG_BUILD }}
       - uses: taiki-e/install-action@2e53f2042a857e0917426871cbe3f2a9280eba17 # v2.91.14
         with:
           tool: cargo-about@0.9.3
-      - run: bash scripts/ci/bundle.sh smoke
+      - name: Bundle smoke
+        shell: bash
+        run: bash scripts/ci/bundle.sh smoke
       - name: Upload diagnostics
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: diagnostics-dist
+          name: diagnostics-dist-${{ matrix.id }}
           path: |
             ${{ runner.temp }}/linked.txt
             ${{ runner.temp }}/kerframe-smoke/FFMPEG-CONFIG.txt
@@ -266,8 +276,9 @@ jobs:
       - name: Require each applicable job
         env:
           JOBS: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
         run: |
-          jq -e '
+          jq -e --arg event "$EVENT" '
             (.changes.result == "success") and
             (.changes.outputs.code | . == "true" or . == "false") and
             (.changes.outputs.package | . == "true" or . == "false") and
@@ -275,7 +286,9 @@ jobs:
                .static-checks.result == "success" and
                .workspace.result == "success" and
                .msrv.result == "success" and
-               .dist.result == "success"
+               (if ($event == "pull_request" and .changes.outputs.package != "true")
+                then .dist.result == "skipped"
+                else .dist.result == "success" end)
              else
                all((.static-checks, .workspace, .msrv, .dist); .result == "skipped")
              end)

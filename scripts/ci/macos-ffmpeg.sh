@@ -8,11 +8,15 @@ jobs="$(sysctl -n hw.ncpu)"
 export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ENV_HINTS=1
 trap 'rm -rf -- "$work"' EXIT
 
+missing=()
 for tool in pkg-config cmake meson ninja; do
     if ! command -v "$tool" >/dev/null 2>&1; then
-        brew install "$tool"
+        missing+=("$tool")
     fi
 done
+if ((${#missing[@]} > 0)); then
+    brew install "${missing[@]}"
+fi
 
 rm -rf -- "$prefix"
 mkdir -p "$deps" "$prefix/licenses"

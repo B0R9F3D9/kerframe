@@ -3,8 +3,11 @@ description: Install FFmpeg 8 shared libraries and native build prerequisites
 
 inputs:
   linker:
-    description: Linux linker for the Rust target (mold for tests, lld for DT_RPATH release bundles)
+    description: Linux linker for the Rust target (mold for tests, lld for DT_RPATH release bundles, none for check-only)
     default: mold
+  vulkan:
+    description: Install Vulkan runtime and software drivers on Linux
+    default: "true"
 
 runs:
   using: composite
@@ -14,16 +17,34 @@ runs:
       shell: bash
       env:
         LINKER: ${{ inputs.linker }}
+        VULKAN: ${{ inputs.vulkan }}
       run: |
-        sudo apt-get update
-        sudo apt-get install -y --no-install-recommends pkg-config libclang-dev clang lld mold libasound2-dev libvulkan1 mesa-vulkan-drivers
-        if [[ "$LINKER" == "lld" ]]; then
-          ld_flag="-fuse-ld=lld"
-        else
-          ld_flag="-fuse-ld=mold"
+        packages=(pkg-config libclang-dev libasound2-dev)
+        if [[ "$VULKAN" == "true" ]]; then
+          packages+=(libvulkan1 mesa-vulkan-drivers)
         fi
-        echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
-        echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=$ld_flag" >> "$GITHUB_ENV"
+        ld_flag=""
+        case "$LINKER" in
+          mold)
+            packages+=(clang mold)
+            ld_flag="-fuse-ld=mold"
+            ;;
+          lld)
+            packages+=(clang lld)
+            ld_flag="-fuse-ld=lld"
+            ;;
+          none) ;;
+          *)
+            echo "unknown linker: $LINKER" >&2
+            exit 1
+            ;;
+        esac
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends "${packages[@]}"
+        if [[ -n "$ld_flag" ]]; then
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=$ld_flag" >> "$GITHUB_ENV"
+        fi
 
     - name: Cache FFmpeg 8 (Linux)
       if: runner.os == 'Linux'
