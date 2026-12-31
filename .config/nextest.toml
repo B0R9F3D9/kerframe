@@ -3,3 +3,11 @@ fail-fast = false
 
 [profile.ci.junit]
 path = "junit.xml"
+
+[test-groups.gpu]
+max-threads = 1
+
+[[profile.ci.overrides]]
+platform = 'cfg(target_os = "macos")'
+filter = 'package(kerframe-render) | test(gpu)'
+test-group = 'gpu'
