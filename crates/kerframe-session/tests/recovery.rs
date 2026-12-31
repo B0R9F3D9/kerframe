@@ -491,7 +491,7 @@ fn recovered_relative_assets_resolve_against_original_project_directory()
             ..AssetMetadata::default()
         },
     ));
-    refresh_asset_statuses(&mut project, &project_dir);
+    refresh_asset_statuses(&mut project, Some(&project_dir));
     assert_eq!(
         project.assets[&AssetId::from("clip")].status,
         AssetStatus::Online
@@ -747,5 +747,109 @@ fn journal_replay_does_not_coalesce_separate_resolved_transactions()
         .map(|(_, _, clip)| clip)
         .ok_or("clip-a missing")?;
     assert!((clip.transform.opacity.sample(0) - 0.8).abs() < 1e-6);
+    Ok(())
+}
+
+#[test]
+fn untitled_emergency_dump_refreshes_absolute_media_paths() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("recovery");
+    let mut project = Project::new(CanvasSettings::default());
+    assert!(Path::new("Cargo.toml").is_file());
+    for (name, relative) in [
+        ("present.png", ""),
+        ("missing.png", ""),
+        ("shadow.png", "Cargo.toml"),
+    ] {
+        project.insert_asset(Asset::new(
+            AssetId::from(name),
+            AssetKind::Image,
+            relative,
+            dir.path().join(name).to_string_lossy().into_owned(),
+            AssetMetadata {
+                width: 2,
+                height: 2,
+                ..Default::default()
+            },
+        ));
+    }
+    fs::write(dir.path().join("present.png"), b"placeholder")?;
+    let (session_dir, lock, meta_template) = create_session(&root, None, &project)?;
+    let target = ActiveRecoveryTarget {
+        session_dir,
+        meta_template,
+    };
+    let snapshot = kerframe_core::ProjectSnapshot::new(1, project);
+    write_active_emergency_dump(&target, &snapshot, SessionState::DeviceLost, 42)?;
+    drop(lock);
+
+    let candidate = scan_recovery_candidates(&root, None)
+        .pop()
+        .ok_or("candidate")?;
+    let recovered = load_recovered_project(&candidate)?;
+
+    assert_eq!(candidate.source, RecoverySource::EmergencyDump);
+    assert_eq!(
+        recovered.project.assets[&AssetId::from("present.png")].status,
+        AssetStatus::Online
+    );
+    assert_eq!(
+        recovered.project.assets[&AssetId::from("missing.png")].status,
+        AssetStatus::MissingMedia
+    );
+    assert_eq!(
+        recovered.project.assets[&AssetId::from("shadow.png")].status,
+        AssetStatus::MissingMedia
+    );
+    Ok(())
+}
+
+#[test]
+fn recovery_distinguishes_a_bare_project_filename_from_an_untitled_session()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let mut project = Project::new(CanvasSettings::default());
+    let absolute = dir.path().join("clip.png");
+    fs::write(&absolute, b"placeholder")?;
+    assert!(Path::new("Cargo.toml").is_file());
+    for (id, path) in [
+        ("local", Path::new("Cargo.toml")),
+        ("absolute", absolute.as_path()),
+    ] {
+        project.insert_asset(Asset::new(
+            AssetId::from(id),
+            AssetKind::Image,
+            path.to_string_lossy(),
+            "",
+            AssetMetadata {
+                width: 2,
+                height: 2,
+                ..Default::default()
+            },
+        ));
+    }
+    let (_, lock, _) = create_session(dir.path(), None, &project)?;
+    drop(lock);
+    let mut candidate = scan_recovery_candidates(dir.path(), None)
+        .pop()
+        .ok_or("candidate")?;
+
+    let untitled = load_recovered_project(&candidate)?;
+    candidate.meta.original_project_path = Some(PathBuf::from("demo.kerframe.json"));
+    let saved = load_recovered_project(&candidate)?;
+
+    assert_eq!(
+        untitled.project.assets[&AssetId::from("local")].status,
+        AssetStatus::MissingMedia
+    );
+    assert_eq!(
+        untitled.project.assets[&AssetId::from("absolute")].status,
+        AssetStatus::Online
+    );
+    assert_eq!(
+        saved.project.assets[&AssetId::from("local")].status,
+        AssetStatus::Online
+    );
     Ok(())
 }

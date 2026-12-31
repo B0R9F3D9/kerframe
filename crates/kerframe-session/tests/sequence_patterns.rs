@@ -361,7 +361,7 @@ fn fallback_absolute_path_and_load_project_file_resolve_sequences() {
     asset.status = AssetStatus::MissingMedia;
     let mut in_memory = Project::new(CanvasSettings::default());
     in_memory.insert_asset(asset);
-    kerframe_session::refresh_asset_statuses(&mut in_memory, &project_dir);
+    kerframe_session::refresh_asset_statuses(&mut in_memory, Some(&project_dir));
     assert_eq!(
         in_memory.assets.get(&AssetId::from("seq")).unwrap().status,
         AssetStatus::MissingMedia

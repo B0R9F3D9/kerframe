@@ -19,7 +19,7 @@ pub(crate) struct Hud {
     pub(crate) seen: Arc<AtomicU64>,
     pub(crate) recent_drop: bool,
     pub(crate) panel: Option<Panel>,
-    pub(crate) probed: bool,
+    pub(crate) probing: bool,
     pub(crate) usage: kerframe_session::media::CacheUsageSnapshot,
 }
 
@@ -68,7 +68,7 @@ impl Hud {
             seen: Default::default(),
             recent_drop: false,
             panel: None,
-            probed: false,
+            probing: false,
             usage: Default::default(),
         };
         hud.storage(h);

@@ -37,7 +37,11 @@ fn render_frame_on(
 }
 
 fn headless_device_without_features() -> (wgpu::Device, wgpu::Queue) {
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        #[cfg(windows)]
+        flags: kerframe_render::RenderDevice::dx12_instance_flags(),
+        ..Default::default()
+    });
     let mut last_error = String::new();
     let attempts = [
         (wgpu::PowerPreference::HighPerformance, false),

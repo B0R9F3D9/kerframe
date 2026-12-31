@@ -323,6 +323,7 @@ codegen-units = 16
 panic = "abort"
 strip = "symbols"
 
+# Local changes and rationale are documented in vendor/PATCHES.md.
 [patch.crates-io]
 iced_wgpu = { path = "vendor/iced_wgpu" }
 iced_graphics = { path = "vendor/iced_graphics" }

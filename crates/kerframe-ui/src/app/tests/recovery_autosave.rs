@@ -17,6 +17,7 @@ use super::super::{
     Action, App, DestructiveIntent, EditorOptions, Message, SaveState, UnsavedDecision,
 };
 use crate::modals::settings::{SettingsField, SettingsMessage};
+use kerframe_core::export::{EncoderInfo, EncoderKind};
 use kerframe_core::settings::AppSettings as Settings;
 use kerframe_design::theme::ThemeRegistry;
 
@@ -351,5 +352,58 @@ fn close_during_open_recovery_allows_unsaved_cancel() -> Result<(), Box<dyn std:
     assert!(app.recovery_prompt.is_none());
     assert!(app.is_project_dirty());
     assert!(session.exists());
+    Ok(())
+}
+
+#[test]
+fn cached_encoders_arrive_while_recovery_is_open() -> Result<(), Box<dyn std::error::Error>> {
+    let mut app = App::from_settings(Settings::default(), ThemeRegistry::builtin());
+    app.recovery_prompt = Some(crate::app::RecoveryPromptState {
+        candidates: Vec::new(),
+        requested_path: None,
+    });
+    app.hud.probing = true;
+    let encoder = EncoderInfo {
+        id: "libx264".into(),
+        codec: "h264".into(),
+        kind: EncoderKind::Software,
+        available: true,
+        reason: None,
+        measured_ms: None,
+        capabilities: Default::default(),
+    };
+
+    let _ = app.update(Message::Settings(SettingsMessage::CodecProbesFinished(Ok(
+        vec![encoder],
+    ))));
+
+    assert!(app.recovery_prompt.is_some());
+    assert_eq!(app.encoders.first().ok_or("missing encoder")?.id, "libx264");
+    assert!(!app.hud.probing);
+    app.recovery_prompt = None;
+    let _ = app.open_settings();
+    let state = app.settings_modal_state().ok_or("settings")?;
+    assert!(!state.probes_running);
+    assert_eq!(state.codec_probes.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn reopening_settings_tracks_inflight_and_failed_probes() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut app = App::from_settings(Settings::default(), ThemeRegistry::builtin());
+    let _ = app.open_settings();
+    app.close_settings();
+    let _ = app.open_settings();
+
+    assert!(app.settings_modal_state().ok_or("settings")?.probes_running);
+    let _ = app.update(Message::Settings(SettingsMessage::CodecProbesFinished(
+        Err("failed".into()),
+    )));
+
+    assert!(!app.settings_modal_state().ok_or("settings")?.probes_running);
+    assert!(!app.hud.probing);
+    let _ = app.update(Message::Settings(SettingsMessage::RerunCodecProbes));
+    assert!(app.hud.probing);
     Ok(())
 }

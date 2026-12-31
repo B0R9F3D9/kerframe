@@ -1,11 +1,8 @@
 //! Asset path resolution helpers shared by the decoder, audio pipeline, peaks and probe layer.
 //!
-//! Runtime media operations receive an [`Asset`] plus an optional project directory. Resolution
-//! mirrors `kerframe-core::resolve_asset_path`: absolute `relative_path`, else
-//! `project_dir / relative_path` when a project directory is configured, else `relative_path`
-//! against the current working directory for standalone calls without a project directory; only
-//! then `fallback_absolute_path`. Relative paths win over a stale absolute fallback without the
-//! current working directory shadowing the fallback when a project directory is known.
+//! A saved project resolves relative media against its own directory first. An untitled
+//! project uses the imported absolute path so a different launch directory cannot shadow it.
+//! Standalone calls with no absolute path can still use relative filenames.
 //!
 //! Image-sequence helpers expand printf patterns such as `frame_%04d.png`, concrete numbered
 //! first-frame paths such as `frame_0001.png` (when numeric siblings exist), and sequence
@@ -57,7 +54,12 @@ pub(crate) fn ensure_online(asset: &Asset) -> Result<(), MediaError> {
 
 /// Candidate paths for an asset in priority order (without checking existence).
 pub(crate) fn asset_path_candidates(asset: &Asset, project_dir: Option<&Path>) -> Vec<PathBuf> {
-    let mut candidates = Vec::with_capacity(3);
+    let fallback = Path::new(&asset.fallback_absolute_path);
+    if project_dir.is_none() && fallback.is_absolute() {
+        return vec![fallback.to_path_buf()];
+    }
+
+    let mut candidates = Vec::with_capacity(2);
     if !asset.relative_path.is_empty() {
         let relative = PathBuf::from(&asset.relative_path);
         if relative.is_absolute() {
@@ -69,25 +71,20 @@ pub(crate) fn asset_path_candidates(asset: &Asset, project_dir: Option<&Path>) -
         }
     }
     if !asset.fallback_absolute_path.is_empty() {
-        candidates.push(PathBuf::from(&asset.fallback_absolute_path));
+        candidates.push(fallback.to_path_buf());
     }
     candidates
 }
 
 /// Resolves an existing media file for an asset, using an optional project directory for
 /// relative paths.
-///
-/// Absolute `relative_path` is checked first; otherwise a relative path is resolved against
-/// `project_dir` when provided (no CWD candidate), or against the current working directory for
-/// standalone calls; only then is `fallback_absolute_path` tried.
 pub fn resolve_asset_file_in(asset: &Asset, project_dir: Option<&Path>) -> Option<PathBuf> {
     asset_path_candidates(asset, project_dir)
         .into_iter()
         .find(|candidate| candidate.is_file())
 }
 
-/// Resolves an existing media file for an asset relative to the current working directory and
-/// its stored `fallback_absolute_path`.
+/// Resolves media without a project directory, preferring the imported absolute path.
 pub fn resolve_asset_file(asset: &Asset) -> Option<PathBuf> {
     resolve_asset_file_in(asset, None)
 }
@@ -700,10 +697,11 @@ mod tests {
         PrintfPattern, SEEK_SET, media_file_url_string, natural_cmp_names, parse_printf_pattern,
         seek_media_file, sequence_frame_paths, split_trailing_number,
     };
+    use kerframe_core::{Asset, AssetId, AssetKind, AssetMetadata};
     use rsmpeg::ffi;
     use std::cmp::Ordering;
     use std::io::Write as _;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn media_seek_rejects_negative_set_and_reports_av_errors() {
@@ -955,7 +953,7 @@ mod tests {
         Ok(())
     }
 
-    fn unique_temp_dir(label: &str) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    fn unique_temp_dir(label: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let sequence = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
@@ -968,30 +966,21 @@ mod tests {
     }
 
     #[test]
-    fn project_dir_candidates_do_not_shadow_fallback_with_cwd() {
-        use kerframe_core::{Asset, AssetId, AssetKind, AssetMetadata};
-        use std::path::PathBuf;
-
+    fn project_dir_candidates_do_not_shadow_fallback_with_cwd() -> std::io::Result<()> {
+        let fallback = std::env::current_dir()?.join("fallback/clip.mp4");
         let asset = Asset::new(
             AssetId::from("a"),
             AssetKind::Video,
             "clip.mp4",
-            "/fallback/clip.mp4",
+            fallback.to_string_lossy(),
             AssetMetadata::default(),
         );
+
         assert_eq!(
             super::asset_path_candidates(&asset, Some(Path::new("/project"))),
-            vec![
-                PathBuf::from("/project/clip.mp4"),
-                PathBuf::from("/fallback/clip.mp4"),
-            ]
+            vec![PathBuf::from("/project/clip.mp4"), fallback.clone()]
         );
-        assert_eq!(
-            super::asset_path_candidates(&asset, None),
-            vec![
-                PathBuf::from("clip.mp4"),
-                PathBuf::from("/fallback/clip.mp4"),
-            ]
-        );
+        assert_eq!(super::asset_path_candidates(&asset, None), vec![fallback]);
+        Ok(())
     }
 }
