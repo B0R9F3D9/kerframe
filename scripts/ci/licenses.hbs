@@ -1,13 +1,22 @@
-Kerframe third-party notices
+Kerframe, copyright (c) 2026 Kerframe contributors
+Kerframe source, documentation and release bundles are distributed under the
+GNU General Public License, version 3 or any later version (GPL-3.0-or-later).
+See LICENSE, NOTICE-MIT, FFMPEG-LICENSE.txt and FFMPEG-CONFIG.txt.
 
-FFmpeg is dynamically linked under the GNU Lesser General Public License.
-See FFMPEG-LICENSE.txt in the distribution and https://ffmpeg.org/.
-Linux and Windows use the BtbN LGPL shared builds from
-https://github.com/BtbN/FFmpeg-Builds/releases/tag/autobuild-2026-02-28-12-59
-Build recipes and patches: https://github.com/BtbN/FFmpeg-Builds
-macOS uses https://ffmpeg.org/releases/ffmpeg-8.0.1.tar.xz, built with static
-BSD-licensed OpenH264, dav1d, libvpx, Opus and SVT-AV1 codec libraries.
-The build configuration is included in FFMPEG-CONFIG.txt.
+Download kerframe-<tag>-sources.tar.gz alongside the binaries at
+https://github.com/B0R9F3D9/kerframe/releases for Kerframe, Rust crates,
+FFmpeg, codec sources, build scripts and patches. The media source URLs,
+revisions and SHA-256 digests are listed below. The macOS recipe builds
+FFmpeg 8.0.1. Linux and Windows use FFmpeg n8.0.1-66-g27b8d1a017 from
+https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-02-28-12-59
+
+The GPL build includes x264 core 165 (0480cb05), x265 (afa0028d),
+Rubber Band 4.0.0 (e4296ac8) and vid.stab (92bc0b0f). These libraries
+are used under GPL-2.0-or-later. SVT-AV1 uses 4.0.1 on Linux and Windows
+and 2.3.0 on macOS. See the source archives for upstream notices.
+
+The included FFmpeg-Builds scripts.d recipes identify additional libraries,
+their upstream repositories and the exact revisions for this build.
 
 This software is based in part on the work of the Independent JPEG Group.
 

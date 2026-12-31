@@ -6,11 +6,12 @@ use kerframe_core::export::{ExportConfig, ExportPreset, ExportStatus, RateContro
 use std::path::PathBuf;
 
 /// Built-in export presets.
-pub const BUILTIN_PRESETS: [(ExportPreset, &str); 4] = [
+pub const BUILTIN_PRESETS: [(ExportPreset, &str); 5] = [
     (ExportPreset::YouTube1080p60, "YouTube 1080p60"),
     (ExportPreset::YouTube4k60, "YouTube 4K60"),
     (ExportPreset::Discord10Mb, "Discord 10 MB"),
     (ExportPreset::Master10Bit, "Master 10-bit"),
+    (ExportPreset::Av1Cpu10Bit, "AV1 CPU 10-bit"),
 ];
 
 /// Capability-gated field used by UI tooltips and tests.

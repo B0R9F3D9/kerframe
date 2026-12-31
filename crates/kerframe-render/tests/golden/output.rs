@@ -194,3 +194,72 @@ fn tier1_storage_surface_outputs_match_tier3_when_supported() {
         }
     }
 }
+
+#[test]
+fn planar_422_keeps_chroma_on_each_scanline() -> Result<(), RenderError> {
+    let (gpu, compositor) = setup();
+    // Near black the sRGB transfer amplifies tiny differences in layer filtering.
+    // Use midtones for alternating rows and test saturated endpoints on flat fields.
+    let patterns = [
+        [[192, 96, 96], [96, 96, 192]],
+        [[255, 0, 0]; 2],
+        [[0, 0, 255]; 2],
+    ];
+
+    for width in [2, 162, 164] {
+        let height = 4;
+        let project = pattern_project(width, height);
+        for rows in patterns {
+            let expected = rows.map(|rgb| {
+                let (y, u, v) = linear_rgb_to_nv12_codes(rgb.map(srgb8_to_linear));
+                [y, u, v].map(|code| (4.0 * code).round() as u16)
+            });
+            let mut data = Vec::new();
+            for row in 0..height {
+                let [r, g, b] = rows[row as usize % 2];
+                data.extend([r, g, b, 255].repeat(width as usize));
+            }
+            let frame = VideoFrame::rgba8(width, height, data, ColorMetadata::default(), 0);
+            let mut provider = MockProvider::new().with("pat", frame);
+
+            let pending = compositor.submit_output_timed_export(
+                &gpu.device,
+                &gpu.queue,
+                &project,
+                0,
+                &mut provider,
+                width,
+                height,
+                kerframe_render::OutputFormat::Yuv422p10le,
+                false,
+            )?;
+            let (codes, _) = compositor.finish_pending_with(&gpu.device, pending, |bytes| {
+                Ok(bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|p| u16::from_le_bytes(*p))
+                    .collect::<Vec<_>>())
+            })?;
+
+            let pixels = (width * height) as usize;
+            assert_eq!(codes.len(), pixels * 2);
+            let (y, chroma) = codes.split_at(pixels);
+            let (u, v) = chroma.split_at(pixels / 2);
+            for (channel, plane) in [y, u, v].into_iter().enumerate() {
+                let stride = plane.len() / height as usize;
+                for (i, &code) in plane.iter().enumerate() {
+                    let row = i / stride;
+                    let reference = expected[row % 2][channel];
+                    assert!(
+                        code.abs_diff(reference) <= 2,
+                        "{width}x{height} row {row} RGB {:?} plane {channel} sample {}: {code} != {reference}",
+                        rows[row % 2],
+                        i % stride
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}

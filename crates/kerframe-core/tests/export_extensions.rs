@@ -197,6 +197,7 @@ fn youtube_and_discord_presets_use_8bit_sdr() {
     let discord = ExportPreset::Discord10Mb
         .build_config("discord.mp4", 60_000_000, true)
         .unwrap();
+    assert_eq!(discord.codec, "hevc");
     assert!(!discord.pixel_format.is_10bit());
     assert!(matches!(discord.rate_control, RateControl::Vbr { .. }));
     assert_eq!(discord.audio_bitrate_kbps, Some(96));
@@ -855,4 +856,19 @@ fn hardware_json_is_portable_and_reads_alternate_spellings() {
         serde_json::to_value(&settings).unwrap()["l3_cache_dir"],
         "local-cache"
     );
+}
+
+#[test]
+fn av1_cpu_preset_uses_ten_bit_quality() {
+    let av1 = ExportPreset::Av1Cpu10Bit
+        .build_config("av1.mp4", 60_000_000, false)
+        .unwrap();
+
+    assert_eq!(av1.codec, "av1");
+    assert_eq!(
+        av1.encoder_id,
+        EncoderSelection::Specific("libsvtav1".into())
+    );
+    assert_eq!(av1.pixel_format, ExportPixelFormat::Yuv420p10le);
+    assert_eq!(av1.encoder_speed, EncoderSpeed::Quality);
 }

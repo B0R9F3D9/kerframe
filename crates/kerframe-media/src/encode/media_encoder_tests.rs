@@ -120,6 +120,7 @@ fn video_bytes(format: ExportPixelFormat, width: u32, height: u32) -> usize {
     let pixels = width as usize * height as usize;
     match format {
         ExportPixelFormat::Nv12 | ExportPixelFormat::Yuv420p => pixels * 3 / 2,
+        ExportPixelFormat::Yuv422p10le => pixels * 4,
         ExportPixelFormat::P010le | ExportPixelFormat::Yuv420p10le => pixels * 3,
     }
 }
@@ -146,6 +147,7 @@ fn encodes_all_native_pixel_formats() -> Result<(), Box<dyn std::error::Error>> 
         ExportPixelFormat::Nv12,
         ExportPixelFormat::Yuv420p10le,
         ExportPixelFormat::P010le,
+        ExportPixelFormat::Yuv422p10le,
     ] {
         let spec = video_spec("rawvideo", format, 64, 64);
         let path = unique_path(dir.path(), &format!("{format:?}.nut"));

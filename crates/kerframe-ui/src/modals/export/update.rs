@@ -337,6 +337,7 @@ impl ExportModalState {
             | ExportModalMessage::FpsChanged(_)
             | ExportModalMessage::MatchProjectToggled(_)
             | ExportModalMessage::BitDepthChanged(_)
+            | ExportModalMessage::Select422
             | ExportModalMessage::RateControlKindChanged(_)
             | ExportModalMessage::BitrateChanged(_)
             | ExportModalMessage::MaxBitrateChanged(_)
@@ -523,6 +524,10 @@ impl ExportModalState {
                     self.height_text = project.canvas.height.to_string();
                     self.fps_text = format_fps(project.canvas.fps);
                 }
+            }
+            ExportModalMessage::Select422 => {
+                self.config.pixel_format = ExportPixelFormat::Yuv422p10le;
+                self.update_capability_cleanup(encoders);
             }
             ExportModalMessage::BitDepthChanged(ten_bit) => {
                 self.set_bit_depth(ten_bit, encoders);

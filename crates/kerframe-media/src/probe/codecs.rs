@@ -454,11 +454,14 @@ fn report_matches_catalog(report: &CodecProbeReport) -> bool {
             .iter()
             .zip(encoder_ids)
             .all(|(info, expected)| {
-                let Some(static_caps) = crate::probe::encoders::encoder_capabilities(expected)
+                let Some(mut static_caps) = crate::probe::encoders::encoder_capabilities(expected)
                 else {
                     return false;
                 };
                 let mut actual = info.capabilities.clone();
+                // Profiles and levels depend on which codec variants FFmpeg linked.
+                static_caps.supported_profiles.clear();
+                static_caps.supported_levels.clear();
                 actual.supported_profiles.clear();
                 actual.supported_levels.clear();
                 info.id == expected && static_caps == actual

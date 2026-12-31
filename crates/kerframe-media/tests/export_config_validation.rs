@@ -25,7 +25,7 @@ use rsmpeg::ffi;
 static VULKAN_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn available_encoder() -> Option<&'static str> {
-    ["libopenh264", "libx264", "mpeg4"]
+    ["libx264", "libopenh264", "mpeg4"]
         .into_iter()
         .find(|name| {
             CString::new(*name)
@@ -69,7 +69,9 @@ fn encode_video(
     let pixels = spec.width as usize * spec.height as usize;
     let zeros = vec![
         0_u8;
-        if spec.pixel_format.is_10bit() {
+        if spec.pixel_format == ExportPixelFormat::Yuv422p10le {
+            pixels * 4
+        } else if spec.pixel_format.is_10bit() {
             pixels * 3
         } else {
             pixels * 3 / 2
@@ -247,9 +249,8 @@ fn native_encoder_accepts_generated_rate_control_and_user_override()
     let mut spec = video_spec(encoder, 4);
     // Generated defaults and a typed option are overridden by the user dictionary last.
     spec.internal_options
-        .insert("gop_size".to_owned(), "30".to_owned());
-    spec.user_options
-        .insert("gop_size".to_owned(), "15".to_owned());
+        .insert("g".to_owned(), "30".to_owned());
+    spec.user_options.insert("g".to_owned(), "15".to_owned());
     if encoder == "libx264" {
         spec.user_options
             .insert("x264-params".to_owned(), "ref=1".to_owned());
@@ -409,6 +410,103 @@ fn vulkan_packets_survive_delayed_audio_flush() -> Result<(), Box<dyn std::error
         assert_eq!(metadata.video_codec.as_deref(), Some(codec));
         assert_eq!((metadata.width, metadata.height), (320, 180));
         assert!((metadata.duration_us - 2_000_000).abs() < 60_000);
+    }
+    Ok(())
+}
+
+#[test]
+fn gpl_encoders_mux_reordered_crf_frames_at_requested_depth()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    for (id, format, expected) in [
+        (
+            "libx264",
+            ExportPixelFormat::Yuv420p,
+            ffi::AV_PIX_FMT_YUV420P,
+        ),
+        (
+            "libx264",
+            ExportPixelFormat::Yuv420p10le,
+            ffi::AV_PIX_FMT_YUV420P10LE,
+        ),
+        (
+            "libx265",
+            ExportPixelFormat::Yuv420p10le,
+            ffi::AV_PIX_FMT_YUV420P10LE,
+        ),
+        (
+            "libx264",
+            ExportPixelFormat::Yuv422p10le,
+            ffi::AV_PIX_FMT_YUV422P10LE,
+        ),
+        (
+            "libx265",
+            ExportPixelFormat::Yuv422p10le,
+            ffi::AV_PIX_FMT_YUV422P10LE,
+        ),
+    ] {
+        let path = dir.path().join(format!("{id}-{format:?}.mp4"));
+        let mut spec = video_spec(id, 12);
+        spec.pixel_format = format;
+        for (key, value) in [
+            ("preset", "veryfast"),
+            ("crf", "20"),
+            ("bf", "2"),
+            ("g", "30"),
+        ] {
+            spec.internal_options.insert(key.into(), value.into());
+        }
+        let (key, params) = if id == "libx264" {
+            (
+                "x264-params",
+                "b-adapt=0:rc-lookahead=8:aq-mode=1:aq-strength=1",
+            )
+        } else {
+            (
+                "x265-params",
+                "b-adapt=0:rc-lookahead=8:aq-mode=1:aq-strength=1:pools=none:frame-threads=1:log-level=error",
+            )
+        };
+        spec.internal_options.insert(key.into(), params.into());
+
+        encode_video(&path, &spec, MoovPlacement::Front, &[])?;
+        let ctx = open_input(&path)?;
+
+        let streams = ctx.streams();
+        let stream = streams.first().ok_or("missing video stream")?;
+        // SAFETY: the live format context owns the stream and its codec parameters.
+        let params = unsafe { &*stream.codecpar };
+        assert_eq!(params.format, expected, "{id} {format:?}");
+        assert!(
+            params.video_delay > 0,
+            "{id} {format:?} had no reordered frames"
+        );
+        assert_eq!(stream.nb_frames, 12);
+    }
+    Ok(())
+}
+
+#[test]
+fn short_hevc_clips_mux_without_reordering() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    for frames in [1, 2] {
+        let path = dir.path().join(format!("short-{frames}.mp4"));
+        let mut spec = video_spec("libx265", frames);
+        spec.pixel_format = ExportPixelFormat::Yuv420p10le;
+        spec.internal_options.insert("bf".into(), "3".into());
+        spec.user_options.insert(
+            "x265-params".into(),
+            "log-level=error:bframes=3:pools=none".into(),
+        );
+
+        encode_video(&path, &spec, MoovPlacement::Front, &[])?;
+        let ctx = open_input(&path)?;
+
+        let streams = ctx.streams();
+        let stream = streams.first().ok_or("missing video stream")?;
+        assert_eq!(stream.nb_frames, i64::try_from(frames)?);
+        // SAFETY: the live format context owns the stream and its codec parameters.
+        assert_eq!(unsafe { (*stream.codecpar).video_delay }, 0);
     }
     Ok(())
 }

@@ -169,6 +169,9 @@ impl Compositor {
                     timings,
                 ))
             }
+            OutputFormat::Yuv422p10le => Err(RenderError::InvalidConfig(
+                "yuv422p10le uses dense export readback via finish_pending_with".to_owned(),
+            )),
             OutputFormat::Planar10 => {
                 let (y, u, v) = unpack_planar10_le(&bytes, pixels)?;
                 Ok((

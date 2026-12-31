@@ -106,13 +106,13 @@ struct RenderArgs {
     /// Constant-rate-factor value (overrides the default CRF 18)
     #[arg(long)]
     crf: Option<f32>,
-    /// Target video VBR bitrate in kbps (compatible with both LGPL and hardware encoders)
+    /// Target video VBR bitrate in kbps
     #[arg(long, conflicts_with = "crf")]
     bitrate: Option<u32>,
     /// Encoder preset (for example medium or fast)
     #[arg(long)]
     preset: Option<String>,
-    /// Target output pixel format (yuv420p, yuv420p10le, nv12, or p010le)
+    /// Target output pixel format (yuv420p, yuv420p10le, yuv422p10le, nv12, or p010le)
     #[arg(long, value_enum, default_value_t = PixelFormatArg::Yuv420p)]
     pixel_format: PixelFormatArg,
     /// Legacy codec option/value pair; prefer --encoder-option
@@ -147,7 +147,7 @@ struct RenderArgs {
     /// End of the selected half-open timeline range, in microseconds
     #[arg(long, requires = "in_us")]
     out_us: Option<i64>,
-    /// Hardware encoder speed profile (fast or quality)
+    /// Encoder speed profile (fast or quality)
     #[arg(long, value_enum)]
     encoder_speed: Option<EncoderSpeedArg>,
     /// Disable hardware-accelerated video decoding and force CPU decode
@@ -176,6 +176,7 @@ enum PixelFormatArg {
     P010le,
     Yuv420p,
     Yuv420p10le,
+    Yuv422p10le,
 }
 
 impl From<PixelFormatArg> for ExportPixelFormat {
@@ -185,6 +186,7 @@ impl From<PixelFormatArg> for ExportPixelFormat {
             PixelFormatArg::P010le => Self::P010le,
             PixelFormatArg::Yuv420p => Self::Yuv420p,
             PixelFormatArg::Yuv420p10le => Self::Yuv420p10le,
+            PixelFormatArg::Yuv422p10le => Self::Yuv422p10le,
         }
     }
 }

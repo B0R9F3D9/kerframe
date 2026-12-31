@@ -839,6 +839,22 @@ fn open_video_codec(
         }
     }
 
+    // With B-pyramid x265 derives its initial DTS from the third input PTS.
+    // Shorter clips have no intervening frame to reorder.
+    if spec.encoder == "libx265" && matches!(spec.expected_frames, 1 | 2) {
+        let params = spec.option("x265-params").unwrap_or_default();
+        let value = if params.is_empty() {
+            "bframes=0".to_owned()
+        } else {
+            format!("{params}:bframes=0")
+        };
+        let value = checked_string(value, "x265 parameters")?;
+        dictionary = Some(match dictionary {
+            Some(dict) => AVDictionary::set(dict, c"x265-params", &value, 0),
+            None => AVDictionary::new(c"x265-params", &value, 0),
+        });
+    }
+
     if spec.encoder == "libsvtav1" {
         validate_svt_rate_control(context, spec)?;
     }
@@ -1217,6 +1233,7 @@ fn pixel_format(format: ExportPixelFormat) -> ffi::AVPixelFormat {
         ExportPixelFormat::P010le => ffi::AV_PIX_FMT_P010LE,
         ExportPixelFormat::Yuv420p => ffi::AV_PIX_FMT_YUV420P,
         ExportPixelFormat::Yuv420p10le => ffi::AV_PIX_FMT_YUV420P10LE,
+        ExportPixelFormat::Yuv422p10le => ffi::AV_PIX_FMT_YUV422P10LE,
     }
 }
 
@@ -1393,6 +1410,9 @@ fn video_planes(format: ExportPixelFormat, width: usize, height: usize) -> Vec<(
             (width / 2, height / 2),
             (width / 2, height / 2),
         ],
+        ExportPixelFormat::Yuv422p10le => {
+            vec![(2 * width, height), (width, height), (width, height)]
+        }
         ExportPixelFormat::Yuv420p10le => vec![
             (2 * width, height),
             (width, height / 2),

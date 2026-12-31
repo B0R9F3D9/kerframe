@@ -162,6 +162,7 @@ pub enum BenchOutputFormat {
     P010le,
     Yuv420p,
     Yuv420p10le,
+    Yuv422p10le,
 }
 
 /// Execution paths used to produce a dense output frame.
@@ -701,6 +702,7 @@ impl Compositor {
             OutputFormat::Nv12
             | OutputFormat::P010le
             | OutputFormat::Yuv420p
+            | OutputFormat::Yuv422p10le
             | OutputFormat::Planar10 => validate_even_dimensions(width, height)?,
         }
         let limits = device.limits();

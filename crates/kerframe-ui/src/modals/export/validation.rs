@@ -2,7 +2,9 @@
 
 use super::parse::{codec_canonical, profile_visible};
 use kerframe_core::Project;
-use kerframe_core::export::{EncoderInfo, EncoderKind, EncoderSelection, RateControlKind};
+use kerframe_core::export::{
+    EncoderInfo, EncoderKind, EncoderSelection, ExportPixelFormat, RateControlKind,
+};
 
 use super::types::{ExportField, ExportModalState};
 
@@ -67,7 +69,14 @@ impl ExportModalState {
                     && info.codec.eq_ignore_ascii_case(self.config.codec.trim())
                     && !info.id.ends_with("_vaapi")
             })
-            .min_by_key(|info| info.kind == EncoderKind::Software)
+            .min_by_key(|info| {
+                let formats = &info.capabilities.supported_pixel_formats;
+                (
+                    !formats.is_empty() && !formats.contains(&self.config.pixel_format),
+                    info.kind == EncoderKind::Software,
+                    info.id == "libopenh264",
+                )
+            })
     }
 
     pub(crate) fn target_only_vbr(&self, encoders: &[EncoderInfo]) -> bool {
@@ -87,7 +96,9 @@ impl ExportModalState {
             .supported_profiles
             .iter()
             .filter(|profile| {
-                profile_visible(profile, &info.id, codec, ten_bit, self.config.export_alpha)
+                let is_422 = self.config.pixel_format == ExportPixelFormat::Yuv422p10le;
+                is_422 == matches!(profile.as_str(), "high422" | "main422-10")
+                    && profile_visible(profile, &info.id, codec, ten_bit, self.config.export_alpha)
             })
             .cloned()
             .collect()

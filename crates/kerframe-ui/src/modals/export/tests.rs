@@ -909,3 +909,43 @@ fn dropdown_dismisses_before_modal_close() {
     assert_eq!(state.menu_epoch, 1);
     assert!(!state.dismiss_dropdown());
 }
+
+#[test]
+fn x264_precedes_openh264_and_filters_422_profiles() {
+    let project = work_project(None);
+    let mut x264 = openh264();
+    x264.id = "libx264".into();
+    x264.capabilities.supported_pixel_formats.extend([
+        ExportPixelFormat::Yuv420p10le,
+        ExportPixelFormat::Yuv422p10le,
+    ]);
+    x264.capabilities.supported_profiles = vec!["main".into(), "high10".into(), "high422".into()];
+    let encoders = [openh264(), x264];
+    let mut state = open(&project, None, &ExportDefaults::default(), &encoders);
+
+    let _ = update(
+        &mut state,
+        ExportModalMessage::Select422,
+        &project,
+        &encoders,
+    );
+
+    assert_eq!(
+        state
+            .effective_encoder(&encoders)
+            .map(|info| info.id.as_str()),
+        Some("libx264")
+    );
+    assert_eq!(state.config.pixel_format, ExportPixelFormat::Yuv422p10le);
+    assert_eq!(state.profile_options(&encoders), ["high422"]);
+
+    let _ = update(
+        &mut state,
+        ExportModalMessage::BitDepthChanged(true),
+        &project,
+        &encoders,
+    );
+
+    assert_eq!(state.config.pixel_format, ExportPixelFormat::Yuv420p10le);
+    assert_eq!(state.profile_options(&encoders), ["high10"]);
+}

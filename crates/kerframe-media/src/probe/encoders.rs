@@ -12,7 +12,7 @@ use kerframe_core::export::{
 use rsmpeg::ffi;
 use serde::{Deserialize, Serialize};
 
-use crate::probe::native_codec;
+use crate::probe::{encoder_options, native_codec};
 use crate::util::isolated_reply_cancellable;
 
 /// Bounded runtime for one candidate encode probe.
@@ -53,8 +53,20 @@ impl Candidate {
             max_width: self.max_width,
             max_height: self.max_height,
             supports_alpha: matches!(id, "prores_ks" | "libvpx-vp9"),
-            supported_profiles: Vec::new(),
-            supported_levels: Vec::new(),
+            supported_profiles: encoder_options::x26x_profiles(id)
+                .iter()
+                .copied()
+                .map(str::to_owned)
+                .collect(),
+            supported_levels: if matches!(id, "libx264" | "libx265") {
+                encoder_options::H264_HEVC_LEVELS
+                    .iter()
+                    .copied()
+                    .map(str::to_owned)
+                    .collect()
+            } else {
+                Vec::new()
+            },
             supports_b_frames,
             supports_lookahead,
             supports_aq,
@@ -85,6 +97,11 @@ const BITRATE_CQP_RATES: &[RateControlKind] = &[
     RateControlKind::Cbr,
     RateControlKind::Vbr,
     RateControlKind::Cqp,
+];
+const X26X_PIXELS: &[ExportPixelFormat] = &[
+    ExportPixelFormat::Yuv420p,
+    ExportPixelFormat::Yuv420p10le,
+    ExportPixelFormat::Yuv422p10le,
 ];
 const SW_10BIT_PIXELS: &[ExportPixelFormat] =
     &[ExportPixelFormat::Yuv420p, ExportPixelFormat::Yuv420p10le];
@@ -244,6 +261,24 @@ const CANDIDATES: &[Candidate] = &[
         max_height: 4320,
     },
     Candidate {
+        id: "libx264",
+        codec: "h264",
+        kind: EncoderKind::Software,
+        pixel_formats: X26X_PIXELS,
+        rate_controls: ALL_RATES,
+        max_width: 8192,
+        max_height: 4320,
+    },
+    Candidate {
+        id: "libx265",
+        codec: "hevc",
+        kind: EncoderKind::Software,
+        pixel_formats: X26X_PIXELS,
+        rate_controls: ALL_RATES,
+        max_width: 8192,
+        max_height: 4320,
+    },
+    Candidate {
         id: "libopenh264",
         codec: "h264",
         kind: EncoderKind::Software,
@@ -255,24 +290,6 @@ const CANDIDATES: &[Candidate] = &[
     Candidate {
         id: "libsvtav1",
         codec: "av1",
-        kind: EncoderKind::Software,
-        pixel_formats: SW_10BIT_PIXELS,
-        rate_controls: ALL_RATES,
-        max_width: 8192,
-        max_height: 4320,
-    },
-    Candidate {
-        id: "libx264",
-        codec: "h264",
-        kind: EncoderKind::Software,
-        pixel_formats: SW_10BIT_PIXELS,
-        rate_controls: ALL_RATES,
-        max_width: 8192,
-        max_height: 4320,
-    },
-    Candidate {
-        id: "libx265",
-        codec: "hevc",
         kind: EncoderKind::Software,
         pixel_formats: SW_10BIT_PIXELS,
         rate_controls: ALL_RATES,
@@ -411,6 +428,20 @@ fn native(candidate: Candidate, vaapi_device: Option<&Path>) -> EncoderInfo {
             let mut capabilities = candidate.capabilities();
             capabilities.supported_profiles = probed.supported_profiles;
             capabilities.supported_levels = probed.supported_levels;
+            if matches!(candidate.id, "libx264" | "libx265") {
+                capabilities.supported_pixel_formats.retain(|format| {
+                    let profiles = &capabilities.supported_profiles;
+                    match format {
+                        ExportPixelFormat::Yuv420p10le => profiles
+                            .iter()
+                            .any(|p| matches!(p.as_str(), "high10" | "main10")),
+                        ExportPixelFormat::Yuv422p10le => profiles
+                            .iter()
+                            .any(|p| matches!(p.as_str(), "high422" | "main422-10")),
+                        _ => true,
+                    }
+                });
+            }
             EncoderInfo {
                 id: candidate.id.to_owned(),
                 codec: candidate.codec.to_owned(),
@@ -916,7 +947,7 @@ mod tests {
         assert!(!info.swscale.is_empty());
         assert!(!info.swresample.is_empty());
         assert!(!info.license.is_empty());
-        assert!(matches!(info.build_type.as_str(), "LGPL" | "GPL"));
+        assert_eq!(info.build_type, "GPL");
     }
 
     #[test]

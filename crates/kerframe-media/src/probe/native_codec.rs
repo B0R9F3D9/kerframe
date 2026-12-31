@@ -165,6 +165,7 @@ fn export_pixel_format(format: ExportPixelFormat) -> ffi::AVPixelFormat {
         ExportPixelFormat::P010le => ffi::AV_PIX_FMT_P010LE,
         ExportPixelFormat::Yuv420p => ffi::AV_PIX_FMT_YUV420P,
         ExportPixelFormat::Yuv420p10le => ffi::AV_PIX_FMT_YUV420P10LE,
+        ExportPixelFormat::Yuv422p10le => ffi::AV_PIX_FMT_YUV422P10LE,
     }
 }
 
@@ -178,6 +179,11 @@ fn validation_pixel_format(
         "prores_ks" => return Some(ffi::AV_PIX_FMT_YUV422P10LE),
         "dnxhd" => return Some(ffi::AV_PIX_FMT_YUV422P),
         _ => {}
+    }
+    if matches!(profile, "high422" | "main422-10") {
+        return supported
+            .contains(&ExportPixelFormat::Yuv422p10le)
+            .then_some(ffi::AV_PIX_FMT_YUV422P10LE);
     }
     let requires_10bit = matches!(profile, "main10" | "high10" | "2");
     let format = supported

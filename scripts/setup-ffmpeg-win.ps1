@@ -1,11 +1,11 @@
 <#
 .SYNOPSIS
-    Installs a pinned LGPL-shared FFmpeg 8.x build for Kerframe (rsmpeg 0.18 /
+    Installs a pinned GPL-shared FFmpeg 8.x build for Kerframe (rsmpeg 0.18 /
     rusty_ffmpeg 0.16.7) on Windows x64.
 
 .DESCRIPTION
     rsmpeg 0.18 links against FFmpeg 8.x through rusty_ffmpeg 0.16.7. This script
-    downloads the pinned BtbN FFmpeg-Builds LGPL shared win64 archive for the
+    downloads the pinned BtbN FFmpeg-Builds GPL shared win64 archive for the
     requested FFmpeg 8.x release line (8.0 or 8.1; never FFmpeg master, 7.x or
     9.x), verifies the archive size and SHA-256, validates its FFmpeg artifacts,
     installs it safely (staging + backup + rollback), and configures the
@@ -46,8 +46,8 @@
     (normalized to "8.0"), "8.0", "8.0.1", "8.1", "8.1.4", and other patch
     versions within the pinned 8.0 or 8.1 release lines. PATCH VERSIONS ARE NOT
     MATCHED EXACTLY: the requested minor line selects the pinned archive for
-    that line (8.0 -> ffmpeg-n8.0.1-66-g27b8d1a017-win64-lgpl-shared-8.0.zip;
-    8.1 -> ffmpeg-n8.1.4-win64-lgpl-shared-8.1.zip), so for example "8.1.999"
+    that line (8.0 -> ffmpeg-n8.0.1-66-g27b8d1a017-win64-gpl-shared-8.0.zip;
+    8.1 -> ffmpeg-n8.1.4-54-gc9f829d653-win64-gpl-shared-8.1.zip), so for example "8.1.999"
     installs the pinned 8.1.4 archive. Non-8 majors (7.x, 9.x), unsupported
     minor lines (for example 8.2), "master", "latest" and invalid strings are
     rejected with an error. Existing-installation reuse also compares the 8.x
@@ -92,21 +92,10 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-# Pinned BtbN/FFmpeg-Builds Windows x64 LGPL-shared archives for FFmpeg 8.x
+# Pinned BtbN/FFmpeg-Builds Windows x64 GPL-shared archives for FFmpeg 8.x
 # release lines. Every download is pinned to a concrete release tag, an 8.x
 # asset, an exact byte size and a SHA-256 digest; add new 8.x lines explicitly
 # rather than falling back to rolling/master builds.
-#
-# Release line 8.0:
-#   tag    autobuild-2026-02-28-12-59
-#   asset  ffmpeg-n8.0.1-66-g27b8d1a017-win64-lgpl-shared-8.0.zip
-#   size   83,378,279 bytes
-#   sha256 e7b1087c310cf8b91f5467b8ada6d7e47ce26f2777efa2317c7cc271087e5100
-# Release line 8.1:
-#   tag    autobuild-2026-12-03-12-48
-#   asset  ffmpeg-n8.1.4-win64-lgpl-shared-8.1.zip
-#   size   81,589,122 bytes
-#   sha256 9b5b520180e6b356a4b8d56ec350fb48d6bb648caaedc5a156dfdbba8a0b5f1f
 #
 # Patch versions in -Version select a release line; they are not matched to an
 # exact archive patch (for example, -Version 8.1.999 selects the pinned 8.1.4
@@ -114,18 +103,18 @@ $ErrorActionPreference = "Stop"
 $PinnedArchives = @{
     "8.0" = @{
         Tag    = "autobuild-2026-02-28-12-59"
-        Asset  = "ffmpeg-n8.0.1-66-g27b8d1a017-win64-lgpl-shared-8.0.zip"
-        Size   = 83378279
-        Sha256 = "e7b1087c310cf8b91f5467b8ada6d7e47ce26f2777efa2317c7cc271087e5100"
+        Asset  = "ffmpeg-n8.0.1-66-g27b8d1a017-win64-gpl-shared-8.0.zip"
+        Size   = 92335263
+        Sha256 = "8b90cd275b3502ba0e16ef00f3bf1844130a8340ea63831eab3398d1907b38d1"
     }
     "8.1" = @{
-        Tag    = "autobuild-2026-12-03-12-48"
-        Asset  = "ffmpeg-n8.1.4-win64-lgpl-shared-8.1.zip"
-        Size   = 81589122
-        Sha256 = "9b5b520180e6b356a4b8d56ec350fb48d6bb648caaedc5a156dfdbba8a0b5f1f"
+        Tag    = "autobuild-2026-12-31-12-43"
+        Asset  = "ffmpeg-n8.1.4-54-gc9f829d653-win64-gpl-shared-8.1.zip"
+        Size   = 92843539
+        Sha256 = "db6107430089b8c09ba0b1ea90a92e866d14b86b74e7b1065103f8c37545b3c6"
     }
 }
-$ReleaseBaseUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download"
+$ReleaseBaseUrl = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download"
 
 # The 7 FFmpeg libraries referenced by rusty_ffmpeg 0.16.7 (build.rs LIBS).
 $RequiredLibraryNames = @(
@@ -338,6 +327,22 @@ function Get-InstallationProblems {
     $includeDir = Join-Path -Path $Root -ChildPath "include"
     if (-not (Test-Path -LiteralPath $includeDir -PathType Container)) {
         $problems.Add("missing directory: include")
+    }
+    $ffmpeg = Join-Path $Root "bin\ffmpeg.exe"
+    if ($problems.Count -eq 0) {
+        $build = Invoke-CapturedCommand $ffmpeg @("-version")
+        if ($build.ExitCode -ne 0 -or $build.Output -match '--enable-(nonfree|libfdk-aac)') {
+            $problems.Add("invalid or nonredistributable FFmpeg build")
+        }
+        foreach ($flag in @("gpl", "version3", "shared", "libx264", "libx265", "libsvtav1", "libvidstab", "librubberband")) {
+            if ($build.Output -notmatch "--enable-$flag\b") { $problems.Add("missing --enable-$flag") }
+        }
+        $encoders = Invoke-CapturedCommand $ffmpeg @("-hide_banner", "-encoders")
+        foreach ($encoder in @("libx264", "libx265", "libsvtav1")) {
+            if ($encoders.ExitCode -ne 0 -or $encoders.Output -notmatch "\s$encoder\s") {
+                $problems.Add("missing encoder $encoder")
+            }
+        }
     }
     return $problems.ToArray()
 }
@@ -690,7 +695,7 @@ $backupDir = $null
 $installedValidation = $null
 $createdParentDirs = New-Object System.Collections.Generic.List[string]
 try {
-    Write-Host "Kerframe FFmpeg 8.x setup (Windows x64, LGPL shared)" -ForegroundColor Cyan
+    Write-Host "Kerframe FFmpeg 8.x setup (Windows x64, GPL shared)" -ForegroundColor Cyan
 
     # OS and architecture checks: only 64-bit Windows on x64/AMD64 is supported.
     $osPlatform = [System.Environment]::OSVersion.Platform
@@ -925,7 +930,7 @@ try {
 
         $archiveProblems = @(Get-InstallationProblems -Root $archiveRoot)
         if ($archiveProblems.Count -gt 0) {
-            throw "The downloaded archive is incomplete or not an LGPL shared FFmpeg 8.x build: $($archiveProblems -join '; ')."
+            throw "The downloaded archive is incomplete or not a GPL shared FFmpeg 8.x build: $($archiveProblems -join '; ')."
         }
         $stagedValidation = Assert-InstallationValid -Root $archiveRoot -ExpectedReleaseLine $releaseLine -Label "downloaded archive"
         Write-Host "Validated staged archive: $($stagedValidation.VersionLine)"
@@ -1117,7 +1122,7 @@ try {
     }
 
     Write-Host ""
-    Write-Host "FFmpeg 8.x (LGPL shared, dynamic linking) installed at: $InstallDir"
+    Write-Host "FFmpeg 8.x (GPL shared, dynamic linking) installed at: $InstallDir"
     Write-Host "  version:            $($installedValidation.VersionLine)"
     Write-Host "  FFMPEG_LIBS_DIR:    $libDir"
     Write-Host "  FFMPEG_INCLUDE_DIR: $includeDir"
@@ -1151,7 +1156,7 @@ try {
     Write-Host "  `$env:FFMPEG_LIBS_DIR; `$env:FFMPEG_INCLUDE_DIR; `$env:FFMPEG_LINK_MODE; `$env:LIBCLANG_PATH"
     Write-Host "  Get-ChildItem '$libDir' | Select-Object Name"
     Write-Host ""
-    Write-Host "FFmpeg 8.x (LGPL shared) is ready." -ForegroundColor Green
+    Write-Host "FFmpeg 8.x (GPL shared) is ready." -ForegroundColor Green
 } catch {
     Write-Host ""
     Write-Host "ERROR: $($_.Exception.Message)" -ForegroundColor Red

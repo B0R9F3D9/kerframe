@@ -4,7 +4,7 @@ SHELL := /bin/sh
 # rsmpeg 0.18 targets FFmpeg 8.x. Use a local FFmpeg 8 install automatically when
 # present (Linux setup script, /opt/ffmpeg8, or keg-only Homebrew ffmpeg@8) so the
 # CLI and linked libraries come from one install instead of a system FFmpeg 9+.
-FFMPEG8_PREFIX ?= $(shell for d in "$$HOME/.local/share/kerframe/ffmpeg8" "$$HOME/ffmpeg8" /opt/ffmpeg8 /opt/homebrew/opt/ffmpeg@8 /usr/local/opt/ffmpeg@8; do if [ -f "$$d/lib/pkgconfig/libavcodec.pc" ]; then printf '%s' "$$d"; break; fi; done)
+FFMPEG8_PREFIX ?= $(shell for d in "$$HOME/.local/share/kerframe/ffmpeg8" "$$HOME/ffmpeg8-gpl" "$$HOME/ffmpeg8" /opt/ffmpeg8 /opt/homebrew/opt/ffmpeg@8 /usr/local/opt/ffmpeg@8; do if [ -f "$$d/lib/pkgconfig/libavcodec.pc" ]; then printf '%s' "$$d"; break; fi; done)
 UNAME_S := $(shell uname -s)
 ifneq ($(strip $(FFMPEG8_PREFIX)),)
 export PKG_CONFIG_PATH := $(FFMPEG8_PREFIX)/lib/pkgconfig$(if $(PKG_CONFIG_PATH),:$(PKG_CONFIG_PATH))
@@ -57,7 +57,7 @@ RGP_FRAME ?= 1200
 .PHONY: verify verify-full gate fmt fmt-check check check-all-features check-release check-ffmpeg \
 	check-dag check-wgpu lint lint-default lint-release lint-release-all-features lint-fix deny lint-deps deslop
 
-gate: fmt-check lint-default test check-dag deslop deny lint-deps ## Full quality gate (fmt, clippy, tests, DAG, deslop, deny, lint-deps)
+gate: fmt-check check-ffmpeg lint-default test check-dag deslop deny lint-deps ## Full quality gate (fmt, clippy, tests, DAG, deslop, deny, lint-deps)
 
 verify: fmt-check check-ffmpeg check-dag check-wgpu lint-default lint test deny lint-deps deslop ## Full verification gate (soft-runs deny/machete/deslop if installed)
 
@@ -78,13 +78,16 @@ check-all-features: ## Type-check all workspace targets with all features
 check-release: ## Type-check all workspace targets in release profile
 	$(CARGO) check --workspace --all-targets --release
 
-check-ffmpeg: ## Verify pkg-config resolves FFmpeg 8 (libavcodec 62.x)
+check-ffmpeg: ## Verify the FFmpeg 8 ABI, GPL configuration and required codecs
+ifneq ($(OS_NAME),Windows)
 	@set -eu; \
 	version="$$(./scripts/pkg-config-ffmpeg8.sh --modversion libavcodec)"; \
 	case "$$version" in \
 		62.*) echo "FFmpeg OK: libavcodec $$version" ;; \
 		*) echo "FFmpeg 8 is required (libavcodec 62.x), found $$version" >&2; exit 1 ;; \
 	esac
+endif
+	bash scripts/check-ffmpeg.sh "$(if $(FFMPEG8_PREFIX),$(FFMPEG8_PREFIX)/bin/ffmpeg,ffmpeg)"
 
 # kerframe-render reaches rsmpeg/rusty_ffmpeg transitively through kerframe-media, so its
 # FFmpeg ban applies to direct dependencies. CLI reaches design only through UI.
@@ -275,7 +278,7 @@ smoke-cli: ## Build release CLI and verify `kerframe doctor --skip-encoder-probe
 
 .PHONY: build-release
 
-build-release: ## Build final release binary with Linux $ORIGIN/lib FFmpeg rpath
+build-release: check-ffmpeg ## Build final release binary with Linux $ORIGIN/lib FFmpeg rpath
 	KERFRAME_RELEASE_BUILD=1 $(CARGO) build --release -p kerframe-cli
 
 ##@ Run & CLI

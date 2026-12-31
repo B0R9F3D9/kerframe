@@ -122,7 +122,7 @@ fn canonical_video_codec(codec: &str) -> Option<&'static str> {
     }
 }
 
-/// Output pixel format for YUV420 exports.
+/// Output pixel format for YUV exports.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default,
 )]
@@ -133,6 +133,7 @@ pub enum ExportPixelFormat {
     #[default]
     Yuv420p,
     Yuv420p10le,
+    Yuv422p10le,
 }
 
 impl ExportPixelFormat {
@@ -144,13 +145,14 @@ impl ExportPixelFormat {
             Self::P010le => "p010le",
             Self::Yuv420p => "yuv420p",
             Self::Yuv420p10le => "yuv420p10le",
+            Self::Yuv422p10le => "yuv422p10le",
         }
     }
 
     /// Returns whether this format encodes 10-bit luma/chroma samples.
     #[must_use]
     pub fn is_10bit(self) -> bool {
-        matches!(self, Self::P010le | Self::Yuv420p10le)
+        matches!(self, Self::P010le | Self::Yuv420p10le | Self::Yuv422p10le)
     }
 }
 
@@ -341,6 +343,7 @@ pub enum ExportPreset {
     YouTube4k60,
     Discord10Mb,
     Master10Bit,
+    Av1Cpu10Bit,
 }
 
 impl ExportPreset {
@@ -412,7 +415,7 @@ impl ExportPreset {
                 };
             }
             Self::Discord10Mb => {
-                config.codec = "h264".to_owned();
+                config.codec = "hevc".to_owned();
                 config.pixel_format = ExportPixelFormat::Yuv420p;
                 let audio_kbps = if include_audio { 96 } else { 0 };
                 let video_kbps =
@@ -422,6 +425,13 @@ impl ExportPreset {
                     target_kbps: video_kbps,
                     max_kbps: Some(video_kbps.saturating_mul(5) / 4),
                 };
+            }
+            Self::Av1Cpu10Bit => {
+                config.codec = "av1".to_owned();
+                config.encoder_id = EncoderSelection::Specific("libsvtav1".to_owned());
+                config.pixel_format = ExportPixelFormat::Yuv420p10le;
+                config.encoder_speed = EncoderSpeed::Quality;
+                config.rate_control = RateControl::Crf { crf: 28.0 };
             }
             Self::Master10Bit => {
                 config.codec = "hevc".to_owned();

@@ -18,14 +18,14 @@ System boundaries, flows, ownership, coordinates, color, and licensing. Model de
 ### Non-Goals
 
 - Screen, webcam, or system audio capture.
-- Built-in ML/ASR/OCR/TTS: only `.srt`/`.ass`/JSON import.
+- Built-in OCR/TTS. See `ROADMAP.md` for speech tools.
 - Built-in 3D engine: 3D renders are imported as video with alpha or PNG sequences.
 - Multiple projects in one window.
 
 ## 2. Platforms and Hardware
 
 - **Target:** consumer PCs and laptops on `x86_64` and `arm64` with a hardware GPU (discrete or integrated/UMA) on Windows, macOS, and Linux. Graphics API selection is described in ["Editor GPU Backends"](#editor-gpu-backends).
-- **Fallback:** `wgpu` software adapters (`WARP` on Windows, `llvmpipe` on Linux) and software codecs from the LGPL build (`libopenh264`/`libsvtav1`) for compatibility and CI.
+- **Fallback:** `wgpu` software adapters (`WARP` on Windows, `llvmpipe` on Linux) and the software encoders in §5.2 for compatibility and CI.
 - **Target formats:** 8/10-bit H.264, HEVC, AV1, ProRes/DNxHR; multitrack recordings and VFR clips.
 
 ## 3. Technology Stack
@@ -67,7 +67,7 @@ The crate graph is acyclic; dependency violations are forbidden.
 kerframe/
 ├── AGENTS.md
 ├── Cargo.toml
-├── LICENSE                  # MIT
+├── LICENSE                  # GPL-3.0-or-later
 ├── README.md
 ├── assets/
 │   ├── fonts/               # Built-in fonts (DESIGN_SYSTEM.md §1)
@@ -76,8 +76,8 @@ kerframe/
 │   ├── check-ui.awk             # kerframe-ui module boundaries
 │   ├── ffmpeg8_rpath.rs         # shared build.rs link-search/rpath helper for the Linux target
 │   ├── pkg-config-ffmpeg8.sh    # route pkg-config to local FFmpeg 8.x (Linux/macOS)
-│   ├── setup-ffmpeg-linux.sh    # pinned LGPL shared FFmpeg 8.x for Linux x64
-│   └── setup-ffmpeg-win.ps1     # pinned LGPL shared FFmpeg 8.x for Windows x64
+│   ├── setup-ffmpeg-linux.sh    # pinned GPL shared FFmpeg 8.x for Linux x64
+│   └── setup-ffmpeg-win.ps1     # pinned GPL shared FFmpeg 8.x for Windows x64
 ├── vendor/
 │   ├── iced_graphics/           # local patch of the cosmic_text font database
 │   ├── iced_wgpu/               # local patch of DeviceFactory and adapter selection
@@ -140,14 +140,16 @@ An arrow denotes a direct dependency within the workspace. `make check-dag` veri
 
 ### 5.2 `rsmpeg`, FFmpeg, and Licensing
 
-- Timing tests decode small pre-generated H.264/HEVC B-frame, VFR and edit-list samples from `crates/kerframe-media/tests/fixtures/` using LGPL FFmpeg decoders only. Tests never generate fixtures at runtime and never require `libx264` or `libx265`.
-- Retime preview encoding tries compatible hardware, then `libopenh264`, then an LGPL-compatible All-Intra fallback without `libx264`. If none qualifies, use the original source.
+- Timing tests decode pre-encoded H.264 and HEVC samples from `crates/kerframe-media/tests/fixtures/`. The offline generator `scripts/generate-timing-fixtures.sh [destination]` creates B-frame streams with edit lists, signed composition offsets and a 30 → 15 fps transition. Keep fixture generation out of test runs.
+- `kerframe_session::export::PreviewEncoding` orders preview candidates by compatible hardware, `libx264`, then All-Intra OpenH264. With no suitable candidate, playback uses original media. See `MEDIA_AND_RENDER.md` 1.4.
 
 - **Media backend:** `rsmpeg 0.18` / FFmpeg 8.x (`rusty_ffmpeg 0.16.7+ffmpeg.8`, FFmpeg 9.x is not linked). Probe, encoder autodetection, decode, encoder/muxer, proxies, and Fast Lossless remux are performed through the FFmpeg API; the `ffmpeg`/`ffprobe` CLIs are not release dependencies.
 - **Bindings:** `rusty_ffmpeg 0.16.7+ffmpeg.8` requires `bindgen ^0.71`, but `bindgen 0.71` with `libclang 23` generates opaque FFmpeg structures (`AVFormatContext`, `AVBitStreamFilter`); `[patch.crates-io]` includes `vendor/bindgen` (version `0.71.1`, re-exporting `bindgen 0.73.2`), so bindings are generated from the headers of the installed FFmpeg on each OS. Requires `libclang`/`clang` for bindgen and FFmpeg 8.x headers/libraries.
-- **Linking:** dynamic against local FFmpeg 8.x via `pkg-config` on Linux/macOS; `.cargo/config.toml` routes `pkg-config` through `scripts/pkg-config-ffmpeg8.sh` to `FFMPEG8_PREFIX`, `~/.local/share/kerframe/ffmpeg8`, `/opt/ffmpeg8`, or Homebrew `ffmpeg@8`. `scripts/setup-ffmpeg-linux.sh` installs pinned LGPL shared FFmpeg 8.x into `~/.local/share/kerframe/ffmpeg8`, verifies SHA-256/artifacts, and rewrites `prefix=` in `.pc`; `scripts/setup-ffmpeg-win.ps1` does the same for Windows x64 and configures `FFMPEG_LIBS_DIR`, `FFMPEG_INCLUDE_DIR`, `FFMPEG_LINK_MODE=dynamic`. The `Makefile` exports `PKG_CONFIG_PATH`/`PATH` and, on Linux, `LD_LIBRARY_PATH`. On Linux, the build scripts of `kerframe-media`, `kerframe-session`, `kerframe-ui`, and `kerframe-cli` include `scripts/ffmpeg8_rpath.rs` and add `rustc-link-search=native=<libdir>` and dev `rpath` to the FFmpeg 8 `libdir` (with `KERFRAME_RELEASE_BUILD=1` — `$ORIGIN/lib`), so `-L /usr/lib` from other pkg-config dependencies does not select system FFmpeg 9. Requires `pkg-config` and FFmpeg 8.x headers/libraries.
+- **Linking:** dynamic against local FFmpeg 8.x via `pkg-config` on Linux/macOS; `.cargo/config.toml` routes `pkg-config` through `scripts/pkg-config-ffmpeg8.sh` to `FFMPEG8_PREFIX`, `~/.local/share/kerframe/ffmpeg8`, `/opt/ffmpeg8`, or Homebrew `ffmpeg@8`. `scripts/setup-ffmpeg-linux.sh` installs pinned GPL shared FFmpeg 8.x into `~/.local/share/kerframe/ffmpeg8`, verifies SHA-256/artifacts, and rewrites `prefix=` in `.pc`; `scripts/setup-ffmpeg-win.ps1` does the same for Windows x64 and configures `FFMPEG_LIBS_DIR`, `FFMPEG_INCLUDE_DIR`, `FFMPEG_LINK_MODE=dynamic`. The `Makefile` exports `PKG_CONFIG_PATH`/`PATH` and, on Linux, `LD_LIBRARY_PATH`. On Linux, the build scripts of `kerframe-media`, `kerframe-session`, `kerframe-ui`, and `kerframe-cli` include `scripts/ffmpeg8_rpath.rs` and add `rustc-link-search=native=<libdir>` and dev `rpath` to the FFmpeg 8 `libdir` (with `KERFRAME_RELEASE_BUILD=1` — `$ORIGIN/lib`), so `-L /usr/lib` from other pkg-config dependencies does not select system FFmpeg 9. Requires `pkg-config` and FFmpeg 8.x headers/libraries.
 - **Encoder options:** the CLI accepts pairs `--ffmpeg-arg -name --ffmpeg-arg value` and `--encoder-option name=value`. When keys collide after stripping the leading hyphen and the `:v` suffix, `--encoder-option` takes precedence. Additional parameters are passed via `ExportConfig.encoder_options: BTreeMap<String, String>` into `AVDictionary` (`av_opt_set` when opening the codec/container). Remaining unrecognized keys after `avcodec_open2`/`avformat_write_header` are logged as `WARN`, and for internal `MediaEncoder` options are rejected by a test.
-- **License:** source code and documentation are MIT (`LICENSE`). Official binary releases use an LGPL FFmpeg build with dynamic linking (HW encoders NVENC/AMF/QSV/VideoToolbox/VAAPI; Linux/Windows BtbN builds also include software `libopenh264`/`libsvtav1`); `libx264`/`libx265` are absent from them. The macOS release bundle builds FFmpeg 8.0.1 from source with VideoToolbox and native FFmpeg codecs. A GPLv3 FFmpeg build is permitted locally only with GPLv3 compliance for that build.
+- **License.** Kerframe code, documentation and release bundles use `GPL-3.0-or-later`. Keep `LICENSE`, `NOTICE-MIT` and upstream component notices. Only dependencies compatible with GPLv3 may be combined. Rust dependency policy lives in `deny.toml` and `about.toml`.
+- **FFmpeg builds.** Linux and Windows use SHA-256-pinned GPL shared archives. On macOS, `scripts/ci/macos-ffmpeg.sh` builds the shared libraries with VideoToolbox from pinned sources. Require `--enable-gpl --enable-version3 --enable-shared`, `libx264`, `libx265`, `libsvtav1`, `libvidstab` and `librubberband`. Reject `--enable-nonfree` and `--enable-libfdk-aac`. Run `make check-ffmpeg` on Unix or the Windows setup script to validate the configuration.
+- **Distribution.** Ship `THIRD_PARTY_LICENSES`, `FFMPEG-LICENSE.txt` and `FFMPEG-CONFIG.txt`. Publish the matching source archive and SHA-256 checksums alongside binaries. It contains the project tree, vendored Rust crates, media sources from `scripts/ci/media-sources.tsv`, and build recipes and patches. For additional FFmpeg-Builds dependencies, the included `scripts.d` recipes identify the source revisions. Verify availability and license compatibility of every bundled component before publishing.
 - **FFI safety:** frame dimensions are bounded (`max_pixels = 16384 * 16384`), `linesize`/pointers are validated, and a corrupted frame (`AV_FRAME_FLAG_CORRUPT`) is logged; `AV_EF_EXPLODE` is not used in production decoders, a single `AVCodecContext` is not shared between threads; risky HW codec/encoder probes and import of corrupted files are performed in a self-spawned `kerframe --internal-*` process (details in [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) 1.2 and 4).
 
 ### 5.3 Coordinate System and Scaling

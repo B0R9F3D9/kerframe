@@ -107,6 +107,7 @@ mod tests {
             OutputPipelineKind::P010leAtomic,
             OutputPipelineKind::Yuv420pAtomic,
             OutputPipelineKind::Planar10Atomic,
+            OutputPipelineKind::Yuv422p10le,
         ] {
             output
                 .output_pipeline(kind)

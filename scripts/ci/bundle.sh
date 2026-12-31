@@ -10,17 +10,17 @@ rm -rf -- "$stage"
 mkdir -p "$stage"
 cargo fetch --locked
 bash scripts/ci/notices.sh "$stage/THIRD_PARTY_LICENSES"
-cp LICENSE README.md "$stage/"
+cp LICENSE NOTICE-MIT README.md "$stage/"
 cp "$FFMPEG8_PREFIX/LICENSE.txt" "$stage/FFMPEG-LICENSE.txt"
 ffmpeg_bin="$FFMPEG8_PREFIX/bin/ffmpeg"
 if [[ ! -x "$ffmpeg_bin" && -x "$ffmpeg_bin.exe" ]]; then
     ffmpeg_bin="$ffmpeg_bin.exe"
 fi
-LD_LIBRARY_PATH="$FFMPEG8_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$ffmpeg_bin" -version > "$stage/FFMPEG-CONFIG.txt"
-if grep -Eq -- '--enable-(gpl|nonfree|libx26[45])' "$stage/FFMPEG-CONFIG.txt"; then
-    echo "Expected LGPL FFmpeg shared libraries" >&2
-    exit 1
-fi
+export LD_LIBRARY_PATH="$FFMPEG8_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+bash scripts/check-ffmpeg.sh "$ffmpeg_bin"
+"$ffmpeg_bin" -version > "$stage/FFMPEG-CONFIG.txt"
+grep -Fq 'GNU GENERAL PUBLIC LICENSE' "$stage/FFMPEG-LICENSE.txt"
+grep -Fq 'Version 3, 29 June 2007' "$stage/FFMPEG-LICENSE.txt"
 
 case "$RUNNER_OS" in
     Linux)
@@ -31,7 +31,7 @@ case "$RUNNER_OS" in
         unset LD_LIBRARY_PATH
         ldd "$stage/kerframe" > "$RUNNER_TEMP/linked.txt"
         grep -F "kerframe-$1/lib/libavcodec.so.62" "$RUNNER_TEMP/linked.txt"
-        if grep -Eq 'not found|libx26[45]' "$RUNNER_TEMP/linked.txt"; then exit 1; fi
+        if grep -Fq 'not found' "$RUNNER_TEMP/linked.txt"; then exit 1; fi
         ;;
     macOS)
         mkdir "$stage/lib"
@@ -62,6 +62,11 @@ case "$RUNNER_OS" in
     *) exit 1 ;;
 esac
 PATH="${doctor_path:-$PATH}" "$stage/kerframe" doctor --skip-encoder-probe --output "$RUNNER_TEMP/bundle-doctor.zip"
+for encoder in libx264 libx265 libsvtav1; do
+    PATH="${doctor_path:-$PATH}" "$stage/kerframe" --internal-probe-encoders --candidate "$encoder" > "$RUNNER_TEMP/probe.txt"
+    sed -n 's/^KERFRAME_JSON://p' "$RUNNER_TEMP/probe.txt" | jq -es --arg id "$encoder" \
+        'length == 1 and .[0][0].id == $id and .[0][0].available == true'
+done
 if [[ "$1" == smoke ]]; then exit 0; fi
 if [[ "$RUNNER_OS" == Windows ]]; then
     asset="$stage.zip"

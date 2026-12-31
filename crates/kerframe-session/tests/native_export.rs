@@ -1,8 +1,7 @@
-//! End-to-end export tests: GPU composite -> NV12 / 10-bit planar output -> `ffmpeg` pipe.
+//! End-to-end GPU composite and native encoder tests.
 //!
-//! These tests require FFmpeg 8 (`ffmpeg` and `ffprobe`) on `PATH` (the workspace test env
-//! supplies Homebrew `ffmpeg@8`) and fail clearly instead of skipping when the tools or the
-//! required encoders are missing. Temporary files are managed by an RAII [`TempDir`].
+//! The GPL FFmpeg 8 toolchain provides `ffmpeg` and `ffprobe` for fixture generation
+//! and independent verification of the muxed streams.
 
 #![expect(
     clippy::panic,
@@ -1863,5 +1862,65 @@ fn svt_av1_vertical_export_rate_controls() -> Result<(), Box<dyn std::error::Err
     let error = run(&config).expect_err("manual maxrate must fail before opening SVT");
     assert!(error.to_string().contains("only in CRF mode"), "{error}");
     assert!(!work.join("invalid.mp4").exists());
+    Ok(())
+}
+
+#[test]
+fn software_422_export_preserves_format_and_frame_count_across_rate_controls()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (gpu, compositor) = setup();
+    let project = export_project(162, 90, 300_000);
+    let work = TempDir::new("software_422");
+
+    for (codec, encoder, profile) in [
+        ("h264", "libx264", "high422"),
+        ("hevc", "libx265", "main422-10"),
+    ] {
+        for rate in [
+            RateControl::Crf { crf: 21.0 },
+            RateControl::Cbr { bitrate_kbps: 800 },
+            RateControl::Cqp { qp: 24 },
+            RateControl::Vbr {
+                target_kbps: 800,
+                max_kbps: Some(1200),
+            },
+        ] {
+            let path = work.join(&format!("{codec}-{:?}.mp4", rate.kind()));
+            let mut config = ExportConfig {
+                output_path: path.to_string_lossy().into_owned(),
+                codec: codec.into(),
+                encoder_id: kerframe_core::export::EncoderSelection::Specific(encoder.into()),
+                pixel_format: ExportPixelFormat::Yuv422p10le,
+                profile: Some(profile.into()),
+                b_frames: Some(2),
+                lookahead_frames: Some(8),
+                aq_strength: Some(1),
+                rate_control: rate,
+                ..ExportConfig::default()
+            };
+            if encoder == "libx265" {
+                config.encoder_options.insert(
+                    "x265-params".into(),
+                    "pools=none:frame-threads=1:log-level=error".into(),
+                );
+            }
+
+            let report = kerframe_session::export::export_video_prefetched(
+                &gpu,
+                &compositor,
+                &project,
+                &config,
+                || export_provider(162, 90),
+                None,
+                &ExportOptions::default(),
+                &mut |_| {},
+            )?;
+            let stream = probe_video(&path)?;
+
+            assert_eq!(stream["codec_name"], codec);
+            assert_eq!(stream["pix_fmt"], "yuv422p10le");
+            assert_eq!(stream["nb_read_frames"], report.total_frames.to_string());
+        }
+    }
     Ok(())
 }

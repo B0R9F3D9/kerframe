@@ -81,10 +81,11 @@ pub(crate) enum OutputPipelineKind {
     P010leAtomic,
     Yuv420pAtomic,
     Planar10Atomic,
+    Yuv422p10le,
 }
 
 impl OutputPipelineKind {
-    const COUNT: usize = 9;
+    const COUNT: usize = 10;
 
     fn index(self) -> usize {
         match self {
@@ -97,6 +98,7 @@ impl OutputPipelineKind {
             Self::P010leAtomic => 6,
             Self::Yuv420pAtomic => 7,
             Self::Planar10Atomic => 8,
+            Self::Yuv422p10le => 9,
         }
     }
 
@@ -111,6 +113,7 @@ impl OutputPipelineKind {
             Self::P010leAtomic => "kerframe-output-p010le-atomic",
             Self::Yuv420pAtomic => "kerframe-output-yuv420p-atomic",
             Self::Planar10Atomic => "kerframe-output-planar10-atomic",
+            Self::Yuv422p10le => "kerframe-output-yuv422p10le",
         }
     }
 
@@ -121,13 +124,18 @@ impl OutputPipelineKind {
             Self::P010le | Self::P010leAtomic => "cs_p010le",
             Self::Yuv420p | Self::Yuv420pAtomic => "cs_yuv420p",
             Self::Planar10 | Self::Planar10Atomic => "cs_yuv420p10",
+            Self::Yuv422p10le => "cs_yuv422p10",
         }
     }
 
     fn is_atomic(self) -> bool {
         matches!(
             self,
-            Self::Nv12Atomic | Self::P010leAtomic | Self::Yuv420pAtomic | Self::Planar10Atomic
+            Self::Nv12Atomic
+                | Self::P010leAtomic
+                | Self::Yuv420pAtomic
+                | Self::Planar10Atomic
+                | Self::Yuv422p10le
         )
     }
 }
@@ -443,7 +451,7 @@ impl OutputPassPipelines {
             })
         };
         let (plane1_base_words, plane2_base_words) = match format {
-            OutputFormat::Rgba8 => (0, 0),
+            OutputFormat::Rgba8 | OutputFormat::Yuv422p10le => (0, 0),
             _ if atomic_fallback => (0, 0),
             OutputFormat::Nv12 => (word_index(pixels / 4)?, 0),
             OutputFormat::P010le => (word_index(pixels / 2)?, 0),
@@ -669,6 +677,8 @@ pub enum OutputFormat {
     Yuv420p,
     /// 10-bit limited-range planar YUV420 (`yuv420p10le` dense bytes).
     Planar10,
+    /// Dense planar 10-bit 4:2:2 with full-height U and V planes.
+    Yuv422p10le,
 }
 
 /// Output quantization range encoded into [`OutputParams`].
@@ -686,7 +696,10 @@ impl OutputRange {
     /// Returns `[luma_offset, luma_range, chroma_center, chroma_range]`,
     /// `[chroma_clamp_min, chroma_clamp_max, 0, 0]` for `format`.
     pub(crate) fn params(self, format: OutputFormat) -> ([f32; 4], [f32; 4]) {
-        let ten_bit = matches!(format, OutputFormat::P010le | OutputFormat::Planar10);
+        let ten_bit = matches!(
+            format,
+            OutputFormat::P010le | OutputFormat::Planar10 | OutputFormat::Yuv422p10le
+        );
         match (self, ten_bit) {
             (Self::Limited, false) => ([16.0, 219.0, 128.0, 224.0], [16.0, 240.0, 0.0, 0.0]),
             (Self::Limited, true) => ([64.0, 876.0, 512.0, 896.0], [64.0, 960.0, 0.0, 0.0]),
@@ -701,6 +714,7 @@ impl OutputFormat {
     fn uses_atomic_fallback(self, width: u32) -> bool {
         match self {
             Self::Rgba8 => false,
+            Self::Yuv422p10le => true,
             Self::Yuv420p => !width.is_multiple_of(8),
             Self::Nv12 | Self::P010le | Self::Planar10 => !width.is_multiple_of(4),
         }
@@ -713,6 +727,7 @@ impl OutputFormat {
     ) -> Result<&wgpu::ComputePipeline, RenderError> {
         let kind = match (self, self.uses_atomic_fallback(width)) {
             (Self::Rgba8, _) => OutputPipelineKind::Rgba8,
+            (Self::Yuv422p10le, _) => OutputPipelineKind::Yuv422p10le,
             (Self::Nv12, false) => OutputPipelineKind::Nv12,
             (Self::P010le, false) => OutputPipelineKind::P010le,
             (Self::Yuv420p, false) => OutputPipelineKind::Yuv420p,
@@ -733,7 +748,7 @@ impl OutputFormat {
         }
         if matches!(
             self,
-            Self::Nv12 | Self::P010le | Self::Yuv420p | Self::Planar10
+            Self::Nv12 | Self::P010le | Self::Yuv420p | Self::Planar10 | Self::Yuv422p10le
         ) && (!width.is_multiple_of(2) || !height.is_multiple_of(2))
         {
             return Err(RenderError::OddDimensions { width, height });
@@ -748,10 +763,9 @@ impl OutputFormat {
             .checked_mul(u64::from(height))
             .ok_or_else(|| RenderError::InvalidConfig("frame pixel count overflow".to_owned()))?;
         match self {
-            // RGBA8: 4 bytes per pixel.
-            Self::Rgba8 => pixels
-                .checked_mul(4)
-                .ok_or_else(|| RenderError::InvalidConfig("RGBA8 frame size overflow".to_owned())),
+            Self::Rgba8 | Self::Yuv422p10le => pixels.checked_mul(4).ok_or_else(|| {
+                RenderError::InvalidConfig("four-byte frame size overflow".to_owned())
+            }),
             // NV12 / YUV420P: 1.5 bytes per pixel.
             Self::Nv12 | Self::Yuv420p => pixels
                 .checked_add(pixels / 2)
@@ -765,6 +779,10 @@ impl OutputFormat {
 
     fn workgroups(self, width: u32, height: u32) -> (u32, u32) {
         match self {
+            Self::Yuv422p10le => (
+                (width / 2).div_ceil(ATOMIC_WORKGROUP),
+                height.div_ceil(ATOMIC_WORKGROUP),
+            ),
             Self::Rgba8 => (
                 width.div_ceil(RGBA8_WORKGROUP_X),
                 height.div_ceil(RGBA8_WORKGROUP_Y),
