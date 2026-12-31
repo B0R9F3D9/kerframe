@@ -217,6 +217,26 @@ struct TimelineMediaState {
 }
 
 impl TimelineMediaState {
+    fn audible_cut(&self, clip: &Clip, at: TimeUs) -> bool {
+        if !clip.enabled || !clip.audio.enabled {
+            return false;
+        }
+        let Some(id) = clip.asset_id() else {
+            return false;
+        };
+        let Some(time) = clip.source_time_at(at - clip.timeline_start) else {
+            return false;
+        };
+        let Some(asset) = self.states.get(id) else {
+            return false;
+        };
+
+        asset.fingerprint.is_some()
+            && asset.peaks.iter().any(|(key, level)| {
+                key.stream_index == clip.audio.stream_index && level.rms.crosses_cut(time)
+            })
+    }
+
     fn new(session: u64) -> Self {
         let tile_upload_ack = Arc::new(AtomicU64::new(0));
         let atlas_snapshot =
@@ -676,29 +696,11 @@ impl TimelineMediaService {
         Some(state.apply_ready_batch(drained))
     }
 
-    /// Returns the cached GPU primitives for the current timeline geometry and media state.
-    /// Returns the cached GPU primitives for the current timeline geometry and media state.
     pub(crate) fn audible_cut(&self, clip: &Clip, at: TimeUs) -> bool {
-        if !clip.enabled || !clip.audio.enabled {
-            return false;
-        }
-        let Some(id) = clip.asset_id() else {
-            return false;
-        };
-        let Some(time) = clip.source_time_at(at - clip.timeline_start) else {
-            return false;
-        };
-        let Ok(state) = self.inner.state.try_lock() else {
-            return false;
-        };
-        let Some(asset) = state.states.get(id) else {
-            return false;
-        };
-
-        asset.fingerprint.is_some()
-            && asset.peaks.iter().any(|(key, level)| {
-                key.stream_index == clip.audio.stream_index && level.rms.crosses_cut(time)
-            })
+        self.inner
+            .state
+            .try_lock()
+            .is_ok_and(|state| state.audible_cut(clip, at))
     }
 
     pub(crate) fn build_gpu_frame(
