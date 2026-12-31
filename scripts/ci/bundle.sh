@@ -12,7 +12,11 @@ cargo fetch --locked
 bash scripts/ci/notices.sh "$stage/THIRD_PARTY_LICENSES"
 cp LICENSE README.md "$stage/"
 cp "$FFMPEG8_PREFIX/LICENSE.txt" "$stage/FFMPEG-LICENSE.txt"
-LD_LIBRARY_PATH="$FFMPEG8_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ffmpeg -version > "$stage/FFMPEG-CONFIG.txt"
+ffmpeg_bin="$FFMPEG8_PREFIX/bin/ffmpeg"
+if [[ ! -x "$ffmpeg_bin" && -x "$ffmpeg_bin.exe" ]]; then
+    ffmpeg_bin="$ffmpeg_bin.exe"
+fi
+LD_LIBRARY_PATH="$FFMPEG8_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$ffmpeg_bin" -version > "$stage/FFMPEG-CONFIG.txt"
 if grep -Eq -- '--enable-(gpl|nonfree|libx26[45])' "$stage/FFMPEG-CONFIG.txt"; then
     echo "Expected LGPL FFmpeg shared libraries" >&2
     exit 1

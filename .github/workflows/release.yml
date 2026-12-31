@@ -72,14 +72,8 @@ jobs:
           ref: ${{ needs.release-please.outputs.release_sha }}
           persist-credentials: false
       - uses: ./.github/actions/setup-ffmpeg
-        with:
-          release: "true"
       - name: Verify Rust toolchain
         run: rustc -Vv
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-on-failure: true
-          key: release-${{ matrix.target }}-${{ env.FFMPEG_BUILD }}-${{ hashFiles('scripts/setup-ffmpeg-*', 'scripts/ci/*', '.github/actions/setup-ffmpeg/action.yml') }}
       - uses: taiki-e/install-action@2e53f2042a857e0917426871cbe3f2a9280eba17 # v2.91.14
         with:
           tool: cargo-about@0.9.3
@@ -104,6 +98,7 @@ jobs:
   publish-assets:
     needs: [release-please, build-release]
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: write
       actions: read

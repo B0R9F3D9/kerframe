@@ -38,7 +38,9 @@ Additional effects and color grading, masks, transitions, compositing layers, a 
 
 ## Platforms
 
-Windows, macOS, and Linux on `x86_64` and `arm64` with a hardware GPU (discrete or integrated/UMA). Software fallbacks `WARP`/`llvmpipe` are available for compatibility and CI.
+Release bundles are built for Windows `x86_64`, Linux `x86_64`, and macOS `arm64`; other targets can be built from source (the Linux FFmpeg setup script installs an `x86_64` prebuilt). Requires a hardware GPU (discrete or integrated/UMA); software fallbacks `WARP`/`llvmpipe` are available for compatibility and CI.
+
+The macOS release archive is ad-hoc signed. If macOS blocks the unpacked binary, clear the quarantine flag with `xattr -dr com.apple.quarantine kerframe` before launching it.
 
 ## Quick Start
 

@@ -21,13 +21,17 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_NET_RETRY: "10"
   RUST_BACKTRACE: "1"
+  CARGO_PROFILE_DIST_OPT_LEVEL: "1"
+  CARGO_PROFILE_DIST_LTO: "false"
+  CARGO_PROFILE_DIST_CODEGEN_UNITS: "16"
 
 jobs:
-  preflight:
+  changes:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 5
     outputs:
       code: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.code == 'true' }}
+      package: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.package == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,7 +57,27 @@ jobs:
               - 'Makefile'
               - 'release-please-config.json'
               - '.release-please-manifest.json'
-      - name: Validate workflows and composite shell scripts
+            package:
+              - 'scripts/**'
+              - '.github/actions/setup-ffmpeg/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'about.toml'
+              - 'assets/fonts/**'
+              - 'Makefile'
+              - '.config/**'
+
+  static-checks:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate workflows and shell scripts
+        shell: bash
         run: |
           curl -fsSL --retry 3 https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o "$RUNNER_TEMP/actionlint.tgz"
           echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tgz" | sha256sum -c -
@@ -63,25 +87,30 @@ jobs:
             sudo apt-get install -y --no-install-recommends shellcheck python3-yaml
           fi
           "$RUNNER_TEMP/actionlint"
-          shellcheck scripts/ci/*.sh
+          shellcheck scripts/*.sh scripts/ci/*.sh
           /usr/bin/python3 scripts/ci/check_actions.py
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: steps.filter.outputs.code != 'false'
+      - name: Verify Rust toolchain
+        run: rustc -Vv
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-          key: registry-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: registry-${{ runner.os }}-
+          cache-targets: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: static
+      - uses: taiki-e/install-action@2e53f2042a857e0917426871cbe3f2a9280eba17 # v2.91.14
+        with:
+          tool: cargo-deny@0.22.3,cargo-machete@0.10.1
       - name: Format and dependency boundaries
-        if: steps.filter.outputs.code != 'false'
         run: |
           cargo fmt --all -- --check
           make check-dag check-wgpu
+      - name: Dependency audit
+        run: |
+          cargo deny --locked check
+          cargo machete
 
   workspace:
-    needs: preflight
-    if: needs.preflight.outputs.code == 'true'
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     name: Workspace (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
@@ -89,9 +118,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-24.04, label: Linux llvmpipe, backend: vulkan, software: "1" }
-          - { os: windows-2025, label: Windows WARP, backend: dx12, software: "1" }
-          - { os: macos-15, label: macOS Metal, backend: metal, software: "0" }
+          - { id: linux, os: ubuntu-24.04, label: Linux llvmpipe, backend: vulkan, software: "1" }
+          - { id: windows, os: windows-2025, label: Windows WARP, backend: dx12, software: "1" }
+          - { id: macos, os: macos-15, label: macOS Metal, backend: metal, software: "0" }
     env:
       WGPU_BACKEND: ${{ matrix.backend }}
       KERFRAME_FORCE_SOFTWARE_ADAPTER: ${{ matrix.software }}
@@ -103,24 +132,20 @@ jobs:
       - uses: taiki-e/install-action@2e53f2042a857e0917426871cbe3f2a9280eba17 # v2.91.14
         with:
           tool: cargo-nextest@0.9.154
-      - uses: taiki-e/install-action@2e53f2042a857e0917426871cbe3f2a9280eba17 # v2.91.14
-        if: runner.os == 'Linux'
-        with:
-          tool: cargo-deny@0.22.3,cargo-machete@0.10.1
       - name: Verify Rust toolchain
         run: rustc -Vv
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          key: ffmpeg-${{ env.FFMPEG_BUILD }}-${{ hashFiles('scripts/setup-ffmpeg-*', '.github/actions/setup-ffmpeg/action.yml') }}
+          key: ffmpeg-${{ env.FFMPEG_BUILD }}
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-      - name: Dependency audit
+      - name: Default and minimal feature checks
         if: runner.os == 'Linux'
         run: |
-          cargo deny --locked check
-          cargo machete
+          cargo check --locked --workspace
+          cargo check --locked --workspace --no-default-features
       - name: Workspace tests
         run: cargo nextest run --locked --workspace --all-features --profile ci --no-tests fail
       - name: Doctests
@@ -132,6 +157,16 @@ jobs:
           cargo build --locked --all-features -p kerframe-cli
           target/debug/kerframe doctor --skip-encoder-probe --output "$RUNNER_TEMP/doctor-bundle.zip"
           target/debug/kerframe bench --resolution 1080p --frames 12 --warmup 2 --format nv12 --json > "$RUNNER_TEMP/bench.json"
+      - name: Upload diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: diagnostics-${{ matrix.id }}
+          path: |
+            ${{ runner.temp }}/doctor-bundle.zip
+            ${{ runner.temp }}/bench.json
+            target/nextest/ci/junit.xml
+          if-no-files-found: ignore
       - name: Test and timing summary
         if: always()
         shell: bash
@@ -143,8 +178,8 @@ jobs:
           fi
 
   msrv:
-    needs: preflight
-    if: needs.preflight.outputs.code == 'true'
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -163,14 +198,14 @@ jobs:
         with:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          key: msrv-${{ env.FFMPEG_BUILD }}-${{ hashFiles('scripts/setup-ffmpeg-*', '.github/actions/setup-ffmpeg/action.yml') }}
+          key: msrv-${{ env.FFMPEG_BUILD }}
       - run: cargo check --workspace --locked
 
   dist:
-    needs: preflight
-    if: needs.preflight.outputs.code == 'true'
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -182,24 +217,82 @@ jobs:
         with:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          key: dist-${{ env.FFMPEG_BUILD }}-${{ hashFiles('scripts/setup-ffmpeg-*', '.github/actions/setup-ffmpeg/action.yml') }}
+          key: dist-${{ env.FFMPEG_BUILD }}
       - uses: taiki-e/install-action@2e53f2042a857e0917426871cbe3f2a9280eba17 # v2.91.14
         with:
           tool: cargo-about@0.9.3
       - run: bash scripts/ci/bundle.sh smoke
+      - name: Upload diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: diagnostics-dist
+          path: |
+            ${{ runner.temp }}/linked.txt
+            ${{ runner.temp }}/kerframe-smoke/FFMPEG-CONFIG.txt
+            ${{ runner.temp }}/bundle-doctor.zip
+          if-no-files-found: ignore
+
+  bundle-smoke:
+    needs: changes
+    if: >-
+      needs.changes.outputs.code == 'true' &&
+      (github.event_name != 'pull_request' || needs.changes.outputs.package == 'true')
+    name: Bundle smoke (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { id: windows, os: windows-2025, label: Windows }
+          - { id: macos, os: macos-15, label: macOS }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-ffmpeg
+      - name: Verify Rust toolchain
+        run: rustc -Vv
+      - uses: taiki-e/install-action@2e53f2042a857e0917426871cbe3f2a9280eba17 # v2.91.14
+        with:
+          tool: cargo-about@0.9.3
+      - run: bash scripts/ci/bundle.sh smoke
+      - name: Upload diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: diagnostics-bundle-${{ matrix.id }}
+          path: |
+            ${{ runner.temp }}/linked.txt
+            ${{ runner.temp }}/kerframe-smoke/FFMPEG-CONFIG.txt
+            ${{ runner.temp }}/bundle-doctor.zip
+          if-no-files-found: ignore
 
   ci-gate:
     if: always()
-    needs: [preflight, workspace, msrv, dist]
+    needs: [changes, static-checks, workspace, msrv, dist, bundle-smoke]
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
       - name: Require each applicable job
         env:
           JOBS: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
         run: |
-          jq -e '
-            (if .preflight.outputs.code == "true" then "success" else "skipped" end) as $expected |
-            .preflight.result == "success" and
-            (.preflight.outputs.code | . == "true" or . == "false") and
-            all((.workspace, .msrv, .dist); .result == $expected)
+          jq -e --arg event "$EVENT" '
+            (.changes.result == "success") and
+            (.changes.outputs.code | . == "true" or . == "false") and
+            (.changes.outputs.package | . == "true" or . == "false") and
+            (if .changes.outputs.code == "true" then
+               .static-checks.result == "success" and
+               .workspace.result == "success" and
+               .msrv.result == "success" and
+               .dist.result == "success" and
+               (if ($event != "pull_request" or .changes.outputs.package == "true")
+                then .bundle-smoke.result == "success"
+                else .bundle-smoke.result == "skipped" end)
+             else
+               all((.static-checks, .workspace, .msrv, .dist, .bundle-smoke); .result == "skipped")
+             end)
           ' <<< "$JOBS"

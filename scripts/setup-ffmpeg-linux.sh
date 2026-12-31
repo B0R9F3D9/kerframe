@@ -34,9 +34,10 @@ for tool in curl tar xz sha256sum pkg-config; do
 done
 
 INSTALL_DIR="${FFMPEG8_PREFIX:-$HOME/.local/share/kerframe/ffmpeg8}"
+tilde="~"
 case "$INSTALL_DIR" in
-    "~") INSTALL_DIR="$HOME" ;;
-    "~/"*) INSTALL_DIR="$HOME/${INSTALL_DIR#\~/}" ;;
+    "$tilde") INSTALL_DIR="$HOME" ;;
+    "$tilde"/*) INSTALL_DIR="$HOME/${INSTALL_DIR#"$tilde"/}" ;;
 esac
 case "$INSTALL_DIR" in
     /*) ;;
@@ -89,7 +90,7 @@ trap cleanup EXIT
 
 validate_artifacts() {
     local root="$1"
-    local lib name found path
+    local lib found path
     [ -x "$root/bin/ffmpeg" ] || die "$root is missing executable bin/ffmpeg"
     [ -x "$root/bin/ffprobe" ] || die "$root is missing executable bin/ffprobe"
     [ -f "$root/include/libavcodec/avcodec.h" ] || die "$root is missing include/libavcodec/avcodec.h"
