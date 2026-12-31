@@ -428,10 +428,10 @@ fn open_media_file(path: &Path) -> std::io::Result<File> {
     {
         use std::os::windows::fs::OpenOptionsExt as _;
         const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
-        return std::fs::OpenOptions::new()
+        std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
-            .open(path);
+            .open(path)
     }
     #[cfg(not(windows))]
     {

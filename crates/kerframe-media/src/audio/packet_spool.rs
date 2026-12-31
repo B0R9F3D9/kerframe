@@ -282,6 +282,13 @@ fn read_packet(file: &mut impl Read) -> Result<AVPacket, MediaError> {
         if raw_kind < 0 || i64::from(raw_kind) >= i64::from(ffi::AV_PKT_DATA_NB) {
             return Err(overflow());
         }
+        #[cfg_attr(
+            windows,
+            expect(
+                trivial_numeric_casts,
+                reason = "bindgen maps AVPacketSideDataType to i32 on Windows"
+            )
+        )]
         let kind = raw_kind as ffi::AVPacketSideDataType;
         // SAFETY: packet is writable, kind is a known FFmpeg side data type and len is bounded.
         let buffer = unsafe { ffi::av_packet_new_side_data(packet.as_mut_ptr(), kind, len) };

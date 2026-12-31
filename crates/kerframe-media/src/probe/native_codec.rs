@@ -422,9 +422,10 @@ unsafe fn disable_windows_error_dialogs() {
     const SEM_FAILCRITICALERRORS: u32 = 0x0001;
     const SEM_NOGPFAULTERRORBOX: u32 = 0x0002;
     const SEM_NOOPENFILEERRORBOX: u32 = 0x8000;
-    // SAFETY: parameters are documented bitmasks of process error-mode flags.
+    // SAFETY: SetErrorMode(0) only reads the current process error-mode bitmask.
+    let previous = unsafe { SetErrorMode(0) };
+    // SAFETY: the argument is a documented bitmask of process error-mode flags.
     unsafe {
-        let previous = SetErrorMode(0);
         SetErrorMode(
             previous | SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX,
         );
