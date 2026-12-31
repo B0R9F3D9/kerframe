@@ -1,17 +1,29 @@
 name: Setup FFmpeg 8 (cached)
 description: Install FFmpeg 8 shared libraries and native build prerequisites
 
+inputs:
+  linker:
+    description: Linux linker for the Rust target (mold for tests, lld for DT_RPATH release bundles)
+    default: mold
+
 runs:
   using: composite
   steps:
     - name: Install Linux build and Vulkan dependencies
       if: runner.os == 'Linux'
       shell: bash
+      env:
+        LINKER: ${{ inputs.linker }}
       run: |
         sudo apt-get update
-        sudo apt-get install -y --no-install-recommends pkg-config libclang-dev clang mold libasound2-dev libvulkan1 mesa-vulkan-drivers
+        sudo apt-get install -y --no-install-recommends pkg-config libclang-dev clang lld mold libasound2-dev libvulkan1 mesa-vulkan-drivers
+        if [[ "$LINKER" == "lld" ]]; then
+          ld_flag="-fuse-ld=lld"
+        else
+          ld_flag="-fuse-ld=mold"
+        fi
         echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
-        echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+        echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=$ld_flag" >> "$GITHUB_ENV"
 
     - name: Cache FFmpeg 8 (Linux)
       if: runner.os == 'Linux'

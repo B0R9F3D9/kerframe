@@ -9,6 +9,7 @@ tar xf ffmpeg.tar.xz
 cd ffmpeg-8.0.1
 ./configure --prefix="$prefix" --enable-shared --disable-static --disable-doc \
     --disable-autodetect --enable-zlib --enable-bzlib --enable-iconv \
+    --extra-libs="-liconv" \
     --enable-videotoolbox --enable-audiotoolbox --disable-debug
 make -j "$(sysctl -n hw.ncpu)"
 make install

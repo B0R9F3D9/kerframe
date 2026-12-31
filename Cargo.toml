@@ -239,41 +239,60 @@ opt-level = 1
 debug = false
 incremental = false
 
-[profile.dev.package.wgpu]
-opt-level = 2
-
 [profile.dev.package.wgpu-core]
 opt-level = 2
+debug = false
+incremental = false
 
 [profile.dev.package.wgpu-hal]
 opt-level = 2
+debug = false
+incremental = false
 
 [profile.dev.package.naga]
 opt-level = 2
+debug = false
+incremental = false
 
 [profile.dev.package.tiny-skia]
 opt-level = 2
+debug = false
+incremental = false
 
 [profile.dev.package.image]
 opt-level = 2
+debug = false
+incremental = false
 
 [profile.dev.package.jpeg-encoder]
 opt-level = 2
+debug = false
+incremental = false
 
 [profile.dev.package.lz4_flex]
 opt-level = 2
+debug = false
+incremental = false
 
 [profile.dev.package.blake3]
 opt-level = 2
+debug = false
+incremental = false
 
 [profile.dev.package.rubato]
 opt-level = 2
+debug = false
+incremental = false
 
 [profile.dev.package.ebur128]
 opt-level = 2
+debug = false
+incremental = false
 
 [profile.dev.package.audio-stretch]
 opt-level = 2
+debug = false
+incremental = false
 
 [profile.dev.build-override]
 opt-level = 0

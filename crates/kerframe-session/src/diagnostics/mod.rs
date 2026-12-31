@@ -996,11 +996,12 @@ fn query_windows_total_ram_bytes() -> Option<u64> {
         ull_avail_extended_virtual: u64,
     }
     #[link(name = "kernel32")]
+    // SAFETY: signature and buffer layout match the Win32 GlobalMemoryStatusEx API.
     unsafe extern "system" {
         fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
     }
     let mut status = MemoryStatusEx {
-        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_length: size_of::<MemoryStatusEx>() as u32,
         dw_memory_load: 0,
         ull_total_phys: 0,
         ull_avail_phys: 0,

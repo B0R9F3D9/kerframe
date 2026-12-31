@@ -1,6 +1,6 @@
 //! Headless session services shared by the CLI and GUI entrypoints.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod autosave;
 pub mod control;

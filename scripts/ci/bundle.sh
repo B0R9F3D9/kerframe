@@ -27,7 +27,7 @@ case "$RUNNER_OS" in
         mkdir "$stage/lib"
         cp target/dist/kerframe "$stage/"
         cp -P "$FFMPEG8_PREFIX"/lib/lib{avcodec,avdevice,avfilter,avformat,avutil,swresample,swscale}.so* "$stage/lib/"
-        readelf -d "$stage/kerframe" | grep -F "\$ORIGIN/lib"
+        readelf -d "$stage/kerframe" | grep -F "(RPATH)" | grep -F "\$ORIGIN/lib"
         unset LD_LIBRARY_PATH
         ldd "$stage/kerframe" > "$RUNNER_TEMP/linked.txt"
         grep -F "kerframe-$1/lib/libavcodec.so.62" "$RUNNER_TEMP/linked.txt"
@@ -69,6 +69,6 @@ if [[ "$RUNNER_OS" == Windows ]]; then
     7z a -tzip "$asset" "$stage"
 else
     asset="$stage.tar.gz"
-    tar czf "$asset" "$stage"
+    COPYFILE_DISABLE=1 tar czf "$asset" "$stage"
 fi
 echo "ASSET=$asset" >> "$GITHUB_ENV"
