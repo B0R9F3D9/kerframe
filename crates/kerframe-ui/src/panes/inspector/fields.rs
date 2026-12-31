@@ -497,7 +497,8 @@ pub(crate) fn color_matrix(color: ColorMetadata) -> &'static str {
     match color.matrix {
         ColorMatrix::Bt709 => "BT.709",
         ColorMatrix::Bt601 => "BT.601",
-        ColorMatrix::Bt2020 => "BT.2020",
+        ColorMatrix::Bt2020Ncl => "BT.2020 NCL",
+        ColorMatrix::Bt2020Cl => "BT.2020 CL",
         ColorMatrix::Unknown => "Unknown",
     }
 }

@@ -1224,6 +1224,38 @@ fn gpu_yuv_conversion_table_matches_f64_reference_for_matrices_ranges_and_format
 }
 
 #[test]
+fn gpu_bt2020_ncl_saturated_p010_matches_reference() {
+    let (gpu, compositor) = setup();
+
+    for (range, offset, span, chroma) in [
+        (ColorRange::Limited, 64.0, 876.0, 896.0),
+        (ColorRange::Full, 0.0, 1023.0, 1023.0),
+    ] {
+        for (y, u, v) in [(400, 100, 800), (610, 870, 160), (450, 320, 95)] {
+            let frame = solid_p010(8, 8, y, u, v, color_meta(ColorMatrix::Bt2020Ncl, range));
+            let rendered = render_single_frame(&gpu, &compositor, 8, 8, frame);
+
+            let luma = (f64::from(y) - offset) / span;
+            let cb = (f64::from(u) - 512.0) / chroma;
+            let cr = (f64::from(v) - 512.0) / chroma;
+            let expected = [
+                luma + 1.4746 * cr,
+                luma - 0.164553 * cb - 0.571353 * cr,
+                luma + 1.8814 * cb,
+            ]
+            .map(|code| (code.clamp(0.0, 1.0) * 255.0).round() as u8);
+            let actual = pixel_rgba(&rendered, 8, 4, 4);
+            for channel in 0..3 {
+                assert!(
+                    actual[channel].abs_diff(expected[channel]) <= 2,
+                    "{range:?} {actual:?} vs {expected:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn gpu_yuv_black_white_codes_are_exact_for_all_formats_matrices_and_ranges() {
     let (gpu, compositor) = setup();
     let size = 8_u32;

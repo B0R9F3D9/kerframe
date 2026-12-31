@@ -14,6 +14,10 @@ use thiserror::Error;
 /// Errors returned by the GPU compositor, headless device setup, readback and video export.
 #[derive(Debug, Error)]
 pub enum RenderError {
+    /// Constant luminance requires a nonlinear chroma reconstruction.
+    #[error("unsupported color matrix: BT.2020 constant luminance")]
+    UnsupportedConstantLuminance,
+
     /// No usable `wgpu` adapter was found on this machine.
     #[error("no suitable GPU adapter available: {0}")]
     DeviceUnavailable(String),

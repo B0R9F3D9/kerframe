@@ -672,6 +672,10 @@ impl InputConvertPipelines {
         mipgen: &MipgenPipeline,
         scene_start: &mut Option<wgpu::QuerySet>,
     ) -> Result<(wgpu::TextureView, u64), RenderError> {
+        if frame.meta.color.matrix == kerframe_core::ColorMatrix::Bt2020Cl {
+            return Err(RenderError::UnsupportedConstantLuminance);
+        }
+
         frame
             .validate_layout()
             .map_err(|error| RenderError::InvalidFrame(error.to_string()))?;
@@ -925,7 +929,7 @@ impl InputConvertPipelines {
             frame.meta.color.range,
             frame.meta.width,
             frame.meta.height,
-        );
+        )?;
         let transfer = select_transfer_function(frame.meta.color.transfer);
         let params = yuv_params(conversion, transfer);
         let uniform = uniform_buffer(device, queue, "convert-yuv8-params", &params);
@@ -1102,7 +1106,7 @@ impl InputConvertPipelines {
             frame.meta.color.range,
             frame.meta.width,
             frame.meta.height,
-        );
+        )?;
         let transfer = select_transfer_function(frame.meta.color.transfer);
         let raw_scale = if planes.use_unorm {
             P010_UNORM_RAW_SCALE

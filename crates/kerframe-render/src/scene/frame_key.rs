@@ -21,7 +21,8 @@ impl LayerFrameColor {
         let matrix = match color.matrix {
             ColorMatrix::Bt709 => 0,
             ColorMatrix::Bt601 => 1,
-            ColorMatrix::Bt2020 => 2,
+            ColorMatrix::Bt2020Ncl => 2,
+            ColorMatrix::Bt2020Cl => 4,
             ColorMatrix::Unknown => 3,
         };
         let range = match color.range {

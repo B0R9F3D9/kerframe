@@ -80,7 +80,7 @@ pub(crate) fn video_frame_from_av_frame(
         frame,
         software_or_none(frame_is_hardware(frame), source),
         fallback_color,
-    );
+    )?;
     let (format, planes, color) = convert_planes(source, color, pool)?;
     let decoded =
         VideoFrame::from_cpu_planes(FrameMeta::new(width, height, format, color, pts_us), planes);
@@ -119,7 +119,8 @@ fn matrix_from_frame(frame: &AVFrame) -> Option<ColorMatrix> {
     match frame.colorspace {
         ffi::AVCOL_SPC_BT709 => Some(ColorMatrix::Bt709),
         ffi::AVCOL_SPC_BT470BG | ffi::AVCOL_SPC_SMPTE170M => Some(ColorMatrix::Bt601),
-        ffi::AVCOL_SPC_BT2020_NCL | ffi::AVCOL_SPC_BT2020_CL => Some(ColorMatrix::Bt2020),
+        ffi::AVCOL_SPC_BT2020_CL => Some(ColorMatrix::Bt2020Cl),
+        ffi::AVCOL_SPC_BT2020_NCL => Some(ColorMatrix::Bt2020Ncl),
         _ => None,
     }
 }
@@ -169,10 +170,14 @@ fn color_from_frames(
     primary: &AVFrame,
     secondary: Option<&AVFrame>,
     fallback: ColorMetadata,
-) -> ColorMetadata {
+) -> Result<ColorMetadata, MediaError> {
     let matrix = matrix_from_frame(primary)
         .or_else(|| secondary.and_then(matrix_from_frame))
         .unwrap_or(fallback.matrix);
+    if matrix == ColorMatrix::Bt2020Cl {
+        return Err(MediaError::Unsupported("BT.2020 constant luminance".into()));
+    }
+
     let range = range_from_frame(primary)
         .or_else(|| secondary.and_then(range_from_frame))
         .unwrap_or(fallback.range);
@@ -191,13 +196,13 @@ fn color_from_frames(
     } else {
         fallback.bit_depth
     };
-    ColorMetadata {
+    Ok(ColorMetadata {
         matrix,
         range,
         primaries,
         transfer,
         bit_depth,
-    }
+    })
 }
 
 fn is_full_range_format(format: ffi::AVPixelFormat) -> bool {
@@ -696,7 +701,7 @@ impl RgbaScaler {
             frame,
             software_or_none(frame_is_hardware(frame), source),
             fallback_color,
-        );
+        )?;
         let sws_source_format = sws_compatible_format(source.format);
         let key = RgbaScalerKey {
             src_width: source.width,
@@ -734,11 +739,14 @@ impl RgbaScaler {
     }
 }
 
-fn sws_colorspace(matrix: ColorMatrix, width: usize, height: usize) -> i32 {
+fn sws_colorspace(matrix: ColorMatrix, width: usize, height: usize) -> Result<i32, MediaError> {
     let colorspace = match matrix {
         ColorMatrix::Bt709 => ffi::SWS_CS_ITU709,
         ColorMatrix::Bt601 => ffi::SWS_CS_ITU601,
-        ColorMatrix::Bt2020 => ffi::SWS_CS_BT2020,
+        ColorMatrix::Bt2020Cl => {
+            return Err(MediaError::Unsupported("BT.2020 constant luminance".into()));
+        }
+        ColorMatrix::Bt2020Ncl => ffi::SWS_CS_BT2020,
         ColorMatrix::Unknown => {
             if width >= 1280 || height >= 720 {
                 ffi::SWS_CS_ITU709
@@ -747,7 +755,7 @@ fn sws_colorspace(matrix: ColorMatrix, width: usize, height: usize) -> i32 {
             }
         }
     };
-    i32::try_from(colorspace).unwrap_or(5)
+    Ok(i32::try_from(colorspace).unwrap_or(5))
 }
 
 fn configure_swscale_colorspace(
@@ -762,7 +770,7 @@ fn configure_swscale_colorspace(
     if !is_yuv_source_format(source_format) {
         return Ok(());
     }
-    let colorspace = sws_colorspace(color.matrix, width, height);
+    let colorspace = sws_colorspace(color.matrix, width, height)?;
     let src_range = match color.range {
         ColorRange::Full => 1,
         ColorRange::Limited => 0,
@@ -949,15 +957,15 @@ mod tests {
     #[test]
     fn sws_unknown_matrix_uses_hd_or_sd_fallback() {
         assert_eq!(
-            sws_colorspace(ColorMatrix::Unknown, 1920, 1080),
+            sws_colorspace(ColorMatrix::Unknown, 1920, 1080).unwrap_or_default(),
             i32::try_from(ffi::SWS_CS_ITU709).unwrap_or_default()
         );
         assert_eq!(
-            sws_colorspace(ColorMatrix::Unknown, 640, 360),
+            sws_colorspace(ColorMatrix::Unknown, 640, 360).unwrap_or_default(),
             i32::try_from(ffi::SWS_CS_ITU601).unwrap_or_default()
         );
         assert_eq!(
-            sws_colorspace(ColorMatrix::Bt2020, 640, 360),
+            sws_colorspace(ColorMatrix::Bt2020Ncl, 640, 360).unwrap_or_default(),
             i32::try_from(ffi::SWS_CS_BT2020).unwrap_or_default()
         );
     }

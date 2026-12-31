@@ -5,8 +5,7 @@
 //! values) into linear-light premultiplied values for the compositor.
 //!
 //! Color rules:
-//! - YUV matrices: explicit `Bt709` / `Bt601`; `Bt2020` falls back to BT.709 coefficients
-//!   (Phase 1 limitation) and `Unknown` picks BT.709 for HD frames (`width >= 1280` or
+//! - YUV matrices: BT.709, BT.601 and BT.2020 NCL. `Unknown` picks BT.709 for HD frames (`width >= 1280` or
 //!   `height >= 720`) and BT.601 for SD frames.
 //! - YUV ranges: explicit `Limited` / `Full`; `Unknown` defaults to `Limited`.
 //! - 8-bit limited constants: Y 16..235, UV 16..240; 10-bit: Y 64..940, UV 64..960.
@@ -37,10 +36,11 @@
 //! use kerframe_core::{ColorMatrix, ColorRange};
 //! use kerframe_render::color::{MatrixKind, select_matrix, select_range, EffectiveRange};
 //!
-//! assert_eq!(select_matrix(ColorMatrix::Unknown, 1920, 1080), MatrixKind::Bt709);
-//! assert_eq!(select_matrix(ColorMatrix::Unknown, 720, 480), MatrixKind::Bt601);
+//! assert_eq!(select_matrix(ColorMatrix::Unknown, 1920, 1080).ok(), Some(MatrixKind::Bt709));
+//! assert_eq!(select_matrix(ColorMatrix::Unknown, 720, 480).ok(), Some(MatrixKind::Bt601));
 //! assert_eq!(select_range(ColorRange::Unknown), EffectiveRange::Limited);
 //! ```
+use crate::RenderError;
 use kerframe_core::{ColorMatrix, ColorRange, Rgba, TransferFunction};
 
 /// Chroma sample-siting offset in chroma texels for `AVCHROMA_LOC_LEFT`.
@@ -65,6 +65,8 @@ pub enum MatrixKind {
     Bt709,
     /// ITU-R BT.601 coefficients (SD fallback).
     Bt601,
+    /// ITU-R BT.2020 non-constant luminance.
+    Bt2020Ncl,
 }
 
 /// Effective YUV quantization range used by the input converter.
@@ -117,14 +119,19 @@ pub fn select_transfer_function(transfer: TransferFunction) -> TransferKind {
 
 /// Resolves the frame color matrix from metadata and frame dimensions.
 ///
-/// Explicit `Bt709` and `Bt601` win. `Bt2020` maps to BT.709 coefficients in Phase 1.
+/// Constant luminance cannot be expressed as an affine matrix.
 /// `Unknown` selects BT.709 for HD frames (`width >= 1280` or `height >= 720`), otherwise
 /// BT.601.
-pub fn select_matrix(matrix: ColorMatrix, width: u32, height: u32) -> MatrixKind {
-    match matrix {
+pub fn select_matrix(
+    matrix: ColorMatrix,
+    width: u32,
+    height: u32,
+) -> Result<MatrixKind, RenderError> {
+    Ok(match matrix {
         ColorMatrix::Bt709 => MatrixKind::Bt709,
         ColorMatrix::Bt601 => MatrixKind::Bt601,
-        ColorMatrix::Bt2020 => MatrixKind::Bt709,
+        ColorMatrix::Bt2020Ncl => MatrixKind::Bt2020Ncl,
+        ColorMatrix::Bt2020Cl => return Err(RenderError::UnsupportedConstantLuminance),
         ColorMatrix::Unknown => {
             if width >= 1280 || height >= 720 {
                 MatrixKind::Bt709
@@ -132,7 +139,7 @@ pub fn select_matrix(matrix: ColorMatrix, width: u32, height: u32) -> MatrixKind
                 MatrixKind::Bt601
             }
         }
-    }
+    })
 }
 
 /// Resolves the YUV range from metadata; `Unknown` defaults to limited (TV) range.
@@ -263,18 +270,18 @@ pub fn yuv8_conversion(
     range: ColorRange,
     width: u32,
     height: u32,
-) -> YuvConversion {
+) -> Result<YuvConversion, RenderError> {
     let (y_offset, y_scale, uv_center, uv_scale) = match select_range(range) {
         EffectiveRange::Limited => (16.0 / 255.0, 219.0 / 255.0, 128.0 / 255.0, 224.0 / 255.0),
         EffectiveRange::Full => (0.0, 1.0, 128.0 / 255.0, 1.0),
     };
-    finish_conversion(
-        select_matrix(matrix, width, height),
+    Ok(finish_conversion(
+        select_matrix(matrix, width, height)?,
         y_offset,
         y_scale,
         uv_center,
         uv_scale,
-    )
+    ))
 }
 
 /// Computes 10-bit normalization constants and matrix coefficients for P010 / 10-bit input.
@@ -288,7 +295,7 @@ pub fn yuv10_conversion(
     range: ColorRange,
     width: u32,
     height: u32,
-) -> YuvConversion {
+) -> Result<YuvConversion, RenderError> {
     let (y_offset, y_scale, uv_center, uv_scale) = match select_range(range) {
         EffectiveRange::Limited => (
             64.0 / 1023.0,
@@ -298,13 +305,13 @@ pub fn yuv10_conversion(
         ),
         EffectiveRange::Full => (0.0, 1.0, 512.0 / 1023.0, 1.0),
     };
-    finish_conversion(
-        select_matrix(matrix, width, height),
+    Ok(finish_conversion(
+        select_matrix(matrix, width, height)?,
         y_offset,
         y_scale,
         uv_center,
         uv_scale,
-    )
+    ))
 }
 
 fn finish_conversion(
@@ -316,6 +323,7 @@ fn finish_conversion(
 ) -> YuvConversion {
     let (kr, kb) = match matrix {
         MatrixKind::Bt709 => (0.2126_f64, 0.0722_f64),
+        MatrixKind::Bt2020Ncl => (0.2627, 0.0593),
         MatrixKind::Bt601 => (0.299_f64, 0.114_f64),
     };
     let kg = 1.0 - kr - kb;
@@ -387,33 +395,37 @@ mod tests {
 
     #[test]
     fn matrix_and_range_fallbacks() {
+        assert!(matches!(
+            select_matrix(ColorMatrix::Bt2020Cl, 1920, 1080),
+            Err(RenderError::UnsupportedConstantLuminance)
+        ));
         assert_eq!(
-            select_matrix(ColorMatrix::Bt709, 640, 360),
-            MatrixKind::Bt709
+            select_matrix(ColorMatrix::Bt709, 640, 360).ok(),
+            Some(MatrixKind::Bt709)
         );
         assert_eq!(
-            select_matrix(ColorMatrix::Bt601, 1920, 1080),
-            MatrixKind::Bt601
+            select_matrix(ColorMatrix::Bt601, 1920, 1080).ok(),
+            Some(MatrixKind::Bt601)
         );
         assert_eq!(
-            select_matrix(ColorMatrix::Bt2020, 1920, 1080),
-            MatrixKind::Bt709
+            select_matrix(ColorMatrix::Bt2020Ncl, 1920, 1080).ok(),
+            Some(MatrixKind::Bt2020Ncl)
         );
         assert_eq!(
-            select_matrix(ColorMatrix::Unknown, 1280, 720),
-            MatrixKind::Bt709
+            select_matrix(ColorMatrix::Unknown, 1280, 720).ok(),
+            Some(MatrixKind::Bt709)
         );
         assert_eq!(
-            select_matrix(ColorMatrix::Unknown, 720, 1280),
-            MatrixKind::Bt709
+            select_matrix(ColorMatrix::Unknown, 720, 1280).ok(),
+            Some(MatrixKind::Bt709)
         );
         assert_eq!(
-            select_matrix(ColorMatrix::Unknown, 720, 480),
-            MatrixKind::Bt601
+            select_matrix(ColorMatrix::Unknown, 720, 480).ok(),
+            Some(MatrixKind::Bt601)
         );
         assert_eq!(
-            select_matrix(ColorMatrix::Unknown, 960, 540),
-            MatrixKind::Bt601
+            select_matrix(ColorMatrix::Unknown, 960, 540).ok(),
+            Some(MatrixKind::Bt601)
         );
         assert_eq!(select_range(ColorRange::Unknown), EffectiveRange::Limited);
         assert_eq!(select_range(ColorRange::Full), EffectiveRange::Full);
@@ -461,8 +473,8 @@ mod tests {
     }
 
     #[test]
-    fn conversion_constants_match_reference_matrices() {
-        let bt709 = yuv8_conversion(ColorMatrix::Bt709, ColorRange::Limited, 1920, 1080);
+    fn conversion_constants_match_reference_matrices() -> Result<(), RenderError> {
+        let bt709 = yuv8_conversion(ColorMatrix::Bt709, ColorRange::Limited, 1920, 1080)?;
         assert!((bt709.y_offset - 16.0 / 255.0).abs() < 1e-7);
         assert!((bt709.y_scale - 219.0 / 255.0).abs() < 1e-7);
         assert!((bt709.uv_center - 128.0 / 255.0).abs() < 1e-7);
@@ -472,17 +484,18 @@ mod tests {
         assert!((bt709.g_cr + 0.468_124).abs() < 1e-4);
         assert!((bt709.g_cb + 0.187_324).abs() < 1e-4);
 
-        let bt601 = yuv8_conversion(ColorMatrix::Bt601, ColorRange::Full, 640, 480);
+        let bt601 = yuv8_conversion(ColorMatrix::Bt601, ColorRange::Full, 640, 480)?;
         assert!((bt601.r_cr - 1.402).abs() < 1e-4);
         assert!((bt601.b_cb - 1.772).abs() < 1e-4);
         assert!((bt601.g_cr + 0.714_136).abs() < 1e-4);
         assert!((bt601.g_cb + 0.344_136).abs() < 1e-4);
         assert!((bt601.uv_scale - 1.0).abs() < 1e-7);
 
-        let p010 = yuv10_conversion(ColorMatrix::Bt709, ColorRange::Limited, 1920, 1080);
+        let p010 = yuv10_conversion(ColorMatrix::Bt709, ColorRange::Limited, 1920, 1080)?;
         assert!((p010.y_offset - 64.0 / 1023.0).abs() < 1e-7);
         assert!((p010.y_scale - 876.0 / 1023.0).abs() < 1e-7);
         assert!((p010.uv_scale - 896.0 / 1023.0).abs() < 1e-7);
+        Ok(())
     }
 
     fn reference_display(conversion: YuvConversion, sample: [f32; 3]) -> [f32; 3] {
@@ -497,10 +510,14 @@ mod tests {
     }
 
     #[test]
-    fn affine_fold_matches_normalized_formula_for_all_color_modes() {
-        for matrix in [ColorMatrix::Bt709, ColorMatrix::Bt601, ColorMatrix::Bt2020] {
+    fn affine_fold_matches_normalized_formula_for_all_color_modes() -> Result<(), RenderError> {
+        for matrix in [
+            ColorMatrix::Bt709,
+            ColorMatrix::Bt601,
+            ColorMatrix::Bt2020Ncl,
+        ] {
             for range in [ColorRange::Limited, ColorRange::Full] {
-                let conversion = yuv8_conversion(matrix, range, 640, 480);
+                let conversion = yuv8_conversion(matrix, range, 640, 480)?;
                 let affine = conversion.affine(1.0);
                 // Raw yuv8 unorm samples are already code / 255.
                 for codes in [
@@ -519,7 +536,7 @@ mod tests {
                     }
                 }
 
-                let conversion10 = yuv10_conversion(matrix, range, 1920, 1080);
+                let conversion10 = yuv10_conversion(matrix, range, 1920, 1080)?;
                 // Fallback uint shader normalizes by 1023 before the affine (raw_scale = 1).
                 let fallback_affine = conversion10.affine(1.0);
                 // Unorm shader gets raw `word / 65535` where word = code << 6.
@@ -551,6 +568,7 @@ mod tests {
                 }
             }
         }
+        Ok(())
     }
 
     #[test]

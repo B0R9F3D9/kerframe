@@ -868,7 +868,8 @@ fn parse_color(stream: &Value, pix: &PixFormatInfo) -> ColorMetadata {
     let matrix = match field_str(stream, "color_space") {
         Some("bt709") => ColorMatrix::Bt709,
         Some("smpte170m" | "bt470bg" | "bt601") => ColorMatrix::Bt601,
-        Some("bt2020nc" | "bt2020c" | "bt2020") => ColorMatrix::Bt2020,
+        Some("bt2020nc" | "bt2020") => ColorMatrix::Bt2020Ncl,
+        Some("bt2020c") => ColorMatrix::Bt2020Cl,
         _ => ColorMatrix::Unknown,
     };
     let range = if pix.full_range_override {

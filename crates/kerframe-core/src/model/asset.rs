@@ -17,7 +17,10 @@ use crate::time::{Rational, TimeUs};
 pub enum ColorMatrix {
     Bt709,
     Bt601,
-    Bt2020,
+    #[serde(alias = "bt2020", alias = "bt2020nc")]
+    Bt2020Ncl,
+    #[serde(alias = "bt2020c")]
+    Bt2020Cl,
     #[default]
     Unknown,
 }
@@ -388,4 +391,25 @@ impl MediaBin {
 pub fn online_asset(mut asset: Asset) -> Asset {
     asset.status = AssetStatus::Online;
     asset
+}
+
+#[cfg(test)]
+mod color_tests {
+    use super::ColorMatrix;
+
+    #[test]
+    fn legacy_matrix_round_trips_as_canonical_ncl() -> serde_json::Result<()> {
+        for (name, matrix, canonical) in [
+            ("bt2020", ColorMatrix::Bt2020Ncl, "bt2020_ncl"),
+            ("bt2020nc", ColorMatrix::Bt2020Ncl, "bt2020_ncl"),
+            ("bt2020c", ColorMatrix::Bt2020Cl, "bt2020_cl"),
+        ] {
+            let parsed: ColorMatrix = serde_json::from_value(name.into())?;
+
+            assert_eq!(parsed, matrix);
+            assert_eq!(serde_json::to_value(parsed)?, canonical);
+        }
+
+        Ok(())
+    }
 }
