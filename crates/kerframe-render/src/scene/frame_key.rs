@@ -9,6 +9,7 @@ use kerframe_core::{
 /// Hashable projection of a frame's [`ColorMetadata`] used by the layer texture cache key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LayerFrameColor {
+    chroma_location: kerframe_core::ChromaLocation,
     matrix: u8,
     range: u8,
     primaries: u8,
@@ -45,6 +46,7 @@ impl LayerFrameColor {
             TransferFunction::Unknown => 4,
         };
         Self {
+            chroma_location: color.chroma_location,
             matrix,
             range,
             primaries,

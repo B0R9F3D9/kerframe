@@ -352,14 +352,7 @@ fn read_stream_metadata(path: &Path, target: &Path) -> Result<Value, MediaError>
     Ok(json!({ "format": { "duration_us": duration_us }, "streams": streams }))
 }
 
-fn native_stream(stream: &AVStreamRef<'_>) -> Option<Value> {
-    let params = stream.codecpar();
-    let kind = match params.codec_type {
-        ffi::AVMEDIA_TYPE_VIDEO => "video",
-        ffi::AVMEDIA_TYPE_AUDIO => "audio",
-        _ => return None,
-    };
-    let is_video = params.codec_type == ffi::AVMEDIA_TYPE_VIDEO;
+fn stream_tags(stream: &AVStreamRef<'_>) -> serde_json::Map<String, Value> {
     let mut tags = serde_json::Map::new();
     if let Some(dict) = stream.metadata() {
         for key in [c"language", c"rotate", c"alpha_mode"] {
@@ -371,6 +364,18 @@ fn native_stream(stream: &AVStreamRef<'_>) -> Option<Value> {
             }
         }
     }
+    tags
+}
+
+fn native_stream(stream: &AVStreamRef<'_>) -> Option<Value> {
+    let params = stream.codecpar();
+    let kind = match params.codec_type {
+        ffi::AVMEDIA_TYPE_VIDEO => "video",
+        ffi::AVMEDIA_TYPE_AUDIO => "audio",
+        _ => return None,
+    };
+    let is_video = params.codec_type == ffi::AVMEDIA_TYPE_VIDEO;
+    let tags = stream_tags(stream);
     // SAFETY: `avcodec_get_name` is a pure static-name lookup for any codec id.
     let codec = unsafe { ffi::avcodec_get_name(params.codec_id) };
     let pixel = if is_video {
@@ -444,6 +449,7 @@ fn native_stream(stream: &AVStreamRef<'_>) -> Option<Value> {
         "sample_rate": params.sample_rate,
         "channels": params.ch_layout.nb_channels,
         "pix_fmt": pixel,
+        "chroma_location": crate::video::frame_convert::chroma_location(params.chroma_location),
         "color_space": matrix,
         "color_primaries": primaries,
         "color_transfer": transfer,
@@ -896,6 +902,10 @@ fn parse_color(stream: &Value, pix: &PixFormatInfo) -> ColorMetadata {
         _ => TransferFunction::Unknown,
     };
     ColorMetadata {
+        chroma_location: stream
+            .get("chroma_location")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default(),
         matrix,
         range,
         primaries,
@@ -1728,6 +1738,24 @@ mod tests {
             });
             let fields = parse_visual(&stream);
             assert_eq!(fields.color.transfer, TransferFunction::Bt709, "{transfer}");
+        }
+    }
+
+    #[test]
+    fn probe_preserves_matrix_and_chroma_location() {
+        for (name, expected) in [
+            ("bt2020nc", ColorMatrix::Bt2020Ncl),
+            ("bt2020c", ColorMatrix::Bt2020Cl),
+        ] {
+            let stream = json!({"codec_type":"video","pix_fmt":"p010le","color_space":name,"chroma_location":"top_left"});
+
+            let fields = parse_visual(&stream);
+
+            assert_eq!(fields.color.matrix, expected);
+            assert_eq!(
+                fields.color.chroma_location,
+                kerframe_core::ChromaLocation::TopLeft
+            );
         }
     }
 

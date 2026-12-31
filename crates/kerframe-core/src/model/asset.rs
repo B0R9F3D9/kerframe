@@ -63,11 +63,29 @@ pub enum TransferFunction {
     Unknown,
 }
 
+/// Chroma siting for subsampled YUV in coded orientation.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ChromaLocation {
+    #[default]
+    Unspecified,
+    Left,
+    Center,
+    TopLeft,
+    Top,
+    BottomLeft,
+    Bottom,
+}
+
 /// Color metadata preserved from probe / decode into the renderer.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default,
 )]
 pub struct ColorMetadata {
+    #[serde(default)]
+    pub chroma_location: ChromaLocation,
     #[serde(default)]
     pub matrix: ColorMatrix,
     #[serde(default)]

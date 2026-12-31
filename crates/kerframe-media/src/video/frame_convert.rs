@@ -17,7 +17,8 @@
 )]
 
 use kerframe_core::{
-    ColorMatrix, ColorMetadata, ColorPrimaries, ColorRange, PixelFormat, TimeUs, TransferFunction,
+    ChromaLocation, ColorMatrix, ColorMetadata, ColorPrimaries, ColorRange, PixelFormat, TimeUs,
+    TransferFunction,
 };
 use rsmpeg::avutil::AVFrame;
 use rsmpeg::ffi;
@@ -115,6 +116,18 @@ fn descriptor_depth(format: ffi::AVPixelFormat) -> u8 {
         .unwrap_or(0)
 }
 
+pub(crate) fn chroma_location(location: ffi::AVChromaLocation) -> Option<ChromaLocation> {
+    match location {
+        ffi::AVCHROMA_LOC_LEFT => Some(ChromaLocation::Left),
+        ffi::AVCHROMA_LOC_CENTER => Some(ChromaLocation::Center),
+        ffi::AVCHROMA_LOC_TOPLEFT => Some(ChromaLocation::TopLeft),
+        ffi::AVCHROMA_LOC_TOP => Some(ChromaLocation::Top),
+        ffi::AVCHROMA_LOC_BOTTOMLEFT => Some(ChromaLocation::BottomLeft),
+        ffi::AVCHROMA_LOC_BOTTOM => Some(ChromaLocation::Bottom),
+        _ => None,
+    }
+}
+
 fn matrix_from_frame(frame: &AVFrame) -> Option<ColorMatrix> {
     match frame.colorspace {
         ffi::AVCOL_SPC_BT709 => Some(ColorMatrix::Bt709),
@@ -196,7 +209,11 @@ fn color_from_frames(
     } else {
         fallback.bit_depth
     };
+    let chroma_location = chroma_location(primary.chroma_location)
+        .or_else(|| secondary.and_then(|frame| chroma_location(frame.chroma_location)))
+        .unwrap_or(fallback.chroma_location);
     Ok(ColorMetadata {
+        chroma_location,
         matrix,
         range,
         primaries,
@@ -249,6 +266,7 @@ fn native_color(mut color: ColorMetadata, format: ffi::AVPixelFormat) -> ColorMe
 
 fn swscale_rgba_color(color: ColorMetadata) -> ColorMetadata {
     ColorMetadata {
+        chroma_location: ChromaLocation::Unspecified,
         matrix: ColorMatrix::Unknown,
         range: ColorRange::Full,
         primaries: color.primaries,
@@ -873,8 +891,8 @@ fn copy_plane_into(
 #[cfg(test)]
 mod tests {
     use super::{
-        copy_plane_into, is_yuv_source_format, p010_word, sws_colorspace, sws_compatible_format,
-        swscale_rgba_color, video_frame_from_av_frame,
+        color_from_frames, copy_plane_into, is_yuv_source_format, p010_word, sws_colorspace,
+        sws_compatible_format, swscale_rgba_color, video_frame_from_av_frame,
     };
     use crate::contract::ByteBufferPool;
     use crate::contract::{CpuPlanes, Plane, VideoFrame};
@@ -883,6 +901,28 @@ mod tests {
     };
     use rsmpeg::avutil::AVFrame;
     use rsmpeg::ffi;
+
+    #[test]
+    fn frame_color_overrides_stream_before_constant_luminance_rejection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut frame = AVFrame::new();
+        let fallback = ColorMetadata {
+            matrix: ColorMatrix::Bt2020Cl,
+            chroma_location: kerframe_core::ChromaLocation::Left,
+            ..Default::default()
+        };
+        assert!(color_from_frames(&frame, None, fallback).is_err());
+
+        // SAFETY: this test owns the AVFrame exclusively and sets valid libavutil enum values.
+        let raw = unsafe { &mut *frame.as_mut_ptr() };
+        raw.colorspace = ffi::AVCOL_SPC_BT2020_NCL;
+        raw.chroma_location = ffi::AVCHROMA_LOC_CENTER;
+        let color = color_from_frames(&frame, None, fallback)?;
+
+        assert_eq!(color.matrix, ColorMatrix::Bt2020Ncl);
+        assert_eq!(color.chroma_location, kerframe_core::ChromaLocation::Center);
+        Ok(())
+    }
 
     #[test]
     fn p010_words_are_msb_aligned_sample_shifted_by_six() {
@@ -973,6 +1013,7 @@ mod tests {
     #[test]
     fn swscale_rgba_metadata_is_full_range_8_bit_unknown_matrix() {
         let source = ColorMetadata {
+            chroma_location: Default::default(),
             matrix: ColorMatrix::Bt709,
             range: ColorRange::Limited,
             primaries: ColorPrimaries::Bt601,

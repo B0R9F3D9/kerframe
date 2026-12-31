@@ -26,8 +26,9 @@ pub(crate) mod trim;
 mod validation;
 
 pub use asset::{
-    Asset, AssetKind, AssetMetadata, AssetStatus, AudioStreamInfo, ColorMatrix, ColorMetadata,
-    ColorPrimaries, ColorRange, MediaBin, PixelFormat, TransferFunction, online_asset,
+    Asset, AssetKind, AssetMetadata, AssetStatus, AudioStreamInfo, ChromaLocation, ColorMatrix,
+    ColorMetadata, ColorPrimaries, ColorRange, MediaBin, PixelFormat, TransferFunction,
+    online_asset,
 };
 pub use clip::{
     AudioChannelMode, AudioCrossfade, AudioParams, Clip, ClipContent, CrossfadeCurve,

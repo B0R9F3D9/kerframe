@@ -8,7 +8,7 @@ use std::thread::ThreadId;
 
 use kerframe_core::BlendMode;
 
-use crate::color::{AVCHROMA_LOC_LEFT_OFFSET, TransferKind, YuvConversion};
+use crate::color::{TransferKind, YuvConversion, chroma_offset};
 use crate::error::RenderError;
 use crate::pipeline::shaders::{P010Params, YuvParams};
 
@@ -783,18 +783,17 @@ pub(crate) fn storage_buffer<T: bytemuck::Pod>(
 ///
 /// Format selection is specialized through `override FORMAT_KIND`; this uniforms only the
 /// folded raw -> R'G'B' affine rows, the chroma siting offset and the transfer kind.
-pub(crate) fn yuv_params(conversion: YuvConversion, transfer: TransferKind) -> YuvParams {
+pub(crate) fn yuv_params(
+    conversion: YuvConversion,
+    transfer: TransferKind,
+    location: kerframe_core::ChromaLocation,
+) -> YuvParams {
     let affine = conversion.affine(1.0);
     YuvParams {
         row0: affine.row_r,
         row1: affine.row_g,
         row2: affine.row_b,
-        row3: [
-            AVCHROMA_LOC_LEFT_OFFSET[0],
-            AVCHROMA_LOC_LEFT_OFFSET[1],
-            0.0,
-            0.0,
-        ],
+        row3: chroma_offset(location),
         row4: [transfer.as_u32(), 0, 0, 0],
     }
 }
@@ -805,18 +804,14 @@ pub(crate) fn p010_params(
     conversion: YuvConversion,
     raw_scale: f32,
     transfer: TransferKind,
+    location: kerframe_core::ChromaLocation,
 ) -> P010Params {
     let affine = conversion.affine(raw_scale);
     P010Params {
         row0: affine.row_r,
         row1: affine.row_g,
         row2: affine.row_b,
-        row3: [
-            AVCHROMA_LOC_LEFT_OFFSET[0],
-            AVCHROMA_LOC_LEFT_OFFSET[1],
-            0.0,
-            0.0,
-        ],
+        row3: chroma_offset(location),
         row4: [transfer.as_u32(), 0, 0, 0],
     }
 }

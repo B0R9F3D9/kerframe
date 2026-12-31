@@ -41,7 +41,7 @@
 //! assert_eq!(select_range(ColorRange::Unknown), EffectiveRange::Limited);
 //! ```
 use crate::RenderError;
-use kerframe_core::{ColorMatrix, ColorRange, Rgba, TransferFunction};
+use kerframe_core::{ChromaLocation, ColorMatrix, ColorRange, Rgba, TransferFunction};
 
 /// Chroma sample-siting offset in chroma texels for `AVCHROMA_LOC_LEFT`.
 ///
@@ -53,6 +53,19 @@ use kerframe_core::{ColorMatrix, ColorRange, Rgba, TransferFunction};
 /// `p.x = 2*j + 1` land at the midpoint `j + 1.0` between adjacent texels. Vertical siting
 /// stays centered (`0.0`).
 pub const AVCHROMA_LOC_LEFT_OFFSET: [f32; 2] = [0.25, 0.0];
+
+/// Chroma texel offsets relative to centered 4:2:0 samples.
+pub(crate) fn chroma_offset(location: ChromaLocation) -> [f32; 4] {
+    let [x, y] = match location {
+        ChromaLocation::Unspecified | ChromaLocation::Left => AVCHROMA_LOC_LEFT_OFFSET,
+        ChromaLocation::Center => [0., 0.],
+        ChromaLocation::TopLeft => [0.25, 0.25],
+        ChromaLocation::Top => [0., 0.25],
+        ChromaLocation::BottomLeft => [0.25, -0.25],
+        ChromaLocation::Bottom => [0., -0.25],
+    };
+    [x, y, 0., 0.]
+}
 
 /// Scale from a 16-bit unorm P010 texel (`word / 65535`) to normalized 10-bit code space
 /// (`code / 1023`), where `word = code << 6`.

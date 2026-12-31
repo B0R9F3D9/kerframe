@@ -89,12 +89,12 @@ pub use ids::{
 pub use json::{from_json_str, to_json_string};
 pub use model::{
     Asset, AssetKind, AssetMetadata, AssetStatus, AudioChannelMode, AudioCrossfade, AudioParams,
-    AudioStreamInfo, CanvasSettings, Clip, ClipContent, ColorMatrix, ColorMetadata, ColorPrimaries,
-    ColorRange, ColorSpace, CrossfadeCurve, MAX_CLIP_SPEED, Marker, MarkerColor, MediaBin,
-    PixelFormat, Project, ProjectAudioUpdateKind, ProjectMetadata, RippleScope, SCHEMA_VERSION,
-    SlideDirection, SpeedCurve, SpeedPoint, TextAlign, TextClipData, TextStyle, TimeRemap,
-    Timeline, Track, TrackColor, TrackKind, TransferFunction, Transition, TransitionAlignment,
-    TransitionKind, TransitionParams, WordTiming, audio_dsp_levels,
+    AudioStreamInfo, CanvasSettings, ChromaLocation, Clip, ClipContent, ColorMatrix, ColorMetadata,
+    ColorPrimaries, ColorRange, ColorSpace, CrossfadeCurve, MAX_CLIP_SPEED, Marker, MarkerColor,
+    MediaBin, PixelFormat, Project, ProjectAudioUpdateKind, ProjectMetadata, RippleScope,
+    SCHEMA_VERSION, SlideDirection, SpeedCurve, SpeedPoint, TextAlign, TextClipData, TextStyle,
+    TimeRemap, Timeline, Track, TrackColor, TrackKind, TransferFunction, Transition,
+    TransitionAlignment, TransitionKind, TransitionParams, WordTiming, audio_dsp_levels,
     audio_project_change_touches_window, classify_project_audio_update, online_asset,
     projects_equivalent_for_audio, projects_equivalent_for_audio_ignoring_mix_params,
     projects_equivalent_ignoring_audio_mix_params, vec2,

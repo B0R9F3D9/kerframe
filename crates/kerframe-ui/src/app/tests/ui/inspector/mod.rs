@@ -56,6 +56,7 @@ fn media_project() -> Project {
             video_codec: Some("h264".to_owned()),
             pixel_format: PixelFormat::Nv12,
             color: kerframe_core::ColorMetadata {
+                chroma_location: Default::default(),
                 primaries: ColorPrimaries::Bt709,
                 transfer: TransferFunction::Bt709,
                 matrix: ColorMatrix::Bt709,

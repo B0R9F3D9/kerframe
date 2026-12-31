@@ -931,7 +931,7 @@ impl InputConvertPipelines {
             frame.meta.height,
         )?;
         let transfer = select_transfer_function(frame.meta.color.transfer);
-        let params = yuv_params(conversion, transfer);
+        let params = yuv_params(conversion, transfer, frame.meta.color.chroma_location);
         let uniform = uniform_buffer(device, queue, "convert-yuv8-params", &params);
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("convert-yuv8-bind-group"),
@@ -1113,7 +1113,12 @@ impl InputConvertPipelines {
         } else {
             1.0
         };
-        let params = p010_params(conversion, raw_scale, transfer);
+        let params = p010_params(
+            conversion,
+            raw_scale,
+            transfer,
+            frame.meta.color.chroma_location,
+        );
         let uniform = uniform_buffer(device, queue, "convert-p010-params", &params);
         if planes.use_unorm {
             let bind_group = self.p010_unorm_bind_group(device, &planes, &uniform);

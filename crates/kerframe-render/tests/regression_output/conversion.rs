@@ -4,7 +4,9 @@ use crate::common::{
     solid_gray, solid_nv12, solid_p010, solid_rgba, solid_yuv420p, solid_yuva420p, track,
 };
 use kerframe_core::frames::{Plane, VideoFrame};
-use kerframe_core::{AssetId, AssetKind, ColorMatrix, ColorRange, PixelFormat, TrackKind};
+use kerframe_core::{
+    AssetId, AssetKind, ChromaLocation, ColorMatrix, ColorRange, PixelFormat, TrackKind,
+};
 use kerframe_render::Compositor;
 use kerframe_render::wgpu;
 
@@ -388,4 +390,37 @@ fn p010_unorm_and_u32_fallback_render_consistently() {
         40.0,
         "P010 unorm vs fallback varying frame",
     );
+}
+
+#[test]
+fn chroma_siting_changes_horizontal_and_vertical_sampling_on_cached_frames() {
+    let (gpu, compositor) = setup();
+
+    for (location, u) in [
+        (ChromaLocation::Center, 146.),
+        (ChromaLocation::Left, 155.),
+        (ChromaLocation::TopLeft, 164.),
+        (ChromaLocation::Top, 155.),
+        (ChromaLocation::BottomLeft, 146.),
+        (ChromaLocation::Bottom, 137.),
+    ] {
+        let mut meta = color_meta(ColorMatrix::Bt709, ColorRange::Limited);
+        meta.chroma_location = location;
+        let frame = VideoFrame::new(
+            4,
+            4,
+            PixelFormat::Nv12,
+            vec![
+                Plane::new(vec![126; 16], 4),
+                Plane::new(vec![128, 128, 164, 128, 164, 128, 200, 128], 4),
+            ],
+            meta,
+            0,
+        );
+
+        let actual = render_single_frame(&gpu, &compositor, 4, 4, frame);
+        let [r, g, b] = expected_yuv_display(126., u, 128., true, true, 8);
+
+        assert_pixel_close(&actual, 4, 1, 1, [r, g, b, 255], 2, "chroma siting");
+    }
 }
