@@ -224,7 +224,9 @@ fn mute_solo_and_disabled_clips_do_not_contribute_audio() -> TestResult {
     };
     let mut on = new_clip("on", &asset, 0, 0, 10_000);
     on.audio.micro_fade_us = 0;
-    let mut audible = track("solo", [on, disabled]);
+    let mut silent = new_clip("audio-off", &asset, 10_000, 0, 10_000);
+    silent.audio.enabled = false;
+    let mut audible = track("solo", [on, silent, disabled]);
     audible.solo = true;
     audible.hidden = true;
     audible.gain_db = -20.;

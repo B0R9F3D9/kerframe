@@ -22,6 +22,7 @@ use crate::time::TimeUs;
 mod asset_track;
 mod bins;
 mod clip;
+mod detach;
 mod keyframe;
 mod links;
 mod markers;
@@ -170,6 +171,10 @@ pub enum PropertyChange {
         effect_id: EffectId,
         value: Rgba,
     },
+    AudioEnabled {
+        clip_id: ClipId,
+        enabled: bool,
+    },
     AudioVolume {
         clip_id: ClipId,
         value: f32,
@@ -289,6 +294,7 @@ impl PropertyChange {
             | Self::EffectColorParam { clip_id, .. }
             | Self::EffectLutAssetId { clip_id, .. }
             | Self::EffectKeyColor { clip_id, .. }
+            | Self::AudioEnabled { clip_id, .. }
             | Self::AudioVolume { clip_id, .. }
             | Self::AudioPan { clip_id, .. }
             | Self::AudioFade { clip_id, .. }
@@ -349,6 +355,10 @@ pub enum EditCommand {
     SetMarkerColor {
         marker_id: MarkerId,
         color: Option<MarkerColor>,
+    },
+    DetachAudio {
+        video_clip_id: ClipId,
+        target_audio_track_id: TrackId,
     },
     DuplicateClips {
         clip_ids: Vec<ClipId>,
@@ -611,6 +621,10 @@ impl CommandContext<'_, '_> {
 
     fn apply_lifecycle(&mut self, command: &EditCommand) -> Option<Result<(), CoreError>> {
         Some(match command {
+            EditCommand::DetachAudio {
+                video_clip_id,
+                target_audio_track_id,
+            } => detach::apply(self.project, video_clip_id, target_audio_track_id, self.ids),
             EditCommand::DuplicateClips {
                 clip_ids,
                 delta_us,

@@ -187,6 +187,8 @@ fn is_default_micro_fade_us(value: &TimeUs) -> bool {
 /// Per-clip audio parameters. Only relevant for clips on `Audio` tracks.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AudioParams {
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
     #[serde(default = "default_volume")]
     pub volume: Animated<f32>,
     #[serde(default)]
@@ -219,6 +221,7 @@ fn default_volume() -> Animated<f32> {
 impl Default for AudioParams {
     fn default() -> Self {
         Self {
+            enabled: true,
             volume: default_volume(),
             pan: 0.0,
             fade_in_us: 0,

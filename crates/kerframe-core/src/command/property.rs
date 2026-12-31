@@ -223,6 +223,10 @@ fn apply_effect_property(
 
 fn apply_audio_property(clip: &mut Clip, change: &PropertyChange) -> Option<Result<(), CoreError>> {
     Some(match change {
+        PropertyChange::AudioEnabled { enabled, .. } => {
+            clip.audio.enabled = *enabled;
+            Ok(())
+        }
         PropertyChange::AudioVolume { value, .. } => {
             clip.audio.volume = Animated::Static(*value);
             Ok(())

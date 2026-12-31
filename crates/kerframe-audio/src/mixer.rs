@@ -131,6 +131,7 @@ struct VoicePlanner<'a> {
 impl VoicePlanner<'_> {
     fn online(&self, clip: &Clip) -> bool {
         clip.enabled
+            && clip.audio.enabled
             && !matches!(clip.time_remap, TimeRemap::FreezeFrame { .. })
             && clip
                 .asset_id()

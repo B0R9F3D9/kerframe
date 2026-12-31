@@ -1,4 +1,6 @@
 use super::support::*;
+use kerframe_core::LinkGroupId;
+use std::sync::Arc;
 
 fn audio_engine() -> ProjectEngine {
     let mut audio_clip = media_clip("ac", "mv", 0, 0, 3_000_000);
@@ -668,4 +670,85 @@ fn effect_lut_asset_validation_matrix() {
     );
     assert!(matches!(error, CoreError::Validation(_)));
     assert_eq!(engine.project(), &with_lut);
+}
+
+#[test]
+fn detach_audio_preserves_timing_links_and_stream_and_replays_id()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut video = media_clip("video", "mv", 500_000, 100_000, 1_000_000);
+    video.audio.stream_index = 2;
+    video.audio.volume = Animated::Static(0.5);
+    video.link_group = Some(LinkGroupId::from("linked"));
+    video.time_remap = TimeRemap::Constant {
+        speed: 1.5,
+        reverse: false,
+    };
+    let mut engine = engine_with(vec![
+        EditCommand::AddAsset {
+            asset: multi_stream_video_asset("mv", 5_000_000, &[1, 2]),
+        },
+        EditCommand::AddTrack {
+            track: track("v1", TrackKind::Video),
+        },
+        EditCommand::AddTrack {
+            track: track("a1", TrackKind::Audio),
+        },
+        EditCommand::AddTrack {
+            track: track("a2", TrackKind::Audio),
+        },
+        add_clip("v1", video.clone()),
+    ]);
+    let detach = |id: &str| EditCommand::DetachAudio {
+        video_clip_id: "video".into(),
+        target_audio_track_id: id.into(),
+    };
+    let before = engine.project().clone();
+
+    apply(&mut engine, "Detach Audio", vec![detach("a1")]);
+
+    assert_eq!(clip_ref(&engine, "video"), &video);
+    let voice = Arc::clone(&engine.project().timeline.tracks[1].clips[0]);
+    assert_eq!(voice.audio.stream_index, 2);
+    assert_eq!(voice.audio.volume, Animated::Static(1.));
+    assert!(voice.audio.enabled);
+    assert_eq!(voice.timeline_start, video.timeline_start);
+    assert_eq!(voice.duration, video.duration);
+    assert_eq!(voice.source_in, video.source_in);
+    assert_eq!(voice.time_remap, video.time_remap);
+    assert_eq!(voice.link_group, video.link_group);
+    assert!(matches!(
+        apply_err(&mut engine, vec![detach("a2")]),
+        CoreError::Validation(_)
+    ));
+    engine.undo()?;
+    assert_eq!(engine.project(), &before);
+    engine.redo()?;
+    assert_eq!(engine.project().timeline.tracks[1].clips[0], voice);
+    Ok(())
+}
+
+#[test]
+fn detach_uses_first_stream_and_rejects_overlaps_without_mutation() {
+    let mut engine = audio_engine();
+    let video = media_clip("video", "mv", 3_000_000, 0, 500_000);
+    let detach = EditCommand::DetachAudio {
+        video_clip_id: "video".into(),
+        target_audio_track_id: "a1".into(),
+    };
+
+    apply(
+        &mut engine,
+        "Detach",
+        vec![add_clip("v1", video), detach.clone()],
+    );
+
+    let audio = &engine.project().timeline.tracks[1].clips[1];
+    assert_eq!(audio.audio.stream_index, 1);
+    assert!(audio.link_group.is_none());
+    let before = engine.project().clone();
+    assert!(matches!(
+        apply_err(&mut engine, vec![detach]),
+        CoreError::Validation(_)
+    ));
+    assert_eq!(engine.project(), &before);
 }

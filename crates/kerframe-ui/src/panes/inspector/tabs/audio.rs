@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use iced::widget::{canvas, column, container, row, space, text};
 use iced::{Alignment, Element, Fill, Length};
 use kerframe_core::{
-    AudioChannelMode, AudioEffect, AudioTimeStretch, Clip, ClipId, Project, PropertyChange, Track,
-    TrackId, TrackKind,
+    AudioChannelMode, AudioEffect, AudioTimeStretch, Clip, ClipId, EditCommand, Project,
+    PropertyChange, Track, TrackId, TrackKind,
 };
 
 use super::super::model::{
@@ -127,10 +127,11 @@ pub(crate) fn inspector_audio_tab<'a>(host: &'a impl InspectorHost) -> Element<'
             .map(|(track, _, clip)| (id, track, clip))
     });
     let mut sections: Vec<Element<'a, Message>> = Vec::new();
-    if let Some((clip_id, track, clip)) =
-        selected.filter(|(_, track, _)| track.kind == TrackKind::Audio)
+    if let Some((clip_id, track, clip)) = selected
+        .as_ref()
+        .filter(|(_, track, _)| track.kind == TrackKind::Audio)
     {
-        let clip_rows = audio_clip_rows(host, &clip_id, clip, project, s);
+        let clip_rows = audio_clip_rows(host, clip_id, clip, project, s);
         sections.push(section(host, "audio.clip", "Clip Audio", clip_rows));
         let mut mix_rows = audio_track_rows(host, &track.id, track, s);
         if !track.audio_effects.is_empty() {
@@ -142,6 +143,36 @@ pub(crate) fn inspector_audio_tab<'a>(host: &'a impl InspectorHost) -> Element<'
         }
         sections.push(section(host, "audio.track", "Track Mix & FX", mix_rows));
         sections.push(audio_ducking_section(host, &track.id, track, project));
+    } else if let Some((id, _, clip)) = selected
+        && let Ok(stream) = project.detachable_audio_stream(&id)
+    {
+        let mut rows = vec![info_row(host, "Stream", stream.to_string(), None)];
+        for target in project
+            .timeline
+            .tracks
+            .iter()
+            .filter(|t| t.accepts_detached_audio(clip))
+        {
+            rows.push(selector_row(
+                host,
+                &target.name,
+                host.insp_segment_button(
+                    "Detach Audio",
+                    false,
+                    Message::InspectorCommand {
+                        label: "Detach Audio",
+                        command: Box::new(EditCommand::DetachAudio {
+                            video_clip_id: id.clone(),
+                            target_audio_track_id: target.id.clone(),
+                        }),
+                    },
+                ),
+            ));
+        }
+        if rows.len() == 1 {
+            rows.push(info_row(host, "Target", "No free audio track", None));
+        }
+        sections.push(section(host, "audio.detach", "Detach Audio", rows));
     } else {
         sections.push(section(
             host,
@@ -176,6 +207,18 @@ fn audio_clip_rows<'a>(
                 Message::Property(Box::new(PropertyChange::ClipEnabled {
                     clip_id: clip_id.clone(),
                     enabled: !clip.enabled,
+                })),
+            ),
+        ),
+        selector_row(
+            host,
+            "Audio",
+            host.insp_segment_button(
+                "Mute",
+                !clip.audio.enabled,
+                Message::Property(Box::new(PropertyChange::AudioEnabled {
+                    clip_id: clip_id.clone(),
+                    enabled: !clip.audio.enabled,
                 })),
             ),
         ),
