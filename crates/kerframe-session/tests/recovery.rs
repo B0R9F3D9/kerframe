@@ -804,3 +804,52 @@ fn untitled_emergency_dump_refreshes_absolute_media_paths() -> Result<(), Box<dy
     );
     Ok(())
 }
+
+#[test]
+fn recovery_distinguishes_a_bare_project_filename_from_an_untitled_session()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let mut project = Project::new(CanvasSettings::default());
+    let absolute = dir.path().join("clip.png");
+    fs::write(&absolute, b"placeholder")?;
+    assert!(Path::new("Cargo.toml").is_file());
+    for (id, path) in [
+        ("local", Path::new("Cargo.toml")),
+        ("absolute", absolute.as_path()),
+    ] {
+        project.insert_asset(Asset::new(
+            AssetId::from(id),
+            AssetKind::Image,
+            path.to_string_lossy(),
+            "",
+            AssetMetadata {
+                width: 2,
+                height: 2,
+                ..Default::default()
+            },
+        ));
+    }
+    let (_, lock, _) = create_session(dir.path(), None, &project)?;
+    drop(lock);
+    let mut candidate = scan_recovery_candidates(dir.path(), None)
+        .pop()
+        .ok_or("candidate")?;
+
+    let untitled = load_recovered_project(&candidate)?;
+    candidate.meta.original_project_path = Some(PathBuf::from("demo.kerframe.json"));
+    let saved = load_recovered_project(&candidate)?;
+
+    assert_eq!(
+        untitled.project.assets[&AssetId::from("local")].status,
+        AssetStatus::MissingMedia
+    );
+    assert_eq!(
+        untitled.project.assets[&AssetId::from("absolute")].status,
+        AssetStatus::Online
+    );
+    assert_eq!(
+        saved.project.assets[&AssetId::from("local")].status,
+        AssetStatus::Online
+    );
+    Ok(())
+}

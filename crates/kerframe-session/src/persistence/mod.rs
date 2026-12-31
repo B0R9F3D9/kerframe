@@ -88,10 +88,10 @@ pub fn resolve_asset_path(project_dir: &Path, asset: &Asset) -> Option<PathBuf> 
 }
 
 fn resolve_untitled_asset(asset: &Asset) -> Option<PathBuf> {
-    let path = Path::new(&asset.fallback_absolute_path);
-    if !path.is_absolute() {
-        return None;
-    }
+    let path = [&asset.fallback_absolute_path, &asset.relative_path]
+        .into_iter()
+        .map(Path::new)
+        .find(|path| path.is_absolute())?;
 
     resolve_candidate(path.to_path_buf(), asset.kind)
 }
@@ -266,15 +266,17 @@ pub fn refresh_asset_statuses(project: &mut Project, project_dir: Option<&Path>)
     }
 }
 
+fn project_directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 /// Loads a project file, refreshes asset statuses and validates the model.
 pub fn load_project_file(path: &Path) -> Result<Project, CoreError> {
     let content = fs::read_to_string(path)?;
     let mut project = from_json_str(&content)?;
-    let project_dir = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    refresh_asset_statuses(&mut project, Some(project_dir));
+    refresh_asset_statuses(&mut project, Some(project_directory(path)));
     Ok(project)
 }
 

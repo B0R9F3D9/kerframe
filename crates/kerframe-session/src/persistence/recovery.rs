@@ -15,7 +15,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
-use super::{from_json_str, refresh_asset_statuses, to_json_string, write_atomic};
+use super::{
+    from_json_str, project_directory, refresh_asset_statuses, to_json_string, write_atomic,
+};
 use kerframe_core::{
     APP_APPLICATION, APP_ORGANIZATION, APP_QUALIFIER, ApplyOutcome, CoreError, EditCommand,
     Project, ProjectEngine, ProjectSnapshot, Transaction,
@@ -764,11 +766,7 @@ fn recovered_autosaves_root(session_dir: &Path) -> PathBuf {
 }
 
 fn refresh_recovered_assets(project: &mut Project, meta: &RecoveryMeta) {
-    let project_dir = meta
-        .original_project_path
-        .as_deref()
-        .and_then(Path::parent)
-        .filter(|parent| !parent.as_os_str().is_empty());
+    let project_dir = meta.original_project_path.as_deref().map(project_directory);
 
     refresh_asset_statuses(project, project_dir);
 }
