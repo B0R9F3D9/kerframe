@@ -235,3 +235,40 @@ fn random_seek_pitch_preserved_preserves_envelope_and_pitch_with_stateful_dsp() 
     }
     Ok(())
 }
+
+#[test]
+fn forward_unity_pitch_preservation_keeps_exact_impulses_across_blocks() -> TestResult {
+    let mut project = project_at(48_000);
+    let mut sources = MemorySources::default();
+    let impulse = |frame| {
+        if matches!(frame, 0 | 511 | 512 | 4799) {
+            0.125
+        } else {
+            0.0
+        }
+    };
+    let source = register(
+        &mut project,
+        &mut sources,
+        "impulse",
+        AssetKind::Audio,
+        48_000,
+        4800,
+        1,
+        |_, frame| impulse(frame),
+    )?;
+    let mut voice = new_clip("voice", &source, 0, 0, 100_000);
+    voice.audio.time_stretch = AudioTimeStretch::PitchPreserved;
+    voice.audio.micro_fade_us = 0;
+    project
+        .timeline
+        .tracks
+        .push(Arc::new(track("voice", [voice])));
+
+    let pcm = read_pcm(&project, &sources, &[257, 99, 1024])?;
+
+    let expected = (0..4800).map(impulse).collect::<Vec<_>>();
+    assert_eq!(pcm[0], expected);
+    assert_eq!(pcm[1], expected);
+    Ok(())
+}

@@ -154,6 +154,14 @@ fn changing_theme_swaps_tokens_and_invalidates_cached_timeline_layers()
     });
     assert!(app.set_theme("catppuccin-latte"));
     assert_ne!(app.tokens(), &original);
+    assert_eq!(
+        app.tokens().viewport_background(true),
+        original.viewport_background(true)
+    );
+    assert_eq!(
+        app.tokens().viewport_background(false),
+        app.tokens().nle.viewport_bg
+    );
     assert_eq!(app.tokens().id, "catppuccin-latte");
     assert_eq!(app.settings().theme, "catppuccin-latte");
     assert!(
