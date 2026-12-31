@@ -102,7 +102,7 @@ objc2-core-graphics = { version = "0.3", default-features = false, features = [
   "std",
   "CGColorSpace",
 ] }
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.101", features = ["Win32_Storage_FileSystem"] }
 rfd = "0.17.2"
 
 # MCP and local transports
