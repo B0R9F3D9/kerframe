@@ -118,6 +118,12 @@ runs:
         prefix="$HOME/ffmpeg8-lgpl"
         "$prefix/bin/ffmpeg" -v error -y -f lavfi -i color=size=32x32 -frames:v 1 "$RUNNER_TEMP/test.png"
         "$prefix/bin/ffmpeg" -v error -i "$RUNNER_TEMP/test.png" -f null -
+        "$prefix/bin/ffmpeg" -v error -y -f lavfi -i color=size=64x64 -frames:v 1 \
+            -c:v libopenh264 "$RUNNER_TEMP/test-libopenh264.mp4"
+        "$prefix/bin/ffmpeg" -hide_banner -decoders | grep -F libdav1d >/dev/null
+        "$prefix/bin/ffmpeg" -hide_banner -decoders | grep -F libvpx-vp9 >/dev/null
+        "$prefix/bin/ffmpeg" -hide_banner -encoders | grep -F libsvtav1 >/dev/null
+        "$prefix/bin/ffmpeg" -hide_banner -encoders | grep -F libopus >/dev/null
         "$prefix/bin/ffmpeg" -hide_banner -encoders | grep -F h264_videotoolbox >/dev/null
         echo "$prefix/bin" >> "$GITHUB_PATH"
         echo "FFMPEG8_PREFIX=$prefix" >> "$GITHUB_ENV"

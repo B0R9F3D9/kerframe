@@ -940,7 +940,16 @@ mod tests {
         assert!(url.starts_with("file:/") || url.starts_with("file:"));
         assert!(url.ends_with("/clip_12:30.mp4"));
         let http = media_file_url_string(Path::new("http://example.invalid/a.mp4"))?;
+        assert!(http.starts_with("file:"));
+        assert!(!http.starts_with("http:"));
+        #[cfg(unix)]
         assert!(http.starts_with("file:/"));
+        #[cfg(windows)]
+        assert!(
+            http.strip_prefix("file:")
+                .is_some_and(|path| std::path::Path::new(path).is_absolute()),
+            "expected an absolute Windows path after file:, got {http}"
+        );
         assert!(http.contains("http"));
         assert!(http.ends_with("a.mp4"));
         Ok(())
