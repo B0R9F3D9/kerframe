@@ -581,7 +581,8 @@ impl EffectResetBuilder {
 impl InspectorField {
     pub(crate) fn decimals(&self) -> usize {
         match self {
-            Self::AudioPan(_)
+            Self::Mask(_)
+            | Self::AudioPan(_)
             | Self::PositionX(_)
             | Self::PositionY(_)
             | Self::AnchorX(_)

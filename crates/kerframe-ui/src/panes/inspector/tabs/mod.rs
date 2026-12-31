@@ -4,6 +4,7 @@ pub(crate) mod audio;
 pub(crate) mod color;
 pub(crate) mod effects;
 pub(crate) mod file_info;
+mod mask;
 pub(crate) mod video;
 
 use super::InspectorHost;

@@ -67,6 +67,7 @@ impl InspectorField {
     #[must_use]
     pub(crate) fn clip_id(&self) -> Option<&ClipId> {
         match self {
+            Self::Mask(field) => Some(&field.clip_id),
             Self::PositionX(id)
             | Self::PositionY(id)
             | Self::Scale(id)
@@ -131,6 +132,7 @@ impl InspectorField {
     #[must_use]
     pub(crate) fn label(&self) -> &'static str {
         match self {
+            Self::Mask(_) => "Mask",
             Self::PositionX(_) | Self::PositionY(_) => "Position",
             Self::Scale(_) => "Scale",
             Self::Rotation(_) => "Rotation",
@@ -166,6 +168,7 @@ impl InspectorField {
     #[must_use]
     pub(crate) fn range_in(&self, project: &Project) -> (f32, f32) {
         match self {
+            Self::Mask(field) => field.range(),
             Self::PositionX(_) | Self::PositionY(_) => (-8.0, 8.0),
             Self::Scale(_) => (0.0, 1000.0),
             Self::Rotation(_) => (-3600.0, 3600.0),
@@ -238,6 +241,7 @@ impl InspectorField {
     #[must_use]
     pub(crate) fn drag_step(&self) -> f32 {
         match self {
+            Self::Mask(field) => field.step(),
             Self::PositionX(_) | Self::PositionY(_) | Self::AnchorX(_) | Self::AnchorY(_) => 0.005,
             Self::Scale(_) | Self::Opacity(_) => 0.5,
             Self::Rotation(_) => 0.5,
@@ -272,6 +276,7 @@ impl InspectorField {
     #[must_use]
     pub(crate) fn read(&self, project: &Project) -> Option<f32> {
         match self {
+            Self::Mask(field) => field.read(project),
             Self::PositionX(_)
             | Self::PositionY(_)
             | Self::Scale(_)
@@ -446,6 +451,7 @@ impl InspectorField {
     pub(crate) fn command(&self, project: &Project, value: f32) -> Option<EditCommand> {
         let value = self.clamp_in(project, value);
         let change = match self {
+            Self::Mask(field) => field.change(project, value)?,
             Self::PositionX(_)
             | Self::PositionY(_)
             | Self::Scale(_)
@@ -736,6 +742,7 @@ impl InspectorField {
     pub(crate) fn apply_preview(&self, project: &mut Project, value: f32) -> bool {
         let value = self.clamp_in(project, value);
         match self {
+            Self::Mask(field) => field.preview(project, value),
             Self::PositionX(_)
             | Self::PositionY(_)
             | Self::Scale(_)
@@ -1009,6 +1016,7 @@ impl InspectorField {
 
     fn reset_value_for_field(&self) -> f32 {
         match self {
+            Self::Mask(field) => field.reset(),
             Self::Scale(_) | Self::Opacity(_) => 100.0,
             Self::AnchorX(_) | Self::AnchorY(_) => 0.5,
             Self::AudioVolume(_)

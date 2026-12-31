@@ -309,6 +309,18 @@ fn apply_visual_property(clip: &mut Clip, change: &PropertyChange) -> Result<(),
                 crate::command::TrimEdge::End => clip.video_fade_out_us = *duration_us,
             }
         }
+        PropertyChange::Mask {
+            effect_id, value, ..
+        } => {
+            if let Some(mask) = value {
+                mask.validate(clip.duration)?;
+            }
+
+            match effect_id {
+                Some(id) => effect_mut(clip, id)?.mask.clone_from(value),
+                None => clip.mask.clone_from(value),
+            }
+        }
         PropertyChange::Crop { value, .. } => clip.crop = *value,
         PropertyChange::BlendMode { value, .. } => clip.transform.blend_mode = *value,
         PropertyChange::LayerParam { param, value, .. } => match param {

@@ -54,15 +54,16 @@
 //!     local_to_output_scale: 1.0,
 //!     uv_rotation: 0,
 //!     cache_key: None,
-//!     color_grade: None,
+//!     effects: Vec::new(),
+//!     mask: None,
 //! };
 //! assert_eq!(layer.geometry.quad_size, [320.0, 180.0]);
 //! ```
 
 use std::sync::Arc;
 
-use kerframe_core::BlendMode;
 use kerframe_core::frames::VideoFrame;
+use kerframe_core::{BlendMode, MaskKind};
 
 use crate::error::RenderError;
 use crate::pipeline::common::{
@@ -70,7 +71,7 @@ use crate::pipeline::common::{
     max_mip_level_count, sampler_entry, storage_buffer, storage_entry, texture_entry,
 };
 use crate::pipeline::shaders::{LAYER_WGSL, LayerUniforms};
-use crate::scene::{LayerContent, PreparedLayer};
+use crate::scene::{LayerContent, PreEffect, PreparedLayer, SampledEffect, SampledMask};
 
 /// Shader specialization variant of the Layer Uber-Shader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -503,6 +504,7 @@ pub(crate) fn build_layer_uniforms(
     backdrop_origin: [u32; 2],
 ) -> LayerUniforms {
     let geometry = &layer.geometry;
+    let (bounds, shape) = mask_uniforms(layer.mask);
     LayerUniforms {
         row0: [
             geometry.origin[0],
@@ -541,19 +543,59 @@ pub(crate) fn build_layer_uniforms(
             0.0,
             0.0,
         ],
-        row7: layer.color_grade.map_or([0.0, 1.0, 1.0, 0.0], |cg| {
-            [cg.exposure, cg.contrast, cg.saturation, cg.temperature]
-        }),
-        row8: layer.color_grade.map_or([0.0, 0.0, 0.0, 0.0], |cg| {
-            [cg.tint, cg.lift[0], cg.lift[1], cg.lift[2]]
-        }),
-        row9: layer.color_grade.map_or([1.0, 1.0, 1.0, 1.0], |cg| {
-            [cg.gamma[0], cg.gamma[1], cg.gamma[2], cg.gain[0]]
-        }),
-        row10: layer.color_grade.map_or([1.0, 1.0, 0.0, 0.0], |cg| {
-            [cg.gain[1], cg.gain[2], 1.0, 0.0]
-        }),
+        row7: bounds,
+        row8: shape,
+        row9: [0.; 4],
+        row10: [0.; 4],
     }
+}
+
+fn mask_uniforms(mask: Option<SampledMask>) -> ([f32; 4], [f32; 4]) {
+    let Some(mask) = mask else {
+        return ([0.; 4], [0.; 4]);
+    };
+    let (sin, cos) = mask.angle.sin_cos();
+    let kind = if mask.kind == MaskKind::Ellipse {
+        2.0
+    } else {
+        1.0
+    };
+    let flag = if mask.invert { -kind } else { kind };
+
+    (
+        [mask.center[0], mask.center[1], mask.size[0], mask.size[1]],
+        [cos, sin, mask.feather, flag],
+    )
+}
+
+// Tail records share the draw buffer so every layer can have an independent effect count.
+pub(crate) fn effect_uniforms(effect: &SampledEffect) -> LayerUniforms {
+    let (bounds, shape) = mask_uniforms(effect.mask);
+    let mut record = LayerUniforms {
+        row0: bounds,
+        row1: shape,
+        ..Default::default()
+    };
+    match effect.kind {
+        PreEffect::Grade(cg) => {
+            record.row7 = [cg.exposure, cg.contrast, cg.saturation, cg.temperature];
+            record.row8 = [cg.tint, cg.lift[0], cg.lift[1], cg.lift[2]];
+            record.row9 = [cg.gamma[0], cg.gamma[1], cg.gamma[2], cg.gain[0]];
+            record.row10 = [cg.gain[1], cg.gain[2], 1.0, 0.0];
+        }
+        PreEffect::ChromaKey {
+            color,
+            similarity,
+            smoothness,
+            spill,
+        } => {
+            record.row7 = [color[0], color[1], color[2], similarity];
+            record.row8 = [smoothness, spill, 0., 0.];
+            record.row10[2] = 2.0;
+        }
+    }
+
+    record
 }
 
 /// Uploads all per-layer uniform payloads of a frame into one storage buffer.
@@ -688,7 +730,8 @@ mod tests {
             local_to_output_scale: 1.0,
             uv_rotation: 0,
             cache_key: None,
-            color_grade: None,
+            effects: Vec::new(),
+            mask: None,
         }
     }
 
@@ -884,7 +927,8 @@ mod tests {
             local_to_output_scale: 1.0,
             uv_rotation: 0,
             cache_key: None,
-            color_grade: None,
+            effects: Vec::new(),
+            mask: None,
         }
     }
 

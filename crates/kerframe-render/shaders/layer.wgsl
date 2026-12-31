@@ -72,18 +72,20 @@
 //   disabled.
 //
 // Uniform layout (shared by every layer in one storage buffer, indexed by `instance_index`;
-// each element is seven vec4 rows = 112 bytes, 16-byte aligned):
+// each element is eleven vec4 rows = 176 bytes, 16-byte aligned):
 //   row0: origin.xy (clip), x_axis.xy (clip delta for one unit of quad u)
 //   row1: y_axis.xy (clip delta for one unit of quad v), quad_size.xy (cropped logical pixels)
 //   row2: uv_min.xy (displayed crop left/top), uv_size.xy (visible displayed fraction per axis)
 //   row3: opacity, corner_radius fraction, border_width fraction, placeholder flag (0/1)
 //   row4: border_color linear premultiplied RGBA
 //   row5: canvas_size.xy (output pixels), local_to_output_scale, uv_rotation (0/1/2/3)
-//   row6: backdrop_aabb_origin.xy (output pixels; only used when BACKDROP_MULTIPLY), 0, 0
+//   row6: backdrop_aabb_origin.xy (output pixels; only used when BACKDROP_MULTIPLY), effect start/count
+//   row7/8: canvas mask bounds and rotation/feather/signed kind
+// Effect records follow draw records. Their row0/1 hold the source mask.
 //   row7: exposure, contrast, saturation, temperature
 //   row8: tint, lift.rgb
 //   row9: gamma.rgb, gain.r
-//   row10: gain.gb, has_color_grade flag, 0
+//   row10: gain.gb, effect type, 0
 
 override FAST_PATH: bool = false;
 override IS_PLACEHOLDER: bool = false;
@@ -289,6 +291,71 @@ fn vs_main(
     return out;
 }
 
+fn mask_alpha(bounds: vec4<f32>, shape: vec4<f32>, px: vec2<f32>, dims: vec2<f32>,
+              dx: vec2<f32>, dy: vec2<f32>) -> f32 {
+    if shape.w == 0.0 { return 1.0; }
+    let inverse = mat2x2<f32>(vec2<f32>(shape.x, -shape.y), shape.yx);
+    let p = inverse * (px - bounds.xy * dims);
+    let radius = max(bounds.zw * dims * 0.5, vec2<f32>(1e-5));
+    let d = abs(p) - radius;
+    var grad = sdf_gradient(p, d);
+    var dist = length(max(d, vec2<f32>(0.0))) + min(max(d.x, d.y), 0.0);
+    if abs(shape.w) > 1.5 {
+        // Normalize the ellipse implicit function by its gradient at the contour.
+        let q = p / radius;
+        let len = length(q);
+        let normal = q / radius;
+        let norm = max(length(normal), 1e-8);
+        grad = normal / norm;
+        dist = select(-min(radius.x, radius.y), (len - 1.0) * len / norm, len > 1e-6);
+    }
+    let per_pixel = length(vec2<f32>(dot(grad, inverse * dx), dot(grad, inverse * dy)));
+    let half_width = 0.5 * max(max(per_pixel, 1e-6), shape.z * min(dims.x, dims.y));
+    let outside = smoothstep(-half_width, half_width, dist);
+    return select(1.0 - outside, outside, shape.w < 0.0);
+}
+
+fn cbcr(rgb: vec3<f32>) -> vec2<f32> {
+    let y = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    return (rgb.br - vec2<f32>(y)) / vec2<f32>(1.8556, 1.5748);
+}
+
+fn chroma_key(fx: LayerUniforms, source: vec4<f32>) -> vec4<f32> {
+    if source.a <= 1e-5 { return vec4<f32>(0.0); }
+    let key = fx.row7.xyz;
+    var rgb = color_grade_srgb_oetf(source.rgb / source.a);
+    let distance = length(cbcr(rgb) - cbcr(key));
+    let threshold = fx.row7.w;
+    var keep = select(0.0, 1.0, distance > threshold);
+    if fx.row8.x > 0.0 {
+        keep = smoothstep(threshold, threshold + fx.row8.x, distance);
+    }
+    var channel = select(0u, 1u, key.g > key.r);
+    channel = select(channel, 2u, key.b > key[channel]);
+    let average = (rgb[(channel + 1u) % 3u] + rgb[(channel + 2u) % 3u]) * 0.5;
+    rgb[channel] = mix(rgb[channel], min(rgb[channel], average), fx.row8.y);
+    let alpha = source.a * keep;
+    return vec4<f32>(color_grade_srgb_eotf(rgb) * alpha, alpha);
+}
+
+fn pre_effects(layer: LayerUniforms, color: vec4<f32>, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
+    var result = color;
+    let size = vec2<f32>(textureDimensions(layer_tex));
+    let dims = select(size, size.yx, (u32(layer.row5.w) & 1u) == 1u);
+    for (var i = 0u; i < u32(layer.row6.w); i++) {
+        let fx = layers[u32(layer.row6.z) + i];
+        let weight = mask_alpha(fx.row0, fx.row1, uv * dims, dims, dx * dims, dy * dims);
+        var processed: vec4<f32>;
+        if fx.row10.z == 2.0 {
+            processed = chroma_key(fx, result);
+        } else {
+            processed = apply_color_grade(fx, result);
+        }
+        result = mix(result, processed, weight);
+    }
+    return result;
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let layer = layers[in.instance_index];
@@ -307,12 +374,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     if (FAST_PATH) {
         // Fast variants are only selected for non-placeholder layers.
         source = sample_layer(layer, in.display_uv, d_uv_dx, d_uv_dy);
-        source = apply_color_grade(layer, source);
+        source = pre_effects(layer, source, in.display_uv, d_uv_dx, d_uv_dy);
     } else if (IS_PLACEHOLDER) {
         source = placeholder_color(in.position.xy, layer.row5.xy);
     } else {
         source = sample_layer(layer, in.display_uv, d_uv_dx, d_uv_dy);
-        source = apply_color_grade(layer, source);
+        source = pre_effects(layer, source, in.display_uv, d_uv_dx, d_uv_dy);
     }
 
     // Screen-space local-position derivatives are exact for the affine quad transform. Combined
@@ -362,7 +429,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let unmasked = border_over + source * (1.0 - border_over.a);
         combined = unmasked * coverage;
     }
-    let layer_color = combined * clamp(layer.row3.x, 0.0, 1.0);
+    let coverage_mask = mask_alpha(layer.row7, layer.row8, in.position.xy, layer.row5.xy,
+                                   vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0));
+    let layer_color = combined * (coverage_mask * clamp(layer.row3.x, 0.0, 1.0));
 
     if BACKDROP_MULTIPLY {
         // Zero premultiplied coverage (empty AA corners / opacity 0) must not touch the work

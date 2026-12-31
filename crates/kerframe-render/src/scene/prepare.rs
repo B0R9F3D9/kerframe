@@ -17,7 +17,9 @@ use super::geometry::{
     is_supported_input_format, rotation_quarters,
 };
 use super::occlusion::Rect;
-use super::options::{SampledColorGrade, SceneRenderOptions};
+use super::options::{
+    PreEffect, SampledColorGrade, SampledEffect, SampledMask, SceneRenderOptions,
+};
 use super::preview::{PreviewOverride, video_fade_factor_with_override};
 
 /// Source content of a prepared layer.
@@ -52,8 +54,8 @@ pub struct PreparedLayer {
     pub uv_rotation: u32,
     /// VRAM cache key for converted layer textures; `None` for placeholders (no input texture).
     pub cache_key: Option<LayerFrameKey>,
-    /// Sampled first enabled ColorGrade effect, or `None` when absent/bypassed.
-    pub color_grade: Option<SampledColorGrade>,
+    pub effects: Vec<SampledEffect>,
+    pub mask: Option<SampledMask>,
 }
 
 /// Result of CPU scene preparation: draw-ordered layers plus total provider decode time.
@@ -398,10 +400,10 @@ pub fn prepare_scene_with_override_and_options(
             canvas_hf,
             max_texture_dimension_2d,
         );
-        let color_grade = if options.bypass_all_fx || matches!(content, LayerContent::Placeholder) {
-            None
+        let effects = if options.bypass_all_fx || matches!(content, LayerContent::Placeholder) {
+            Vec::new()
         } else {
-            sample_color_grade(layer.clip, layer.local_time)
+            sample_effects(layer.clip, layer.local_time)
         };
         let Some(geometry) = compute_geometry_with_sar(
             canvas_wf,
@@ -429,7 +431,12 @@ pub fn prepare_scene_with_override_and_options(
             local_to_output_scale,
             uv_rotation,
             cache_key,
-            color_grade,
+            effects,
+            mask: layer
+                .clip
+                .mask
+                .as_ref()
+                .map(|m| SampledMask::sample(m, layer.local_time, true)),
         });
     }
 
@@ -439,33 +446,54 @@ pub fn prepare_scene_with_override_and_options(
     }
 }
 
-fn sample_color_grade(clip: &Clip, local_time: TimeUs) -> Option<SampledColorGrade> {
+fn sample_effects(clip: &Clip, local_time: TimeUs) -> Vec<SampledEffect> {
     clip.effects
         .iter()
         .filter(|effect| effect.enabled)
-        .find_map(|effect| match &effect.kind {
-            EffectKind::ColorGrade {
-                exposure,
-                contrast,
-                saturation,
-                temperature,
-                tint,
-                lift,
-                gamma,
-                gain,
-                ..
-            } => Some(SampledColorGrade {
-                exposure: exposure.sample(local_time),
-                contrast: contrast.sample(local_time),
-                saturation: saturation.sample(local_time),
-                temperature: temperature.sample(local_time),
-                tint: tint.sample(local_time),
-                lift: lift.sample(local_time),
-                gamma: gamma.sample(local_time),
-                gain: gain.sample(local_time),
-            }),
-            _ => None,
+        .filter_map(|effect| {
+            let kind = match &effect.kind {
+                EffectKind::ColorGrade {
+                    exposure,
+                    contrast,
+                    saturation,
+                    temperature,
+                    tint,
+                    lift,
+                    gamma,
+                    gain,
+                    ..
+                } => PreEffect::Grade(SampledColorGrade {
+                    exposure: exposure.sample(local_time),
+                    contrast: contrast.sample(local_time),
+                    saturation: saturation.sample(local_time),
+                    temperature: temperature.sample(local_time),
+                    tint: tint.sample(local_time),
+                    lift: lift.sample(local_time),
+                    gamma: gamma.sample(local_time),
+                    gain: gain.sample(local_time),
+                }),
+                EffectKind::ChromaKey {
+                    key_color,
+                    similarity,
+                    smoothness,
+                    spill,
+                } => PreEffect::ChromaKey {
+                    color: [key_color.r, key_color.g, key_color.b],
+                    similarity: similarity.sample(local_time).clamp(0.0, 1.0),
+                    smoothness: smoothness.sample(local_time).clamp(0.0, 1.0),
+                    spill: spill.sample(local_time).clamp(0.0, 1.0),
+                },
+                _ => return None,
+            };
+            Some(SampledEffect {
+                kind,
+                mask: effect
+                    .mask
+                    .as_ref()
+                    .map(|m| SampledMask::sample(m, local_time, false)),
+            })
         })
+        .collect()
 }
 
 fn placeholder_layer(

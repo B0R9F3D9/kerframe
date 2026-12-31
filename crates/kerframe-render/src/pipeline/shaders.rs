@@ -167,7 +167,7 @@ pub struct OutputParams {
 /// `@builtin(instance_index)`). `#[repr(C)]` with eleven `vec4<f32>` rows gives a 16-byte-aligned
 /// 176-byte struct, matching the WGSL storage array stride.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable, Default)]
 pub struct LayerUniforms {
     /// `origin.xy` (clip), `x_axis.xy` (clip delta per unit quad u).
     pub row0: RowF32,
@@ -181,15 +181,15 @@ pub struct LayerUniforms {
     pub row4: RowF32,
     /// `canvas_size.xy` (output pixels), `local_to_output_scale`, `uv_rotation` quarter turns.
     pub row5: RowF32,
-    /// `backdrop_aabb_origin.xy` (output pixels, `BACKDROP_MULTIPLY` only), `0, 0`.
+    /// `backdrop_aabb_origin.xy` (output pixels, `BACKDROP_MULTIPLY` only), first effect record, effect count.
     pub row6: RowF32,
-    /// ColorGrade: `exposure, contrast, saturation, temperature`.
+    /// Draw: mask center and size. Grade: `exposure, contrast, saturation, temperature`.
     pub row7: RowF32,
-    /// ColorGrade: `tint, lift.r, lift.g, lift.b`.
+    /// Draw: mask rotation, feather and kind. Grade: `tint, lift.r, lift.g, lift.b`.
     pub row8: RowF32,
     /// ColorGrade: `gamma.r, gamma.g, gamma.b, gain.r`.
     pub row9: RowF32,
-    /// ColorGrade: `gain.g, gain.b, has_color_grade_flag, 0`.
+    /// ColorGrade: `gain.g, gain.b, effect_kind, 0`.
     pub row10: RowF32,
 }
 

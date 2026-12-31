@@ -10,8 +10,8 @@ use crate::error::RenderError;
 use crate::pipeline::common::{KeepAlive, create_texture};
 use crate::pipeline::convert::{InputConvertPipelines, LayerFrameCache};
 use crate::pipeline::layer_pass::{
-    LayerPassPipelines, build_layer_uniforms, compute_layer_aabb, encode_clear_work,
-    layer_placeholder, layer_uniforms_buffer, required_mip_levels,
+    LayerPassPipelines, build_layer_uniforms, compute_layer_aabb, effect_uniforms,
+    encode_clear_work, layer_placeholder, layer_uniforms_buffer, required_mip_levels,
 };
 use crate::pipeline::mipgen::MipgenPipeline;
 use crate::pipeline::output_pass::PreviewOutputCache;
@@ -239,13 +239,19 @@ pub(super) fn encode_scene_with(
         uploaded_bytes: 0,
     };
     let infos = state.prepare_layers(layers)?;
-    let uniforms: Vec<_> = layers
+    let mut uniforms: Vec<_> = layers
         .iter()
         .zip(&infos)
         .map(|(layer, info)| {
             build_layer_uniforms(layer, width, height, info.placeholder, info.backdrop_origin)
         })
         .collect();
+    for (index, layer) in layers.iter().enumerate() {
+        let first = uniforms.len();
+        uniforms[index].row6[2] = first as f32;
+        uniforms[index].row6[3] = layer.effects.len() as f32;
+        uniforms.extend(layer.effects.iter().map(effect_uniforms));
+    }
     let uniform_buffer = layer_uniforms_buffer(device, queue, &uniforms);
     state.keep.store_buffer(uniform_buffer.clone());
     state.record_draws(layers, &infos, &uniform_buffer)?;

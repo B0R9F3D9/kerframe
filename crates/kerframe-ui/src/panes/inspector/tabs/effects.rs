@@ -351,5 +351,13 @@ fn effect_body_rows<'a>(
             ));
         }
     }
+    if effect_stage(&effect.kind) == 0 {
+        body.extend(super::mask::mask_rows(
+            host,
+            clip_id,
+            Some(effect_id),
+            effect.mask.as_ref(),
+        ));
+    }
     body
 }

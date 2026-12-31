@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::audio_dsp::{AudioEffect, AudioMaster, AudioTimeStretch, Ducking};
 use crate::effects::{Effect, EffectParam};
 use crate::error::CoreError;
-use crate::geometry::{BlendMode, Crop, LayerParam, Rgba, Vec2};
+use crate::geometry::{BlendMode, Crop, LayerParam, Mask, Rgba, Vec2};
 use crate::ids::{AssetId, ClipId, EffectId, LinkGroupId, MarkerId, MediaBinId, TrackId};
 pub use crate::model::TrimEdge;
 use crate::model::{
@@ -119,6 +119,12 @@ pub enum PropertyChange {
         clip_id: ClipId,
         edge: TrimEdge,
         duration_us: TimeUs,
+    },
+    Mask {
+        clip_id: ClipId,
+        #[serde(default)]
+        effect_id: Option<EffectId>,
+        value: Option<Mask>,
     },
     Crop {
         clip_id: ClipId,
@@ -273,6 +279,7 @@ impl PropertyChange {
             | Self::TransformAnchor { clip_id, .. }
             | Self::Opacity { clip_id, .. }
             | Self::VideoFade { clip_id, .. }
+            | Self::Mask { clip_id, .. }
             | Self::Crop { clip_id, .. }
             | Self::BlendMode { clip_id, .. }
             | Self::LayerParam { clip_id, .. }

@@ -1301,6 +1301,11 @@ fn layer_makes_backdrop_opaque(layer: &PreparedLayer) -> bool {
         && layer.opacity == 1.0
         && layer.corner_radius == 0.0
         && layer.border_width == 0.0
+        && layer.mask.is_none()
+        && !layer
+            .effects
+            .iter()
+            .any(|fx| matches!(fx.kind, crate::scene::PreEffect::ChromaKey { .. }))
         && layer.geometry.covers_clip_viewport()
         && match &layer.content {
             LayerContent::Placeholder => true,

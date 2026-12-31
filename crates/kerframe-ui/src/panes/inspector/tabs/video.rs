@@ -41,6 +41,12 @@ pub(crate) fn inspector_video_tab<'a>(host: &'a impl InspectorHost) -> Element<'
         section(host, "video.crop", "Crop", video_crop_rows(host, &id)),
         section(
             host,
+            "video.mask",
+            "Layer mask",
+            super::mask::mask_rows(host, &id, None, clip.mask.as_ref()),
+        ),
+        section(
+            host,
             "video.compositing",
             "Compositing & Fades",
             video_compositing_rows(host, &id, clip),

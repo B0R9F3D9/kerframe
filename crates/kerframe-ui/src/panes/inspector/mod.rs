@@ -9,6 +9,7 @@ pub(crate) use update::*;
 pub(crate) use view::*;
 
 mod color_picker;
+mod masks;
 mod model;
 pub(crate) mod scrub;
 mod tabs;

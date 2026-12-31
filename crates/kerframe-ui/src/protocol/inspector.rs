@@ -26,9 +26,27 @@ pub enum AudioEffectKind {
     PeakLimiter,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaskParam {
+    CenterX,
+    CenterY,
+    Width,
+    Height,
+    Angle,
+    Feather,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaskField {
+    pub clip_id: ClipId,
+    pub effect_id: Option<EffectId>,
+    pub param: MaskParam,
+}
+
 /// Numeric/scrubbable inspector target bound to the selected clip, track or master bus.
 #[derive(Clone, Debug, PartialEq)]
 pub enum InspectorField {
+    Mask(MaskField),
     PositionX(ClipId),
     PositionY(ClipId),
     Scale(ClipId),

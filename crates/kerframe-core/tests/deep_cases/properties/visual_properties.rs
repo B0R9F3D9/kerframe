@@ -1,4 +1,5 @@
 use super::support::*;
+use kerframe_core::{Mask, MaskKind};
 
 fn transform_engine() -> ProjectEngine {
     engine_with(vec![
@@ -444,4 +445,40 @@ fn time_remap_speed_bounds_and_unknown_clip() {
         })],
     );
     assert!(matches!(error, CoreError::UnknownClip(_)));
+}
+
+#[test]
+fn layer_mask_validates_and_round_trips_through_history() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut engine = transform_engine();
+    let mask = Mask {
+        kind: MaskKind::Ellipse,
+        feather: Animated::Static(0.1),
+        ..Default::default()
+    };
+    let change = |value| {
+        set_prop(PropertyChange::Mask {
+            clip_id: "c1".into(),
+            effect_id: None,
+            value,
+        })
+    };
+
+    apply(&mut engine, "Layer mask", vec![change(Some(mask.clone()))]);
+
+    assert_eq!(clip_ref(&engine, "c1").mask.as_ref(), Some(&mask));
+    engine.undo()?;
+    assert!(clip_ref(&engine, "c1").mask.is_none());
+    engine.redo()?;
+    assert_eq!(clip_ref(&engine, "c1").mask.as_ref(), Some(&mask));
+    let invalid = Mask {
+        size: Animated::Static(Vec2::ZERO),
+        ..Default::default()
+    };
+    assert!(matches!(
+        apply_err(&mut engine, vec![change(Some(invalid))]),
+        CoreError::Validation(_)
+    ));
+    assert_eq!(clip_ref(&engine, "c1").mask.as_ref(), Some(&mask));
+    Ok(())
 }

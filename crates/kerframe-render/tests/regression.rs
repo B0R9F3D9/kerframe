@@ -25,7 +25,8 @@ use common::{
 use kerframe_core::frames::{FrameError, FrameProvider, FrameRequest, FrameSet, VideoFrame};
 use kerframe_core::{
     Animated, AssetId, AssetKind, BlendMode, Clip, ClipId, ColorMatrix, ColorMetadata, ColorRange,
-    Interpolation, Keyframe, Project, TimeRemap, TrackKind, Vec2,
+    Effect, EffectId, EffectKind, Interpolation, Keyframe, Mask, MaskKind, Project, Rgba,
+    TimeRemap, TrackKind, Vec2,
 };
 use kerframe_render::{Compositor, RenderDevice, RenderError};
 
@@ -1623,4 +1624,85 @@ fn gpu_rounded_translucent_edge_keeps_straight_white_without_dark_fringe() {
         2,
         "translucent interior",
     );
+}
+
+#[test]
+fn layer_masks_are_canvas_relative_feathered_and_invertible() -> Result<(), RenderError> {
+    let (gpu, compositor) = setup();
+    let mut project = single_layer_project(64);
+    let mut provider = MockProvider::new().with("src", solid_rgba(64, 64, [240, 40, 100, 255]));
+    let mut mask = Mask {
+        size: Animated::Static(Vec2::new(0.5, 0.25)),
+        ..Default::default()
+    };
+
+    for (kind, invert, angle, feather) in [
+        (MaskKind::Rect, false, 0., 0.),
+        (MaskKind::Ellipse, true, 90., 0.),
+        (MaskKind::Rect, false, 0., 0.25),
+    ] {
+        mask.kind = kind;
+        mask.invert = invert;
+        mask.rotation_deg = Animated::Static(angle);
+        mask.feather = Animated::Static(feather);
+        clip_mut(&mut project, 0, 0).mask = Some(mask.clone());
+
+        let frame =
+            compositor.render_rgba8(&gpu.device, &gpu.queue, &project, 0, &mut provider, 64, 64)?;
+        let alpha = |x, y| pixel_rgba(&frame, 64, x, y)[3];
+
+        assert!(alpha(32, 32).abs_diff(if invert { 0 } else { 255 }) <= 1);
+        assert_eq!(alpha(2, 2), if invert { 255 } else { 0 });
+        if invert {
+            assert_eq!(alpha(32, 20), 0);
+            assert_eq!(alpha(20, 32), 255);
+            assert_eq!(alpha(25, 18), 255);
+        } else if feather > 0.0 {
+            assert!((1..128).contains(&alpha(15, 32)));
+            assert!((128..255).contains(&alpha(16, 32)));
+        } else {
+            assert_eq!(alpha(15, 32), 0);
+            assert_eq!(alpha(16, 32), 255);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn masked_chroma_key_and_grade_follow_stack_order_on_premultiplied_input() -> Result<(), RenderError>
+{
+    let (gpu, compositor) = setup();
+    let mut project = single_layer_project(32);
+    let mut provider = MockProvider::new().with("src", solid_rgba(32, 32, [0, 255, 0, 128]));
+    let mut key = Effect::new(
+        EffectId::from("key"),
+        EffectKind::ChromaKey {
+            key_color: Rgba::new(0., 1., 0., 1.),
+            similarity: Animated::Static(0.05),
+            smoothness: Animated::Static(0.),
+            spill: Animated::Static(0.),
+        },
+    );
+    key.mask = Some(Mask {
+        center: Animated::Static(Vec2::new(0.25, 0.5)),
+        size: Animated::Static(Vec2::new(0.5, 1.)),
+        ..Default::default()
+    });
+    let mut grade = Effect::new(EffectId::from("grade"), EffectKind::color_grade());
+    if let EffectKind::ColorGrade { saturation, .. } = &mut grade.kind {
+        *saturation = Animated::Static(0.);
+    }
+    clip_mut(&mut project, 0, 0).effects = vec![key, grade];
+
+    let first =
+        compositor.render_rgba8(&gpu.device, &gpu.queue, &project, 0, &mut provider, 32, 32)?;
+    clip_mut(&mut project, 0, 0).effects.reverse();
+    let last =
+        compositor.render_rgba8(&gpu.device, &gpu.queue, &project, 0, &mut provider, 32, 32)?;
+
+    assert_eq!(pixel_rgba(&first, 32, 8, 16), [0; 4]);
+    assert_eq!(pixel_rgba(&first, 32, 24, 16)[3], 128);
+    assert_eq!(pixel_rgba(&last, 32, 8, 16)[3], 128);
+    assert_eq!(pixel_rgba(&last, 32, 8, 16), pixel_rgba(&first, 32, 24, 16));
+    Ok(())
 }
