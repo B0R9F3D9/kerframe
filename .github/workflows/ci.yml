@@ -137,7 +137,6 @@ jobs:
       WGPU_BACKEND: ${{ matrix.backend }}
       KERFRAME_FORCE_SOFTWARE_ADAPTER: ${{ matrix.software }}
       CARGO_PROFILE_DEV_OPT_LEVEL: "0"
-      CARGO_PROFILE_DEV_SPLIT_DEBUGINFO: "off"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

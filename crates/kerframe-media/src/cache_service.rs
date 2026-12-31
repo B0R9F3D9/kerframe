@@ -326,6 +326,7 @@ mod tests {
         assert!(!root.join("render_cache/e.bin").exists());
         let usage = cache_usage_snapshot(root, None);
         assert_eq!(usage.total_bytes(), 0);
+        #[cfg(unix)]
         assert!(available_disk_space(root).is_some());
     }
 

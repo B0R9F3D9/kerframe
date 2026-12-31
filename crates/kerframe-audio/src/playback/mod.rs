@@ -370,9 +370,10 @@ impl EventSink {
 
 impl Drop for EventSink {
     fn drop(&mut self) {
-        // Close the event channel before waking subscribers so they observe the disconnect.
-        let _ = self.sender.take();
+        // Publish the exited flag before closing the channel so a receiver woken by the
+        // disconnect cannot observe worker_exited == false.
         self.shared.worker_exited.store(true, Ordering::Release);
+        let _ = self.sender.take();
         self.shared.notify_events();
     }
 }
