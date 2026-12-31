@@ -348,12 +348,14 @@ pub(crate) fn assert_color_bars_lumas_and_colors(
         yuv_sample(frame, 0, 8, 8).ok_or_else(|| std::io::Error::other("missing black luma"))?;
     let white =
         yuv_sample(frame, 0, 24, 8).ok_or_else(|| std::io::Error::other("missing white luma"))?;
+    // Lossy H.264 encoders such as OpenH264 can shift extreme luma codes by a few levels
+    // while still preserving the limited/full range separation.
     assert!(
-        (black as i32 - i32::from(fixture.black_y)).abs() <= 1,
+        (black as i32 - i32::from(fixture.black_y)).abs() <= 4,
         "{name} black luma {black}"
     );
     assert!(
-        (white as i32 - i32::from(fixture.white_y)).abs() <= 1,
+        (white as i32 - i32::from(fixture.white_y)).abs() <= 4,
         "{name} white luma {white}"
     );
     // Check all five bars convert to recognizable colors.

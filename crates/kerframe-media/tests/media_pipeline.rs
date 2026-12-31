@@ -14,6 +14,7 @@ use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+#[cfg(unix)]
 use std::time::Duration;
 
 use common::{TestDir, first_rgba, path_str, run_ffmpeg, strs};
@@ -24,11 +25,13 @@ use kerframe_core::{
     Asset, AssetId, AssetKind, AssetMetadata, AssetStatus, ColorMatrix, ColorRange, PixelFormat,
     Rational,
 };
+#[cfg(unix)]
+use kerframe_media::probe_encoders_with_timeout;
 use kerframe_media::{
     CpuPlanes, DecodeStats, FrameCacheConfig, FrameOffsets, FrameProvider, FrameRequest,
     MediaEngine, MediaError, ProbeResult, asset_from_probe, compute_peaks, decode_audio_chunk,
     detect_encoders, detect_software_encoders, load_or_compute_peaks_in_cache_dir,
-    load_peaks_cache, peaks_cache_path_in_cache_dir, probe_encoders_with_timeout, probe_file,
+    load_peaks_cache, peaks_cache_path_in_cache_dir, probe_file,
     spawn_peaks_generation_in_cache_dir,
 };
 

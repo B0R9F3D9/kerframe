@@ -35,10 +35,6 @@ crc32fast = "1"
 
 # Media (all FFmpeg/rsmpeg FFI stays in kerframe-media)
 rsmpeg = { version = "0.18.0", features = ["link_system_ffmpeg"] }
-bindgen_upstream = { package = "bindgen", version = "=0.73.2", default-features = false, features = [
-  "logging",
-  "runtime",
-] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 blake3 = "1"
 directories = "6"
@@ -64,10 +60,6 @@ tempfile = "3.27"
 # Render — wgpu version is locked to iced_wgpu 0.14 (wgpu ^27.0).
 wgpu = { version = "27.0", default-features = false, features = [
   "std",
-  "dx12",
-  "metal",
-  "gles",
-  "vulkan",
   "wgsl",
 ] }
 bytemuck = { version = "1.25", features = ["derive"] }
@@ -152,10 +144,6 @@ kerframe-audio = { path = "crates/kerframe-audio" }
 kerframe-design = { path = "crates/kerframe-design" }
 kerframe-ui = { path = "crates/kerframe-ui" }
 kerframe-mcp = { path = "crates/kerframe-mcp" }
-
-[workspace.lints.cargo]
-# The dependency catalog is pre-declared for Phases 1-3; crates pull entries as they are implemented.
-unused_workspace_dependencies = "allow"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
@@ -243,6 +231,61 @@ debug = "line-tables-only"
 split-debuginfo = "unpacked"
 
 [profile.dev.package."*"]
+opt-level = 1
+debug = false
+incremental = false
+
+[profile.dev.package.wgpu-core]
+opt-level = 2
+debug = false
+incremental = false
+
+[profile.dev.package.wgpu-hal]
+opt-level = 2
+debug = false
+incremental = false
+
+[profile.dev.package.naga]
+opt-level = 2
+debug = false
+incremental = false
+
+[profile.dev.package.tiny-skia]
+opt-level = 2
+debug = false
+incremental = false
+
+[profile.dev.package.image]
+opt-level = 2
+debug = false
+incremental = false
+
+[profile.dev.package.jpeg-encoder]
+opt-level = 2
+debug = false
+incremental = false
+
+[profile.dev.package.lz4_flex]
+opt-level = 2
+debug = false
+incremental = false
+
+[profile.dev.package.blake3]
+opt-level = 2
+debug = false
+incremental = false
+
+[profile.dev.package.rubato]
+opt-level = 2
+debug = false
+incremental = false
+
+[profile.dev.package.ebur128]
+opt-level = 2
+debug = false
+incremental = false
+
+[profile.dev.package.audio-stretch]
 opt-level = 2
 debug = false
 incremental = false
@@ -276,7 +319,7 @@ split-debuginfo = "unpacked"
 [profile.dist]
 inherits = "release"
 lto = "thin"
-codegen-units = 1
+codegen-units = 16
 panic = "abort"
 strip = "symbols"
 

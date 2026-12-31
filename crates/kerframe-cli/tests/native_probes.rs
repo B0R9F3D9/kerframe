@@ -30,9 +30,54 @@ fn parse_worker_json<T: serde::de::DeserializeOwned>(stdout: &[u8]) -> Result<T,
 
 type TestError = Box<dyn std::error::Error>;
 
+#[cfg(not(windows))]
+fn isolated_path(dir: &Path) -> std::ffi::OsString {
+    dir.join("no-external-tools").into_os_string()
+}
+
+#[cfg(windows)]
+fn isolated_path(_dir: &Path) -> std::ffi::OsString {
+    let mut directories = Vec::new();
+    if let Some(prefix) = std::env::var_os("FFMPEG8_PREFIX") {
+        let bin = Path::new(&prefix).join("bin");
+        let dll_dir = Path::new(&prefix)
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("kerframe-ffmpeg-dlls");
+        if std::fs::create_dir_all(&dll_dir).is_ok()
+            && let Ok(entries) = std::fs::read_dir(&bin)
+        {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let is_dll = path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("dll"));
+                if !is_dll {
+                    continue;
+                }
+                let dest = dll_dir.join(entry.file_name());
+                if dest.exists() {
+                    continue;
+                }
+                if std::fs::hard_link(&path, &dest).is_err() && !dest.exists() {
+                    let _ = std::fs::copy(&path, &dest);
+                }
+            }
+            directories.push(dll_dir);
+        }
+    }
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        let root = std::path::PathBuf::from(root);
+        directories.push(root.join("System32"));
+        directories.push(root);
+    }
+    std::env::join_paths(directories).unwrap_or_default()
+}
+
 fn worker(dir: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_kerframe"));
-    command.env("PATH", dir.join("no-external-tools"));
+    command.env("PATH", isolated_path(dir));
     command.env("KERFRAME_DIAGNOSTICS_DIR", dir.join("no-diagnostics"));
     command
 }
@@ -174,7 +219,7 @@ fn release_cli_paths_do_not_require_external_ffmpeg_tools() -> TestResult {
 
     let diagnostics = root.path().join("diag");
     let output = Command::new(env!("CARGO_BIN_EXE_kerframe"))
-        .env("PATH", root.path().join("no-external-tools"))
+        .env("PATH", isolated_path(root.path()))
         .env("KERFRAME_DIAGNOSTICS_DIR", &diagnostics)
         .arg("probe")
         .arg(&wav)
@@ -188,7 +233,7 @@ fn release_cli_paths_do_not_require_external_ffmpeg_tools() -> TestResult {
     assert_eq!(probe.kind, AssetKind::Audio);
 
     let output = Command::new(env!("CARGO_BIN_EXE_kerframe"))
-        .env("PATH", root.path().join("no-external-tools"))
+        .env("PATH", isolated_path(root.path()))
         .env("KERFRAME_DIAGNOSTICS_DIR", &diagnostics)
         .args(["encoders", "--json"])
         .output()?;

@@ -283,9 +283,10 @@ pub fn available_disk_space(_path: &Path) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::available_disk_space;
     use super::{
-        CacheUsageSnapshot, available_disk_space, cache_usage_snapshot, purge_caches,
-        purge_caches_with_proxy_dir,
+        CacheUsageSnapshot, cache_usage_snapshot, purge_caches, purge_caches_with_proxy_dir,
     };
     use crate::packet_ring::SharedPacketRingCache;
     use kerframe_core::frames::{CacheScope, L3Category};
@@ -326,6 +327,7 @@ mod tests {
         assert!(!root.join("render_cache/e.bin").exists());
         let usage = cache_usage_snapshot(root, None);
         assert_eq!(usage.total_bytes(), 0);
+        #[cfg(unix)]
         assert!(available_disk_space(root).is_some());
     }
 

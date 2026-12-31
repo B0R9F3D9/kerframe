@@ -252,6 +252,7 @@ fn roots() -> Vec<(PathBuf, bool)> {
             unsafe_code,
             reason = "Win32 GetLogicalDrives is the direct non-forking OS drive enumeration API"
         )]
+        // SAFETY: GetLogicalDrives takes no arguments and returns a drive-letter bitmask.
         let mask = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
         for bit in 0..26u32 {
             if mask & (1 << bit) != 0 {

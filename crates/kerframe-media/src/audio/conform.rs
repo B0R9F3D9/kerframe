@@ -943,6 +943,8 @@ fn mark_sparse(file: &File) -> io::Result<()> {
         ) -> i32;
     }
     let mut returned = 0u32;
+    // SAFETY: `file` owns a valid handle for the duration of the call; all other
+    // pointers are null or the stack output word, and DeviceIoControl retains none.
     let ok = unsafe {
         DeviceIoControl(
             file.as_raw_handle().cast(),

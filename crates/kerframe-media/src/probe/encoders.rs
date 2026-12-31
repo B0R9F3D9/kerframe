@@ -761,9 +761,10 @@ mod tests {
 
     use super::{
         CANDIDATES, detect_software_encoders, encoder_candidate_ids, encoder_capabilities,
-        ffmpeg_runtime_info, find_candidate, format_ffmpeg_version, isolated_vaapi_with_nodes,
-        probe_encoder_candidate, probe_encoders,
+        ffmpeg_runtime_info, format_ffmpeg_version, probe_encoder_candidate, probe_encoders,
     };
+    #[cfg(unix)]
+    use super::{find_candidate, isolated_vaapi_with_nodes};
 
     #[test]
     fn catalog_has_unique_ids_and_conservative_capabilities() {

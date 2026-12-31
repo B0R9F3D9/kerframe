@@ -243,8 +243,14 @@ fn preview_worker_credits_background_job_once_per_rendered_frame()
     if renderer.wait_rendered(4, Duration::from_secs(5)).is_none() {
         return Err("playback lookahead after clock advance did not render".into());
     }
-    // Consume the settled boolean credit, then verify another job blocks.
-    assert_eq!(context.run_background_job(|| 2), Some(2));
+    // On a fast backend frame #4 can coalesce its boolean credit with #3 before the
+    // blocked job wakes, so only consume a credit that is actually still pending.
+    let (active, credit) = context.background_pacing_state();
+    assert!(active);
+    if credit {
+        assert_eq!(context.run_background_job(|| 2), Some(2));
+    }
+    // Verify another job blocks once no rendered-frame credit remains.
     let (blocked_tx, blocked_rx) = mpsc::channel();
     let job_context = Arc::clone(&context);
     let blocked_job = std::thread::spawn(move || {

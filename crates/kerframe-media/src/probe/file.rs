@@ -1384,10 +1384,12 @@ fn summary_cache_path(path: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::probe_file_isolated;
     use super::{
         KindHint, detect_vfr, display_rotation_deg, parse_probe_json, parse_rotation, parse_visual,
-        pix_format_info, probe_file_isolated, read_stream_metadata, stream_bit_depth,
-        stream_duration_us, valid_stream_duration_ts,
+        pix_format_info, read_stream_metadata, stream_bit_depth, stream_duration_us,
+        valid_stream_duration_ts,
     };
     use crate::contract::MediaError;
     use kerframe_core::{

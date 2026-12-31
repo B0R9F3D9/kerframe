@@ -1,5 +1,9 @@
 # Kerframe
 
+[![CI](https://github.com/B0R9F3D9/kerframe/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/B0R9F3D9/kerframe/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/B0R9F3D9/kerframe)](https://github.com/B0R9F3D9/kerframe/releases/latest)
+[![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
 Kerframe is a native video editor (NLE) written in Rust: editing, audio, and GPU export. It works both as a desktop application and as an MCP server for an AI agent operating on the same project.
 
 ![Kerframe Editor](docs/screenshots/hero.webp)
@@ -34,11 +38,13 @@ Additional effects and color grading, masks, transitions, compositing layers, a 
 
 ## Platforms
 
-Windows, macOS, and Linux on `x86_64` and `arm64` with a hardware GPU (discrete or integrated/UMA). Software fallbacks `WARP`/`llvmpipe` are available for compatibility and CI.
+Release bundles are built for Windows `x86_64`, Linux `x86_64`, and macOS `arm64`; other targets can be built from source (the Linux FFmpeg setup script installs an `x86_64` prebuilt). Requires a hardware GPU (discrete or integrated/UMA); software fallbacks `WARP`/`llvmpipe` are available for compatibility and CI.
+
+The macOS release archive is ad-hoc signed. If macOS blocks the unpacked binary, clear the quarantine flag with `xattr -dr com.apple.quarantine kerframe` before launching it.
 
 ## Quick Start
 
-Requirements: Rust (Edition 2024, stable), FFmpeg 8.x shared libraries, and development headers. FFmpeg 9.x is not supported.
+Requirements: Rust (Edition 2024, see [rust-toolchain.toml](rust-toolchain.toml)), FFmpeg 8.x shared libraries, and development headers. FFmpeg 9.x is not supported.
 
 ```bash
 # Linux: installs a local FFmpeg 8 into ~/.local/share/kerframe/ffmpeg8
@@ -51,20 +57,20 @@ cargo run --release -p kerframe-cli -- editor
 # CLI tools
 cargo run -p kerframe-cli -- encoders
 cargo run -p kerframe-cli -- probe clip.mp4
-cargo run --release -p kerframe-cli -- render project.kerframe.json out.mp4 --encoder libopenh264
+cargo run --release -p kerframe-cli -- render project.kerframe.json out.mp4
 ```
 
 ## Documentation
 
-| Document | Contents |
-| :--- | :--- |
-| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | System boundaries, data flow, ownership, coordinates, color, license |
-| [`docs/CORE_SCHEMA.md`](docs/CORE_SCHEMA.md) | Data model, `.kerframe.json`, commands, transactions |
-| [`docs/MEDIA_AND_RENDER.md`](docs/MEDIA_AND_RENDER.md) | Decoder, shaders, export, audio, diagnostics |
-| [`docs/DESIGN_SYSTEM.md`](docs/DESIGN_SYSTEM.md) | Themes, UI layout, HUD, and export window |
-| [`docs/MCP_SPEC.md`](docs/MCP_SPEC.md) | MCP transport, `McpHost`, and tools |
-| [`docs/ROADMAP.md`](docs/ROADMAP.md) | Phases, checklists, and Definition of Done |
-| [`CHANGELOG.md`](CHANGELOG.md) | Notable changes and release history |
+| Document                                               | Contents                                                             |
+| :----------------------------------------------------- | :------------------------------------------------------------------- |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)         | System boundaries, data flow, ownership, coordinates, color, license |
+| [`docs/CORE_SCHEMA.md`](docs/CORE_SCHEMA.md)           | Data model, `.kerframe.json`, commands, transactions                 |
+| [`docs/MEDIA_AND_RENDER.md`](docs/MEDIA_AND_RENDER.md) | Decoder, shaders, export, audio, diagnostics                         |
+| [`docs/DESIGN_SYSTEM.md`](docs/DESIGN_SYSTEM.md)       | Themes, UI layout, HUD, and export window                            |
+| [`docs/MCP_SPEC.md`](docs/MCP_SPEC.md)                 | MCP transport, `McpHost`, and tools                                  |
+| [`docs/ROADMAP.md`](docs/ROADMAP.md)                   | Phases, checklists, and Definition of Done                           |
+| [`CHANGELOG.md`](CHANGELOG.md)                         | Notable changes and release history                                  |
 
 ## License
 

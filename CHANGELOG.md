@@ -4,9 +4,8 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
-The first versioned release is planned as `0.1.0`.
 
-## [Unreleased]
+## [Initial development](https://github.com/B0R9F3D9/kerframe/commits/949c5c0429304bdc7c09a1f856f6b99520e47d70)
 
 ### Added
 

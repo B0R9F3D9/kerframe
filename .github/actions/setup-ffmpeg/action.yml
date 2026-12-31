@@ -1,21 +1,58 @@
 name: Setup FFmpeg 8 (cached)
-description: Installs and caches FFmpeg 8.0 shared libraries per OS
+description: Install FFmpeg 8 shared libraries and native build prerequisites
 
 inputs:
-  windows-version:
-    default: "8.0"
+  linker:
+    description: Linux linker for the Rust target (mold for tests, lld for DT_RPATH release bundles, none for check-only)
+    default: mold
+  vulkan:
+    description: Install Vulkan runtime and software drivers on Linux
+    default: "true"
 
 runs:
   using: composite
   steps:
-    # --- Linux ---
+    - name: Install Linux build and Vulkan dependencies
+      if: runner.os == 'Linux'
+      shell: bash
+      env:
+        LINKER: ${{ inputs.linker }}
+        VULKAN: ${{ inputs.vulkan }}
+      run: |
+        packages=(pkg-config libclang-dev libasound2-dev)
+        if [[ "$VULKAN" == "true" ]]; then
+          packages+=(libvulkan1 mesa-vulkan-drivers)
+        fi
+        ld_flag=""
+        case "$LINKER" in
+          mold)
+            packages+=(clang mold)
+            ld_flag="-fuse-ld=mold"
+            ;;
+          lld)
+            packages+=(clang lld)
+            ld_flag="-fuse-ld=lld"
+            ;;
+          none) ;;
+          *)
+            echo "unknown linker: $LINKER" >&2
+            exit 1
+            ;;
+        esac
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends "${packages[@]}"
+        if [[ -n "$ld_flag" ]]; then
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=$ld_flag" >> "$GITHUB_ENV"
+        fi
+
     - name: Cache FFmpeg 8 (Linux)
       if: runner.os == 'Linux'
       id: cache-ffmpeg-linux
-      uses: actions/cache@v4
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/ffmpeg8
-        key: ffmpeg8-linux-${{ hashFiles('scripts/setup-ffmpeg-linux.sh') }}
+        key: ffmpeg8-linux-8.0.1-20260228 # keep in sync with scripts/setup-ffmpeg-linux.sh pins
 
     - name: Install FFmpeg 8 (Linux)
       if: runner.os == 'Linux' && steps.cache-ffmpeg-linux.outputs.cache-hit != 'true'
@@ -29,30 +66,48 @@ runs:
       run: |
         FFMPEG_DIR="$HOME/ffmpeg8"
         echo "$FFMPEG_DIR/bin" >> "$GITHUB_PATH"
-        echo "FFMPEG8_PREFIX=$FFMPEG_DIR" >> "$GITHUB_ENV"
-        echo "PKG_CONFIG_PATH=$FFMPEG_DIR/lib/pkgconfig" >> "$GITHUB_ENV"
-        echo "LD_LIBRARY_PATH=$FFMPEG_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+        {
+          echo "FFMPEG8_PREFIX=$FFMPEG_DIR"
+          echo "PKG_CONFIG_PATH=$FFMPEG_DIR/lib/pkgconfig"
+          echo "LD_LIBRARY_PATH=$FFMPEG_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        } >> "$GITHUB_ENV"
 
     # --- Windows ---
+    - name: Exclude build paths from Windows Defender scanning
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $excluded = @(
+          $env:GITHUB_WORKSPACE,
+          "$env:USERPROFILE\.cargo",
+          "$env:USERPROFILE\.rustup",
+          "C:\deps\ffmpeg8",
+          $env:RUNNER_TEMP
+        )
+        foreach ($item in $excluded) {
+          Add-MpPreference -ExclusionPath $item -ErrorAction SilentlyContinue
+        }
+
     - name: Cache FFmpeg 8 (Windows)
       if: runner.os == 'Windows'
       id: cache-ffmpeg-win
-      uses: actions/cache@v4
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: C:\deps\ffmpeg8
-        key: ffmpeg8-win-${{ inputs.windows-version }}-${{ hashFiles('scripts/setup-ffmpeg-win.ps1') }}
+        key: ffmpeg8-win-8.0.1-20260228 # keep in sync with scripts/setup-ffmpeg-win.ps1 pins
 
     - name: Install FFmpeg 8 (Windows)
       if: runner.os == 'Windows' && steps.cache-ffmpeg-win.outputs.cache-hit != 'true'
       shell: pwsh
       run: |
-        powershell -ExecutionPolicy Bypass -File scripts\setup-ffmpeg-win.ps1 -Version ${{ inputs.windows-version }} -InstallDir C:\deps\ffmpeg8
+        & .\scripts\setup-ffmpeg-win.ps1 -InstallDir C:\deps\ffmpeg8
 
     - name: Export FFmpeg 8 env (Windows)
       if: runner.os == 'Windows'
       shell: pwsh
       run: |
         $ffmpegDir = "C:\deps\ffmpeg8"
+        "FFMPEG8_PREFIX=C:/deps/ffmpeg8" >> $env:GITHUB_ENV
         "$ffmpegDir\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
         "FFMPEG_LIBS_DIR=$ffmpegDir\lib" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
         "FFMPEG_INCLUDE_DIR=$ffmpegDir\include" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
@@ -70,24 +125,40 @@ runs:
         "$libclang" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
         "LIBCLANG_PATH=$libclang" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-    # --- macOS ---
-    - name: Cache Homebrew downloads (macOS)
-      if: runner.os == 'macOS'
-      uses: actions/cache@v4
-      with:
-        path: ~/Library/Caches/Homebrew
-        key: brew-ffmpeg8-${{ runner.arch }}-v1
+        $linker = Join-Path $libclang "lld-link.exe"
+        if (Test-Path $linker) {
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$linker" >> $env:GITHUB_ENV
+        }
+        $version = & "$ffmpegDir\bin\ffmpeg.exe" -version | Select-Object -First 1
+        if ($version -notmatch '^ffmpeg version n?8\.0\.') { throw "Expected FFmpeg 8.0, got $version" }
+        "FFMPEG_BUILD=$($version.Split(' ')[2])" >> $env:GITHUB_ENV
 
-    - name: Install FFmpeg 8 (macOS)
+    # --- macOS ---
+    - name: Cache macOS LGPL libraries
+      if: runner.os == 'macOS'
+      id: mac-lgpl
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/ffmpeg8-lgpl
+        key: macos-lgpl-${{ runner.arch }}-8.0.1-v2 # bump when scripts/ci/macos-ffmpeg.sh changes its recipe
+
+    - name: Build macOS LGPL libraries
+      if: runner.os == 'macOS' && steps.mac-lgpl.outputs.cache-hit != 'true'
+      shell: bash
+      run: bash scripts/ci/macos-ffmpeg.sh
+
+    - name: Export FFmpeg 8 env (macOS)
       if: runner.os == 'macOS'
       shell: bash
-      env:
-        HOMEBREW_NO_AUTO_UPDATE: "1"
-        HOMEBREW_NO_INSTALL_CLEANUP: "1"
-        HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
-        HOMEBREW_NO_ENV_HINTS: "1"
       run: |
-        brew install ffmpeg@8
-        PREFIX="$(brew --prefix ffmpeg@8)"
-        echo "$PREFIX/bin" >> "$GITHUB_PATH"
-        echo "PKG_CONFIG_PATH=$PREFIX/lib/pkgconfig" >> "$GITHUB_ENV"
+        prefix="$HOME/ffmpeg8-lgpl"
+        echo "$prefix/bin" >> "$GITHUB_PATH"
+        echo "FFMPEG8_PREFIX=$prefix" >> "$GITHUB_ENV"
+        echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig" >> "$GITHUB_ENV"
+
+    - name: Verify FFmpeg ABI
+      if: runner.os != 'Windows'
+      shell: bash
+      run: |
+        make check-ffmpeg
+        echo "FFMPEG_BUILD=$(pkg-config --modversion libavcodec)" >> "$GITHUB_ENV"
