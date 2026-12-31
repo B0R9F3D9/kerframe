@@ -158,14 +158,23 @@ fn catmull_rom(uv: vec2<f32>, dims: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> ve
     let wx = cubic_weights(fract(p.x));
     let wy = cubic_weights(fract(p.y));
     var total = vec4<f32>(0.0);
+    var lower = vec4<f32>(65504.0);
+    var upper = vec4<f32>(-65504.0);
     for (var y = 0; y < 4; y++) {
         var line = vec4<f32>(0.0);
         for (var x = 0; x < 4; x++) {
             let at = clamp(base + vec2<i32>(x, y), lo, hi);
-            line += textureLoad(layer_tex, at, 0) * wx[x];
+            let tap = textureLoad(layer_tex, at, 0);
+            line += tap * wx[x];
+            if (x >= 1 && x <= 2 && y >= 1 && y <= 2) {
+                lower = min(lower, tap);
+                upper = max(upper, tap);
+            }
         }
         total += line * wy[y];
     }
+    // Bound negative-lobe ringing to the central footprint in premultiplied linear space.
+    total = clamp(total, lower, upper);
     let alpha = clamp(total.a, 0.0, 1.0);
     if (alpha <= 0.0) { return vec4<f32>(0.0); }
     return vec4<f32>(max(total.rgb, vec3<f32>(0.0)), alpha);
