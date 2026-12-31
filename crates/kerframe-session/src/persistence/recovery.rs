@@ -768,8 +768,8 @@ fn refresh_recovered_assets(project: &mut Project, meta: &RecoveryMeta) {
         .original_project_path
         .as_deref()
         .and_then(Path::parent)
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+        .filter(|parent| !parent.as_os_str().is_empty());
+
     refresh_asset_statuses(project, project_dir);
 }
 

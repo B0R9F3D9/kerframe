@@ -377,7 +377,6 @@ pub fn present(
                 viewport,
             );
 
-            on_pre_present();
             if device_lost() {
                 // wgpu 27 also panics in SurfaceTexture::drop on a lost device.
                 // Keep this last frame until process exit during recovery.
@@ -385,6 +384,7 @@ pub fn present(
                 return Ok(());
             }
 
+            on_pre_present();
             frame.present();
             crate::hooks::notify_post_present();
 

@@ -87,6 +87,15 @@ pub fn resolve_asset_path(project_dir: &Path, asset: &Asset) -> Option<PathBuf> 
     None
 }
 
+fn resolve_untitled_asset(asset: &Asset) -> Option<PathBuf> {
+    let path = Path::new(&asset.fallback_absolute_path);
+    if !path.is_absolute() {
+        return None;
+    }
+
+    resolve_candidate(path.to_path_buf(), asset.kind)
+}
+
 fn resolve_candidate(candidate: PathBuf, kind: AssetKind) -> Option<PathBuf> {
     if candidate.is_file() {
         return Some(candidate);
@@ -239,9 +248,14 @@ fn first_sequence_frame(pattern: &Path) -> Option<PathBuf> {
 }
 
 /// Updates runtime asset statuses (`Online` / `MissingMedia`) before the first snapshot is published.
-pub fn refresh_asset_statuses(project: &mut Project, project_dir: &Path) {
+/// Untitled sessions have no stable base directory for relative paths.
+pub fn refresh_asset_statuses(project: &mut Project, project_dir: Option<&Path>) {
     for asset in project.assets.values_mut() {
-        let next = if resolve_asset_path(project_dir, asset).is_some() {
+        let resolved = match project_dir {
+            Some(dir) => resolve_asset_path(dir, asset),
+            None => resolve_untitled_asset(asset),
+        };
+        let next = if resolved.is_some() {
             AssetStatus::Online
         } else {
             AssetStatus::MissingMedia
@@ -260,7 +274,7 @@ pub fn load_project_file(path: &Path) -> Result<Project, CoreError> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    refresh_asset_statuses(&mut project, project_dir);
+    refresh_asset_statuses(&mut project, Some(project_dir));
     Ok(project)
 }
 

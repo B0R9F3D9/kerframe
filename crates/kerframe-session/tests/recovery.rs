@@ -491,7 +491,7 @@ fn recovered_relative_assets_resolve_against_original_project_directory()
             ..AssetMetadata::default()
         },
     ));
-    refresh_asset_statuses(&mut project, &project_dir);
+    refresh_asset_statuses(&mut project, Some(&project_dir));
     assert_eq!(
         project.assets[&AssetId::from("clip")].status,
         AssetStatus::Online
@@ -756,11 +756,16 @@ fn untitled_emergency_dump_refreshes_absolute_media_paths() -> Result<(), Box<dy
     let dir = tempfile::tempdir()?;
     let root = dir.path().join("recovery");
     let mut project = Project::new(CanvasSettings::default());
-    for name in ["present.png", "missing.png"] {
+    assert!(Path::new("Cargo.toml").is_file());
+    for (name, relative) in [
+        ("present.png", ""),
+        ("missing.png", ""),
+        ("shadow.png", "Cargo.toml"),
+    ] {
         project.insert_asset(Asset::new(
             AssetId::from(name),
             AssetKind::Image,
-            String::new(),
+            relative,
             dir.path().join(name).to_string_lossy().into_owned(),
             AssetMetadata {
                 width: 2,
@@ -791,6 +796,10 @@ fn untitled_emergency_dump_refreshes_absolute_media_paths() -> Result<(), Box<dy
     );
     assert_eq!(
         recovered.project.assets[&AssetId::from("missing.png")].status,
+        AssetStatus::MissingMedia
+    );
+    assert_eq!(
+        recovered.project.assets[&AssetId::from("shadow.png")].status,
         AssetStatus::MissingMedia
     );
     Ok(())

@@ -13,9 +13,13 @@ fn export_preserves_a_live_non_debug_dx12_device() -> Result<(), Box<dyn std::er
         flags: wgpu::InstanceFlags::empty(),
         ..Default::default()
     });
-    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
-        return Ok(());
-    };
+    let adapter =
+        pollster::block_on(instance.request_adapter(&Default::default())).or_else(|_| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+        })?;
     let (device, _queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
 
     let export = RenderDevice::new_headless()?;
