@@ -148,7 +148,7 @@ fn sample_layer(
     d_uv_dx: vec2<f32>,
     d_uv_dy: vec2<f32>,
 ) -> vec4<f32> {
-    let tex_dims = vec2<f32>(textureDimensions(layer_tex));
+    let tex_dims = layer.row9.xy;
     let q = i32(layer.row5.w + 0.5);
     // Displayed UVs are in the upright layer orientation; 90/270-degree display rotation swaps
     // the coded texture dimensions for the half-texel inset.
@@ -338,9 +338,28 @@ fn chroma_key(fx: LayerUniforms, source: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(color_grade_srgb_eotf(rgb) * alpha, alpha);
 }
 
+// Linear primary transforms commute with premultiplication and filtered sampling.
+// Keep out-of-gamut channels until the effect or output defines its own domain.
+fn working_gamut(color: vec4<f32>, primaries: f32) -> vec4<f32> {
+    let rgb = color.rgb;
+    if primaries == 1.0 {
+        return vec4<f32>(
+            dot(rgb, vec3<f32>(1.660491, -0.587641, -0.072850)),
+            dot(rgb, vec3<f32>(-0.124550, 1.132900, -0.008350)),
+            dot(rgb, vec3<f32>(-0.018151, -0.100579, 1.118730)), color.a);
+    }
+    if primaries == 2.0 {
+        return vec4<f32>(
+            dot(rgb, vec3<f32>(1.224940, -0.224940, 0.0)),
+            dot(rgb, vec3<f32>(-0.042057, 1.042057, 0.0)),
+            dot(rgb, vec3<f32>(-0.019638, -0.078636, 1.098274)), color.a);
+    }
+    return color;
+}
+
 fn pre_effects(layer: LayerUniforms, color: vec4<f32>, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
-    var result = color;
-    let size = vec2<f32>(textureDimensions(layer_tex));
+    var result = working_gamut(color, layer.row9.z);
+    let size = layer.row9.xy;
     let dims = select(size, size.yx, (u32(layer.row5.w) & 1u) == 1u);
     for (var i = 0u; i < u32(layer.row6.w); i++) {
         let fx = layers[u32(layer.row6.z) + i];

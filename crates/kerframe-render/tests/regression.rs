@@ -24,9 +24,9 @@ use common::{
 };
 use kerframe_core::frames::{FrameError, FrameProvider, FrameRequest, FrameSet, VideoFrame};
 use kerframe_core::{
-    Animated, AssetId, AssetKind, BlendMode, Clip, ClipId, ColorMatrix, ColorMetadata, ColorRange,
-    Effect, EffectId, EffectKind, Interpolation, Keyframe, Mask, MaskKind, Project, Rgba,
-    TimeRemap, TrackKind, Vec2,
+    Animated, AssetId, AssetKind, BlendMode, Clip, ClipId, ColorMatrix, ColorMetadata,
+    ColorPrimaries, ColorRange, Effect, EffectId, EffectKind, Interpolation, Keyframe, Mask,
+    MaskKind, Project, Rgba, TimeRemap, TrackKind, Vec2,
 };
 use kerframe_render::{Compositor, RenderDevice, RenderError};
 
@@ -1735,5 +1735,57 @@ fn constant_luminance_errors_reach_compositor_without_a_placeholder() {
             result,
             Err(RenderError::UnsupportedConstantLuminance)
         ));
+    }
+}
+
+#[test]
+fn wide_gamut_layers_convert_linear_primaries_and_preserve_alpha() {
+    let (gpu, compositor) = setup();
+    let input = [165, 120, 75];
+    let [r, g, b] = input.map(srgb8_to_linear);
+    let xyz_to_rgb = |[x, y, z]: [f64; 3]| {
+        [
+            3.240970 * x - 1.537383 * y - 0.498611 * z,
+            -0.969244 * x + 1.875968 * y + 0.041555 * z,
+            0.055630 * x - 0.203977 * y + 1.056972 * z,
+        ]
+        .map(linear_to_srgb8)
+    };
+
+    for (primaries, xyz) in [
+        (
+            ColorPrimaries::DisplayP3,
+            [
+                0.486571 * r + 0.265668 * g + 0.198217 * b,
+                0.228975 * r + 0.691739 * g + 0.079287 * b,
+                0.045113 * g + 1.043944 * b,
+            ],
+        ),
+        (
+            ColorPrimaries::Bt2020,
+            [
+                0.636958 * r + 0.144617 * g + 0.168881 * b,
+                0.262700 * r + 0.677998 * g + 0.059302 * b,
+                0.028073 * g + 1.060985 * b,
+            ],
+        ),
+    ] {
+        let [red, green, blue] = xyz_to_rgb(xyz);
+        for alpha in [128, 255] {
+            let mut frame = solid_rgba(8, 8, [input[0], input[1], input[2], alpha]);
+            frame.meta.color.primaries = primaries;
+
+            let actual = render_single_frame(&gpu, &compositor, 8, 8, frame);
+
+            assert_pixel_close(
+                &actual,
+                8,
+                4,
+                4,
+                [red, green, blue, alpha],
+                1,
+                "linear gamut conversion",
+            );
+        }
     }
 }

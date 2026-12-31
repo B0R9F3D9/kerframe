@@ -187,7 +187,7 @@ pub struct LayerUniforms {
     pub row7: RowF32,
     /// Draw: mask rotation, feather and kind. Grade: `tint, lift.r, lift.g, lift.b`.
     pub row8: RowF32,
-    /// ColorGrade: `gamma.r, gamma.g, gamma.b, gain.r`.
+    /// Draw: coded dimensions and gamut. Grade: `gamma.r, gamma.g, gamma.b, gain.r`.
     pub row9: RowF32,
     /// ColorGrade: `gain.g, gain.b, effect_kind, 0`.
     pub row10: RowF32,

@@ -63,7 +63,7 @@
 use std::sync::Arc;
 
 use kerframe_core::frames::VideoFrame;
-use kerframe_core::{BlendMode, MaskKind};
+use kerframe_core::{BlendMode, ColorPrimaries, MaskKind};
 
 use crate::error::RenderError;
 use crate::pipeline::common::{
@@ -505,6 +505,16 @@ pub(crate) fn build_layer_uniforms(
 ) -> LayerUniforms {
     let geometry = &layer.geometry;
     let (bounds, shape) = mask_uniforms(layer.mask);
+    let source = if let LayerContent::Frame(frame) = &layer.content {
+        let gamut = match frame.meta.color.primaries {
+            ColorPrimaries::Bt2020 => 1.,
+            ColorPrimaries::DisplayP3 => 2.,
+            _ => 0.,
+        };
+        [frame.meta.width as f32, frame.meta.height as f32, gamut, 0.]
+    } else {
+        [1., 1., 0., 0.]
+    };
     LayerUniforms {
         row0: [
             geometry.origin[0],
@@ -545,7 +555,7 @@ pub(crate) fn build_layer_uniforms(
         ],
         row7: bounds,
         row8: shape,
-        row9: [0.; 4],
+        row9: source,
         row10: [0.; 4],
     }
 }
