@@ -4,6 +4,7 @@ pub mod conform;
 pub mod decoder;
 pub(crate) mod packet_spool;
 pub mod peaks;
+pub mod rms;
 pub mod stream_audio;
 
 pub use conform::{

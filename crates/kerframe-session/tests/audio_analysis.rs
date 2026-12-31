@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use kerframe_core::AssetId;
+use kerframe_core::{AssetId, frames::SilenceMode};
 use kerframe_media::{AudioConformCache, asset_from_probe, probe_file};
 use kerframe_session::control::audio::AudioAnalysis;
 
@@ -111,5 +111,51 @@ fn cold_long_and_multichannel_streams_have_peaks_without_eager_conform()
         );
     }
 
+    Ok(())
+}
+
+#[test]
+fn impulse_splits_peak_pause_but_rms_recovers_from_a_corrupt_sidecar()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("impulse.wav");
+    silent_wav(&path, 1, 1)?;
+    let mut wav = std::fs::read(&path)?;
+    wav[8044..8046].copy_from_slice(&1638_i16.to_le_bytes());
+    std::fs::write(&path, wav)?;
+    let asset = asset_from_probe("impulse".into(), &path, dir.path(), &probe_file(&path)?);
+    let audio = AudioAnalysis {
+        asset: &asset,
+        project_dir: Some(dir.path()),
+        cache: AudioConformCache::new(dir.path()),
+    };
+    let rms = || audio.detect_silences_with_mode(SilenceMode::Rms, None, None, None, None);
+
+    let peaks = audio.detect_silences(None, None, None, None)?;
+    let sidecar =
+        kerframe_media::peaks_cache_path_in_cache_dir(&dir.path().join("peaks"), &path, 0)
+            .with_extension("rms");
+    let bytes = std::fs::read(&sidecar)?;
+    let quiet = rms()?;
+
+    assert_eq!(peaks, [(100_000, 400_000), (610_000, 900_000)]);
+    assert_eq!(quiet, [(100_000, 900_000)]);
+    assert_eq!(bytes.len(), 80 + 200);
+    for offset in [0, 4, 8, 12, 16, 20, 24, 32, 40, 48, 56, 64, 72] {
+        let mut corrupt = bytes.clone();
+        corrupt[offset] ^= 0x80;
+        std::fs::write(&sidecar, corrupt)?;
+
+        assert!(
+            audio
+                .cache
+                .cached_rms(&asset, Some(dir.path()), 0)?
+                .is_none()
+        );
+    }
+    std::fs::write(&sidecar, &bytes[..90])?;
+
+    assert_eq!(rms()?, quiet);
+    assert_eq!(std::fs::read(&sidecar)?, bytes);
     Ok(())
 }

@@ -585,6 +585,7 @@ impl TenTrackFixture {
                     desired_level: 0,
                 },
                 Arc::new(PeaksLevel {
+                    rms: Default::default(),
                     asset_fingerprint: AssetFingerprint(42),
                     header: PeaksHeader {
                         version: 1,
@@ -818,6 +819,7 @@ fn stale_peak_session_generation_and_fingerprint_results_are_discarded()
         desired_level: 0,
     };
     let level = PeaksLevel {
+        rms: Default::default(),
         asset_fingerprint: fingerprint,
         header: PeaksHeader {
             version: 1,

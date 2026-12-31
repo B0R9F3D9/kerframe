@@ -197,6 +197,13 @@ pub struct PeaksLevel {
     pub header: PeaksHeader,
     pub level: u16,
     pub blocks: Vec<PeakBlock>,
+    pub rms: super::rms::RmsEnvelope,
+}
+
+impl PeaksLevel {
+    pub fn payload_bytes(&self) -> usize {
+        self.blocks.len() * size_of::<PeakBlock>() + self.rms.codes.len()
+    }
 }
 
 /// Request for one background `.peaks` mipmap level generation/load.
@@ -308,9 +315,33 @@ pub fn select_peaks_level_for_viewport(base_count: u32, viewport_width_px: u32) 
 #[derive(Debug, Clone)]
 pub(crate) struct ComputedPeaksData {
     pub peaks: AudioPeaks,
+    pub rms: Vec<u8>,
     pub channels: u16,
     pub sample_rate: u32,
     pub total_samples: u64,
+}
+
+impl ComputedPeaksData {
+    pub(super) fn save_rms(
+        &self,
+        cache_path: &Path,
+        path: &Path,
+        fingerprint: &SourceFingerprint,
+        stream: u32,
+    ) -> Result<(), MediaError> {
+        super::rms::Source {
+            path,
+            fingerprint,
+            stream,
+            rate: self.sample_rate,
+            channels: u32::from(self.channels),
+        }
+        .save(
+            &cache_path.with_extension("rms"),
+            self.total_samples,
+            &self.rms,
+        )
+    }
 }
 
 /// Computes waveform peaks for `stream_index` (real `ffprobe` index) with `step_ms` resolution.
@@ -354,6 +385,7 @@ pub(crate) fn compute_peaks_from_file_observed(
 ) -> Result<ComputedPeaksData, MediaError> {
     validate_step_ms(step_ms)?;
     let mut peaks: Vec<AudioPeak> = Vec::new();
+    let mut rms = super::rms::Accumulator::default();
     let mut sample_rate = 0u32;
     let mut channels = 0u32;
     let mut block_min = f32::INFINITY;
@@ -377,6 +409,7 @@ pub(crate) fn compute_peaks_from_file_observed(
             )));
         }
         observe(frame)?;
+        rms.push(sample_rate, frame.frame_count(), || frame.planes());
         let frame_count = frame.frame_count();
         let mut offset = 0;
         while offset < frame_count {
@@ -437,6 +470,7 @@ pub(crate) fn compute_peaks_from_file_observed(
     };
     Ok(ComputedPeaksData {
         peaks,
+        rms: rms.finish(),
         channels: u16::try_from(channels).unwrap_or(u16::MAX),
         sample_rate,
         total_samples: total_frames,
@@ -984,6 +1018,11 @@ fn load_or_compute_peaks_with_cache_dir(
     }
 
     let mut computed = compute_peaks_from_file(asset, source_path, stream_index, step_ms)?;
+    if let (Some(path), Some(identity)) = (cache_path.as_deref(), fingerprint.as_ref())
+        && let Err(error) = computed.save_rms(path, source_path, identity, stream_index)
+    {
+        tracing::warn!(%error, "failed to cache RMS envelope");
+    }
     if let Some(cache_path) = cache_path.as_ref()
         && let Err(err) = write_binary_peaks_file(
             cache_path,
@@ -1094,16 +1133,27 @@ fn cached_level_index(header: &PeaksHeader, desired_level: u16) -> u16 {
 fn read_cached_peaks_level(
     lookup: &PeaksCacheLookup<'_>,
     asset_fingerprint: AssetFingerprint,
+    source: &Path,
+    stream: u32,
 ) -> Option<PeaksLevel> {
     let cache_path = lookup.cache_path;
     let (mut file, header) = open_peaks_cache_for_step(cache_path, lookup.step_ms)?;
     if !cached_level_metadata_matches(&header, lookup) {
         return None;
     }
+    let rms = super::rms::Source {
+        path: source,
+        fingerprint: lookup.fingerprint,
+        stream,
+        rate: header.sample_rate,
+        channels: u32::from(header.channels),
+    }
+    .load(&cache_path.with_extension("rms"))?;
     let level = cached_level_index(&header, lookup.desired_level);
     match read_peaks_level_blocks_from_file(&mut file, &header, cache_path, level, 0..u32::MAX) {
         Ok(blocks) => Some(PeaksLevel {
             asset_fingerprint,
+            rms,
             header,
             level,
             blocks,
@@ -1145,6 +1195,8 @@ fn load_or_compute_peaks_level_with_cache_dir(
                 desired_level,
             },
             fingerprint_id,
+            &source_path,
+            stream_index,
         )
     {
         return Ok(level);
@@ -1157,6 +1209,15 @@ fn load_or_compute_peaks_level_with_cache_dir(
             }
             Ok(())
         })?;
+    if let Some(path) = cache_path.as_deref()
+        && let Err(error) = computed.save_rms(path, &source_path, &fingerprint, stream_index)
+    {
+        tracing::warn!(%error, "failed to cache RMS envelope");
+    }
+    let rms = super::rms::RmsEnvelope {
+        duration_us: computed.peaks.duration_us,
+        codes: computed.rms,
+    };
     let levels = quantize_and_build_pyramid(&computed.peaks.peaks);
     let count = u32::try_from(computed.peaks.peaks.len())
         .map_err(|_| MediaError::InvalidData("peaks block count exceeds u32".to_owned()))?;
@@ -1192,21 +1253,16 @@ fn load_or_compute_peaks_level_with_cache_dir(
     {
         tracing::warn!(path = %cache_path.display(), error = %err, "failed to write peaks cache; using in-memory level");
     }
-    if levels.is_empty() {
-        return Ok(PeaksLevel {
-            asset_fingerprint: fingerprint_id,
-            header,
-            level: 0,
-            blocks: Vec::new(),
-        });
-    }
     let level = usize::from(desired_level).min(levels.len().saturating_sub(1));
-    let blocks = levels[level]
-        .iter()
+    let blocks = levels
+        .get(level)
+        .into_iter()
+        .flatten()
         .map(|&(min, max)| PeakBlock::new(min, max))
         .collect();
     Ok(PeaksLevel {
         asset_fingerprint: fingerprint_id,
+        rms,
         header,
         level: u16::try_from(level).unwrap_or(u16::MAX),
         blocks,

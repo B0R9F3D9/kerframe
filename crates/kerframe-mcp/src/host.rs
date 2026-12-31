@@ -28,6 +28,9 @@ pub struct PeaksRequest {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SilenceRequest {
+    /// Peak amplitude by default, or channel-averaged RMS in 5 ms intervals.
+    #[serde(default)]
+    pub mode: kerframe_core::frames::SilenceMode,
     pub asset_id: AssetId,
     pub stream_index: Option<u32>,
     /// Defaults to -40 dBFS.

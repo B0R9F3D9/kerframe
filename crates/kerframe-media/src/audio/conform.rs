@@ -399,6 +399,36 @@ impl AudioConformCache {
             .join(format!("{hash:016x}-s{stream}.conform"))
     }
 
+    pub fn cached_rms(
+        &self,
+        asset: &Asset,
+        project_dir: Option<&Path>,
+        stream: u32,
+    ) -> Result<Option<super::rms::RmsEnvelope>, MediaError> {
+        let path = source_path(asset, project_dir)?;
+        let Some(info) = asset
+            .metadata
+            .audio_streams
+            .iter()
+            .find(|s| s.stream_index == stream)
+        else {
+            return Ok(None);
+        };
+        let fingerprint =
+            fingerprint_file(&path).ok_or_else(|| invalid("cannot fingerprint audio source"))?;
+        let target = peaks_cache_path_in_cache_dir(&self.root.join("peaks"), &path, stream)
+            .with_extension("rms");
+        let source = super::rms::Source {
+            path: &path,
+            fingerprint: &fingerprint,
+            stream,
+            rate: info.sample_rate,
+            channels: info.channels,
+        };
+
+        Ok(source.load(&target))
+    }
+
     pub fn cached_peaks(
         &self,
         asset: &Asset,
@@ -559,7 +589,7 @@ pub fn prepare_audio(
             Some(file) => file.is_complete()?,
             None => false,
         };
-    if long || complete {
+    if (long || complete) && cache.cached_rms(asset, project_dir, stream)?.is_some() {
         let peaks = load_or_compute_peaks_in_cache_dir(
             asset,
             project_dir,
@@ -580,7 +610,7 @@ pub fn prepare_audio(
     let peaks = compute_peaks_from_file_observed(asset, &source, stream, peak_step_ms, |frame| {
         // The playback mixer handles >2 channel sources through the native
         // decoder fold-down; a multichannel Conform file would never be read.
-        if frame.channels == 0 || frame.channels > 2 {
+        if long || complete || frame.channels == 0 || frame.channels > 2 {
             return Ok(());
         }
         if pending.is_none() {
@@ -598,7 +628,7 @@ pub fn prepare_audio(
         }
         Ok(())
     })?;
-    let mut saved = None;
+    let mut saved = complete.then(|| conform_path.clone());
     if let Some(pending) = pending {
         let target = conform_path.as_path();
         let source_ref = source.as_path();
@@ -624,6 +654,7 @@ pub fn prepare_audio(
     }
     ensure_fingerprint(&source, key)?;
     let peak_path = peaks_cache_path_in_cache_dir(&peak_dir, &source, stream);
+    peaks.save_rms(&peak_path, &source, &identity, stream)?;
     write_binary_peaks_file(
         &peak_path,
         &peaks.peaks,

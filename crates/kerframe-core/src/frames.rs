@@ -778,6 +778,17 @@ pub struct CachePurgeReport {
     pub deferred_entries: u64,
 }
 
+/// Measurement used to detect quiet intervals in source audio.
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SilenceMode {
+    #[default]
+    Peak,
+    Rms,
+}
+
 /// Waveform peaks of an asset with a fixed `step_ms` resolution (`.peaks` cache DTO).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioPeaks {

@@ -1,4 +1,8 @@
-use kerframe_core::{Asset, TimeUs, frames::AudioPeaks};
+use kerframe_core::{
+    Asset, TimeUs,
+    frames::{AudioPeaks, SilenceMode},
+};
+use kerframe_media::audio::rms::INTERVAL_MS;
 use kerframe_media::{
     AudioConformCache, MediaError, select_peaks_level_for_span, spawn_audio_prepare,
 };
@@ -21,25 +25,15 @@ pub struct AudioAnalysis<'a> {
 }
 
 impl AudioAnalysis<'_> {
-    fn waveform(
-        &self,
-        stream: Option<u32>,
-        select: impl Fn(TimeUs) -> (u16, std::ops::Range<TimeUs>),
-    ) -> Result<AudioPeaks, AnalysisError> {
+    fn resolve_stream(&self, stream: Option<u32>) -> Result<u32, AnalysisError> {
         let metadata = &self.asset.metadata;
-        let stream = stream
+        stream
             .or_else(|| metadata.audio_streams.first().map(|s| s.stream_index))
             .filter(|&s| metadata.has_audio_stream(s))
-            .ok_or(AnalysisError::Invalid("audio stream not found"))?;
-        let read = || {
-            self.cache
-                .cached_peaks(self.asset, self.project_dir, stream, PEAK_STEP_MS, &select)
-        };
+            .ok_or(AnalysisError::Invalid("audio stream not found"))
+    }
 
-        if let Some(peaks) = read()? {
-            return Ok(peaks);
-        }
-
+    fn prepare(&self, stream: u32) -> Result<(), AnalysisError> {
         spawn_audio_prepare(
             self.cache.clone(),
             self.asset.clone(),
@@ -50,6 +44,25 @@ impl AudioAnalysis<'_> {
         .recv()
         .map_err(|_| MediaError::Other("audio preparation stopped".into()))??;
 
+        Ok(())
+    }
+
+    fn waveform(
+        &self,
+        stream: Option<u32>,
+        select: impl Fn(TimeUs) -> (u16, std::ops::Range<TimeUs>),
+    ) -> Result<AudioPeaks, AnalysisError> {
+        let stream = self.resolve_stream(stream)?;
+        let read = || {
+            self.cache
+                .cached_peaks(self.asset, self.project_dir, stream, PEAK_STEP_MS, &select)
+        };
+
+        if let Some(peaks) = read()? {
+            return Ok(peaks);
+        }
+
+        self.prepare(stream)?;
         read()?.ok_or_else(|| MediaError::Other("prepared waveform unavailable".into()).into())
     }
 
@@ -93,6 +106,23 @@ impl AudioAnalysis<'_> {
         min_duration_ms: Option<u32>,
         padding_ms: Option<u32>,
     ) -> Result<Vec<(TimeUs, TimeUs)>, AnalysisError> {
+        self.detect_silences_with_mode(
+            SilenceMode::Peak,
+            stream,
+            threshold_db,
+            min_duration_ms,
+            padding_ms,
+        )
+    }
+
+    pub fn detect_silences_with_mode(
+        &self,
+        mode: SilenceMode,
+        stream: Option<u32>,
+        threshold_db: Option<f32>,
+        min_duration_ms: Option<u32>,
+        padding_ms: Option<u32>,
+    ) -> Result<Vec<(TimeUs, TimeUs)>, AnalysisError> {
         let db = threshold_db.unwrap_or(-40.0);
         if !db.is_finite() || db > 0.0 {
             return Err(AnalysisError::Invalid(
@@ -100,11 +130,30 @@ impl AudioAnalysis<'_> {
             ));
         }
 
-        let peaks = self.waveform(stream, |duration| (0, 0..duration))?;
-        let threshold = 10.0_f32.powf(db / 20.);
         let min_us = i64::from(min_duration_ms.unwrap_or(300)) * 1000;
         let padding = i64::from(padding_ms.unwrap_or(100)) * 1000;
+        if mode == SilenceMode::Rms {
+            let stream = self.resolve_stream(stream)?;
+            let read = || self.cache.cached_rms(self.asset, self.project_dir, stream);
+            let rms = match read()? {
+                Some(rms) => rms,
+                None => {
+                    self.prepare(stream)?;
+                    read()?.ok_or_else(|| MediaError::Other("prepared RMS unavailable".into()))?
+                }
+            };
 
+            return Ok(intervals(
+                rms.below(db),
+                INTERVAL_MS,
+                rms.duration_us,
+                min_us,
+                padding,
+            ));
+        }
+
+        let peaks = self.waveform(stream, |duration| (0, 0..duration))?;
+        let threshold = 10.0_f32.powf(db / 20.);
         Ok(quiet_intervals(&peaks, threshold, min_us, padding))
     }
 }
@@ -115,16 +164,26 @@ fn quiet_intervals(
     min_us: TimeUs,
     padding: TimeUs,
 ) -> Vec<(TimeUs, TimeUs)> {
+    let quiet = peaks
+        .peaks
+        .iter()
+        .map(|p| p.min.abs().max(p.max.abs()) < threshold);
+    intervals(quiet, peaks.step_ms, peaks.duration_us, min_us, padding)
+}
+
+fn intervals(
+    quiet: impl Iterator<Item = bool>,
+    step_ms: u32,
+    duration_us: TimeUs,
+    min_us: TimeUs,
+    padding: TimeUs,
+) -> Vec<(TimeUs, TimeUs)> {
     let mut result = Vec::new();
     let mut pending = None;
-    let step = i64::from(peaks.step_ms) * 1000;
-    for index in 0..=peaks.peaks.len() {
-        let time = (index as i64 * step).min(peaks.duration_us);
-        if peaks
-            .peaks
-            .get(index)
-            .is_some_and(|p| p.min.abs().max(p.max.abs()) < threshold)
-        {
+    let step = i64::from(step_ms) * 1000;
+    for (index, silent) in quiet.chain([false]).enumerate() {
+        let time = (index as i64 * step).min(duration_us);
+        if silent {
             pending.get_or_insert(time);
         } else if let Some(start) = pending.take()
             && time - start >= min_us

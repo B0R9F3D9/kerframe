@@ -85,6 +85,12 @@ impl TimelineMediaState {
             ruler_height_bits: viewport.ruler_height.to_bits(),
             ui_scale_bits: tokens.ui_scale.to_bits(),
             border_width_bits: tokens.metrics.border_width.to_bits(),
+            warning_rgba: [
+                tokens.ui.warning.r,
+                tokens.ui.warning.g,
+                tokens.ui.warning.b,
+                tokens.ui.warning.a,
+            ],
             waveform_rgba: [
                 tokens.nle.waveform_fill.r,
                 tokens.nle.waveform_fill.g,
@@ -108,14 +114,8 @@ impl TimelineMediaState {
             tokens.ui_scale,
             tokens.metrics.border_width,
         );
-        let waveform_color = tokens.nle.waveform_fill.to_iced();
-        let bars = self.build_peak_bars(
-            &visible,
-            viewport,
-            canvas_width,
-            canvas_height,
-            waveform_color,
-        );
+
+        let bars = self.build_peak_bars(&visible, viewport, canvas_width, canvas_height, tokens);
         let filmstrip_instances = if show_thumbnails {
             self.build_filmstrip_instances(
                 &visible,
@@ -151,8 +151,9 @@ impl TimelineMediaState {
         viewport: &TimelineViewport,
         canvas_width: f32,
         canvas_height: f32,
-        waveform_color: iced::Color,
+        tokens: &ThemeTokens,
     ) -> Vec<PeakInstance> {
+        let waveform_color = tokens.nle.waveform_fill.to_iced();
         let mut bars = Vec::new();
         for item in visible {
             let Some(asset_id) = item.clip.asset_id() else {
@@ -164,10 +165,7 @@ impl TimelineMediaState {
             let Some(asset_state) = self.states.get(asset_id) else {
                 continue;
             };
-            if asset_state.fingerprint.is_none() {
-                continue;
-            }
-            if item.track_kind != TrackKind::Audio {
+            if asset_state.fingerprint.is_none() || item.track_kind != TrackKind::Audio {
                 continue;
             }
             if bars.len() >= MAX_TOTAL_PEAK_BARS {
@@ -219,6 +217,40 @@ impl TimelineMediaState {
             );
             let remaining = MAX_TOTAL_PEAK_BARS.saturating_sub(bars.len());
             bars.extend(clip_bars.into_iter().take(remaining));
+
+            if !item.clip.enabled || source_end <= source_start {
+                continue;
+            }
+            let rect = item.content_rect;
+            let width = (tokens.metrics.border_width * tokens.ui_scale).min(rect.width);
+            for (visible_edge, local, x) in [
+                (
+                    item.clip_visible_start_us == item.clip.timeline_start,
+                    0,
+                    rect.x,
+                ),
+                (
+                    item.clip_visible_end_us == item.clip.timeline_end(),
+                    item.clip.duration,
+                    rect.x + rect.width - width,
+                ),
+            ] {
+                if visible_edge
+                    && bars.len() < MAX_TOTAL_PEAK_BARS
+                    && item
+                        .clip
+                        .source_time_at(local)
+                        .is_some_and(|t| level.rms.crosses_cut(t))
+                {
+                    bars.push(PeakInstance::new(
+                        x / canvas_width * 2.0 - 1.0,
+                        1.0 - rect.y / canvas_height * 2.0,
+                        (x + width) / canvas_width * 2.0 - 1.0,
+                        1.0 - (rect.y + rect.height) / canvas_height * 2.0,
+                        tokens.ui.warning.to_iced(),
+                    ));
+                }
+            }
         }
         bars
     }

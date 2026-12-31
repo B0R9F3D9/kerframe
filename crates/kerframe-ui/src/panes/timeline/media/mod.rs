@@ -187,6 +187,7 @@ struct GpuFrameKey {
     ui_scale_bits: u32,
     border_width_bits: u32,
     waveform_rgba: [u8; 4],
+    warning_rgba: [u8; 4],
     waveform_style: WaveformStyle,
     media_generation: u64,
 }

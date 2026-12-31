@@ -209,7 +209,8 @@ impl McpHost for GuiMcpHost {
         request: SilenceRequest,
     ) -> Result<Vec<(TimeUs, TimeUs)>, McpError> {
         self.analyze(request.asset_id, move |audio| {
-            audio.detect_silences(
+            audio.detect_silences_with_mode(
+                request.mode,
                 request.stream_index,
                 request.threshold_db,
                 request.min_duration_ms,

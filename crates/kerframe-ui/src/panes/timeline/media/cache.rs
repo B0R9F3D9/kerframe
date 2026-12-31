@@ -47,7 +47,7 @@ impl TimelineMediaState {
         if let Some(asset_state) = self.states.get_mut(asset_id) {
             let mut removed_bytes = 0usize;
             for level in asset_state.peaks.values() {
-                removed_bytes = removed_bytes.saturating_add(level.blocks.len() * 4);
+                removed_bytes = removed_bytes.saturating_add(level.payload_bytes());
             }
             asset_state.peaks.clear();
             asset_state.peaks_failed.clear();
@@ -175,7 +175,7 @@ impl TimelineMediaState {
                     return;
                 }
                 let level_fingerprint = level.asset_fingerprint;
-                let bytes = level.blocks.len() * 4;
+                let bytes = level.payload_bytes();
                 let previous_bytes = {
                     let Some(asset_state) = self.states.get_mut(&pending.asset_id) else {
                         return;
@@ -187,7 +187,7 @@ impl TimelineMediaState {
                     asset_state
                         .peaks
                         .insert(pending.key, Arc::new(level))
-                        .map(|old| old.blocks.len() * 4)
+                        .map(|old| old.payload_bytes())
                 };
                 self.peaks_bytes = self
                     .peaks_bytes
@@ -216,7 +216,7 @@ impl TimelineMediaState {
                     if let Some(old_state) = self.states.get_mut(&old_asset)
                         && let Some(level) = old_state.peaks.remove(&old_key)
                     {
-                        removed = level.blocks.len() * 4;
+                        removed = level.payload_bytes();
                     }
                     self.peaks_bytes = self.peaks_bytes.saturating_sub(removed);
                 }
