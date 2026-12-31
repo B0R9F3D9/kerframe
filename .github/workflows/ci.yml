@@ -52,6 +52,8 @@ jobs:
               - '.github/**'
               - '*.toml'
               - 'Cargo.lock'
+              - 'LICENSE'
+              - 'NOTICE-MIT'
               - 'Makefile'
               - 'release-please-config.json'
               - '.release-please-manifest.json'
@@ -60,6 +62,9 @@ jobs:
               - '!.github/workflows/advisories.yml'
               - '!scripts/lucide-font.py'
             package:
+              - 'scripts/check-ffmpeg.sh'
+              - 'scripts/ci/media-sources.tsv'
+              - 'scripts/ci/sources.sh'
               - 'scripts/ci/bundle.sh'
               - 'scripts/ci/notices.sh'
               - 'scripts/ci/licenses.hbs'
@@ -77,6 +82,8 @@ jobs:
               - 'about.toml'
               - 'assets/fonts/**'
               - 'vendor/**/LICENSE'
+              - 'LICENSE'
+              - 'NOTICE-MIT'
               - 'Makefile'
 
   static-checks:
@@ -293,13 +300,13 @@ jobs:
             (.changes.outputs.code | . == "true" or . == "false") and
             (.changes.outputs.package | . == "true" or . == "false") and
             (if .changes.outputs.code == "true" then
-               .static-checks.result == "success" and
+               .["static-checks"].result == "success" and
                .workspace.result == "success" and
                .msrv.result == "success" and
                (if ($event == "pull_request" and .changes.outputs.package != "true")
                 then .dist.result == "skipped"
                 else .dist.result == "success" end)
              else
-               all((.static-checks, .workspace, .msrv, .dist); .result == "skipped")
+               all((.["static-checks"], .workspace, .msrv, .dist); .result == "skipped")
              end)
           ' <<< "$JOBS"

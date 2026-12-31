@@ -113,7 +113,7 @@ Record the current transfer costs first. Establish color and frame selection ref
 
 - [ ] **3.13a.** Extend `kerframe bench` and export reports with structured transfer accounting per `CORE_SCHEMA.md` 3.7 and `MEDIA_AND_RENDER.md` 2.4/4: per-range backend/input_route/output_route/fallback, transfer byte counters, separate slot-wait/map/encode timings, unknown versus measured zero, and logical versus physical traffic.
 - [ ] **3.13b.** Distinguish BT.2020 NCL and CL at probe and frame conversion, including legacy metadata, implement NCL coefficients and explicit unsupported CL, and add Naga reflection ABI checks per `CORE_SCHEMA.md` 2.4, `MEDIA_AND_RENDER.md` 2.2/2.4 and `AGENTS.md`. Cover saturated full/limited-range P010 inputs against the independent CPU reference and failing same-size `f32`/`u32` and missing-binding fixtures.
-- [ ] **3.13c.** Share pre-encoded decoder-only timing fixtures between `kerframe-media` and `kerframe-session` tests per `ARCHITECTURE.md` 5.2 and `MEDIA_AND_RENDER.md` 2.4. Cover H.264/HEVC B-frames with `elst` pre-roll, `negative_cts_offsets`, 30 → 15 fps VFR, audio tail past video, flash/click pairs, mirrored zero-rotation input and equivalent subpixel crops.
+- [ ] **3.13c.** Prepare samples offline with `scripts/generate-timing-fixtures.sh` and share pre-encoded decoder-only timing fixtures between `kerframe-media` and `kerframe-session` tests per `ARCHITECTURE.md` 5.2 and `MEDIA_AND_RENDER.md` 2.4. Cover H.264/HEVC B-frames with `elst` pre-roll, `negative_cts_offsets`, 30 → 15 fps VFR, audio tail past video, flash/click pairs, mirrored zero-rotation input and equivalent subpixel crops.
 
 ### DoD
 
@@ -139,7 +139,8 @@ Record the current transfer costs first. Establish color and frame selection ref
 - [ ] **4.8.** Transitions `Cross-dissolve`/`Dip to Black`/`Slide/Wipe`, handle validation, `overlap_before_start + overlap_after_end <= clip.duration`, `ProjectEngine` cascade, audio crossfade — `CORE_SCHEMA.md` 3.4.
 - [ ] **4.9.** Adjustment Layers: `ClipContent::Adjustment` applies effects/color grading to underlying tracks, commands and Undo; compound clip rendering — v1.1.
 - [ ] **4.10.** `TimeRemap` limited to `Constant { speed, reverse } | FreezeFrame { source_time_us }` and pitch-preserved stretch (`Constant` 0.125–8× without reverse) — `MEDIA_AND_RENDER.md` 3, `CORE_SCHEMA.md` 3.5.
-  - [ ] Bypass tempo/stretch at forward 1× and implement the pre-FX retime preview cache per `MEDIA_AND_RENDER.md` 1.4 and `ARCHITECTURE.md` 5.2, including 1.5×/2× 4K benchmarks, encoder order, alpha bypass, composite key and originals for exact stills/MCP/export.
+  - [ ] Add Rubber Band R3 in `kerframe-audio` for high-quality pitch-preserving stretch. Compare music and speech offline, test latency compensation and keep processing outside the audio callback.
+  - [ ] Bypass tempo/stretch at forward 1× and implement the pre-FX retime preview cache per `MEDIA_AND_RENDER.md` 1.4 and `ARCHITECTURE.md` 5.2, including 1.5×/2× 4K benchmarks, `PreviewEncoding::Retime` fallback, alpha bypass, composite key and originals for exact stills/MCP/export.
 - [ ] **4.11.** `.srt`/`.ass`/JSON import and subtitle/text rendering: `cosmic-text` + `tiny-skia` into a bounded GPU glyph/word atlas with `raster_scale` bucketing, WGSL-driven `active_word`/color/transform animation without per-frame CPU uploads, tight-bbox fallback for complex ASS cues, title fonts — `CORE_SCHEMA.md` 3.5, `MEDIA_AND_RENDER.md` 2.2.
 - [ ] **4.12.** Background All-Intra proxies per `auto_proxy_policy` and Fast Lossless remux via `rsmpeg` with progress/cancel, bound to `AssetId`/fingerprint — `MEDIA_AND_RENDER.md` 1.4.
   - [ ] Follow proxy acceptance and per-volume disk reservation rules in `MEDIA_AND_RENDER.md` 1.4/5.3, including stale-result rejection, feasibility before eviction and in-memory LRU without `mtime` changes. Keep the accelerated playback cache in 4.10 separate from All-Intra editing proxies.
@@ -189,7 +190,7 @@ Record the current transfer costs first. Establish color and frame selection ref
   - [ ] Implement the pure session `VramBudget` planner and lease runtime per `MEDIA_AND_RENDER.md` 2.3: data-only time/adapter inputs, admission and unsettled-evidence rules, per-pass grants, reconciliation, stale-reading handling and UMA accounting; add `FakeClock`/`FakeVram` boundary tests from `MEDIA_AND_RENDER.md` 2.4.
   - [ ] Implement export priority, preview HW-session release, cooperative yield order/cooldown/cancellation, and degrade/defer behavior per `MEDIA_AND_RENDER.md` 2.3.
   - [ ] Implement worker containment and unconfirmed-cleanup accounting per `ARCHITECTURE.md` 5.1 and `MEDIA_AND_RENDER.md` 2.3.
-- [ ] **6.8.** CI/CD: release builds/bundles for Windows/Linux/macOS, `kerframe-render` runs on DX12/Vulkan/Metal, up-to-date `README.md` and theme documentation, `THIRD_PARTY_LICENSES`.
+- [ ] **6.8.** CI/CD: release builds/bundles for Windows/Linux/macOS, `kerframe-render` runs on DX12/Vulkan/Metal, up-to-date `README.md` and theme documentation, GPL notices and matching source archives per `ARCHITECTURE.md` 5.2.
 
 ### DoD (v1.0)
 
@@ -198,7 +199,7 @@ Record the current transfer costs first. Establish color and frame selection ref
 - [ ] L1/L2/L3 honor budgets and quotas; on UMA L1+L2 are a single pool; paced background warm-up does not compete with UI/playback/scrub/export; `ExportConfig.use_render_cache = false` by default; Audio Conform/Proxies/Thumbnails quotas are separate; Audio Conform is reused between preview and export.
 - [ ] Repeat the 4.1 ownership, dynamic output-ring (`b_frames + lookahead`), and transfer tests on each supported backend, and verify Export Cut Pre-Roll eliminates Long-GOP cut stalls without exceeding `HwDecodeLease`/`VramBudget`. With `FakeClock` and `FakeVram`, test 4999/5000 ms yield and 19999/20000 ms commitment boundaries, stale readings, simultaneous grants, cancellation and UMA accounting. Two jobs cannot claim the same bytes.
 - [ ] Exercise worker failure, cancellation during launch and parent exit with a descendant still running. Verify tree cleanup, timeout reporting and lease recovery.
-- [ ] CI/CD builds and tests all platforms (including DX12/Vulkan software adapters and Metal); release bundle — MIT + LGPL FFmpeg (shared, without `libx264`/`libx265`) with `THIRD_PARTY_LICENSES`; all gates and golden-frame tests are green.
+- [ ] CI/CD builds and tests all platforms (including DX12/Vulkan software adapters and Metal); release checks verify the GPL build and source distribution in `ARCHITECTURE.md` 5.2 and real 8/10-bit CPU encoding; all gates and golden-frame tests are green.
 
 ## v1.1 / Post-v1.0
 
@@ -210,6 +211,8 @@ v1.1 includes functional tasks without a bench condition and performance tasks t
 - [ ] **4.17.** SpeedCurve: execution of `TimeRemap::SpeedCurve { curve, reverse }` — piecewise-linear speed, strictly increasing nodes, quadratic integral and inverse via `sqrt`, `O(log K)`, node insertion on `SplitClip`, `TrimClip` rules — `CORE_SCHEMA.md` 3.5, 4.1.
 - [ ] **4.18.** Smart Cut: contract and acceptance criteria — `MEDIA_AND_RENDER.md` §7.
 - [ ] **4.19.** Advanced Color & FX: `RGB/Luma Curves`, `HSL Secondary`, `Film Grain / Noise`, `Glow / Bloom`, `Directional/Radial Blur`, `Outline/Stroke`, `Camera Shake`, animated title templates, `Split-Screen Before/After`; effect contracts, AABB padding, golden-frame equivalence and determinism are fixed in the profile documents before implementation — `MEDIA_AND_RENDER.md` 2.2, `DESIGN_SYSTEM.md` 2.2, `CORE_SCHEMA.md` 3.5/3.8.
+  - [ ] Stabilization with libvidstab. Analyze motion in the background, apply the smoothed trajectory and auto-zoom in the shared GPU compositor, then compare preview and export frames.
+  - [ ] Voice Isolate audio effect. Evaluate RNNoise and DeepFilterNet for speech quality, latency, CPU load and model distribution rights.
 - [ ] **4.20.** Advanced editing tools: `Roll / Slip / Slide`, `Timeline Minimap`, `Audio Track Mixer`, `Export Queue`, `Consolidate / Collect`, `Workspace Presets`, clip color labels, GUI launch of `kerframe bench` — `DESIGN_SYSTEM.md` 2.1/4, `CORE_SCHEMA.md` 3.5/4.1, `MEDIA_AND_RENDER.md` 2.1/3.
 - [ ] **4.20a.** Optional strict export mastering and post-publication QA for the Export Queue per `MEDIA_AND_RENDER.md` §7 and DTOs in `CORE_SCHEMA.md` 3.7–3.8: bounded audio-only retry with unchanged video remux, remeasurement and structural revalidation, then cancellable background `FileQA` honoring authored fades, gaps and silence.
 - [ ] **4.20b.** Automatic audio sync for multicam and external microphones per `MEDIA_AND_RENDER.md` §7 and `CORE_SCHEMA.md` 3.8: streaming two-stage analysis through media/audio/session, UI display, and separate revalidated application through `sync_audio_clips` (`MCP_SPEC.md` 2.2) with drift correction independent of offset.
@@ -228,6 +231,12 @@ v1.1 includes functional tasks without a bench condition and performance tasks t
 - [ ] Audio sync (4.20b) recovers known positive and negative delays and synthetic clock drift. Silence, periodic ambiguity, insufficient overlap, stale results and cancellation leave the timeline unchanged. Missing drift evidence yields `None`. UI and MCP apply the same offset in one undoable transaction. Peak PCM storage stays bounded as recording length grows.
 - [ ] Parallel Segment Export (6.9) passes `AV_EF_EXPLODE`, exact CFR frame counts, ±2-frame seam parity at every segment boundary, and continuous audio muxing, with measurable wall-clock speedup on multi-engine hardware and deterministic fallback to single-stream export on single-engine GPUs or 2-pass VBR.
 - [ ] Each performance task (4.21, 6.9, 6.10) is enabled only based on `kerframe bench` numbers on target hardware (1080p/4K, p50/p95/p99 per stage); the v1.0 path (rasterization + 1-layer fast path, mastering without Render Cache, All-Intra proxies) remains the reference and does not regress; golden-frame tests confirm tile-fused and raster path equivalence.
+
+## v1.2+
+
+- [ ] Evaluate local `whisper.cpp` transcription, word search and MCP edits for pauses and filler words.
+- [ ] Add CLAP audio plugin hosting with isolated scanning and project state recall.
+- [ ] For interlaced sources, test `bwdif` and `yadif` at input with field order and timestamp coverage.
 
 ## Related documents
 

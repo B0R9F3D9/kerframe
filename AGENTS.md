@@ -50,7 +50,7 @@ Dependencies point from upper levels to lower ones. `make check-dag` forbids `#[
 ## Non-Goals (Never Implement)
 
 - Screen, webcam or system audio capture.
-- Built-in ML/ASR/OCR/TTS — only import of `.srt`/`.ass`/JSON.
+- Built-in OCR/TTS. Speech recognition and voice isolation are scoped by `docs/ROADMAP.md`.
 - Built-in 3D engine — renders from Blender are imported as video with alpha or PNG sequences.
 - Multi-project in one window: 1 process = 1 project.
 
@@ -70,7 +70,7 @@ Dependencies point from upper levels to lower ones. `make check-dag` forbids `#[
 ## Hygiene (Docs & Code)
 
 - Direct `naga` dependencies in `kerframe-render` are test-only (`dev-dependencies`). Match the major.minor of Naga resolved by `wgpu` and keep exactly one Naga version in `Cargo.lock`; `deny.toml` and workspace checks keep the graph unified.
-- Use pre-encoded H.264/HEVC B-frame, VFR and edit-list fixtures from `crates/kerframe-media/tests/fixtures/` (`ARCHITECTURE.md` 5.2). Tests decode them with LGPL FFmpeg and never generate fixtures at runtime or require `libx264`/`libx265`.
+- Timing regression tests use pre-encoded fixtures per `ARCHITECTURE.md` 5.2. Run `scripts/generate-timing-fixtures.sh` manually when preparing samples. Encoder tests exercise the linked GPL codecs.
 - Track cache recency in memory and leave file `mtime` unchanged; mutating cache timestamps for LRU is forbidden.
 
 - Specs and code comments record only the current target contract; conversation history ("moved from Phase X", "instead of the old Y", "previously it was Z", "to avoid writing it twice", "equivalent to X") is forbidden.
@@ -107,4 +107,4 @@ make gate
 
 It covers `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `make check-dag` for the workspace and UI modules, `deslop-please`, `cargo deny check` and `cargo machete`.
 
-**License:** the project and documentation are MIT (`LICENSE`). Official releases use an LGPL build of FFmpeg (shared libs, without `libx264`/`libx265`); a GPLv3 build of FFmpeg is allowed only locally.
+**License:** Kerframe and its documentation use `GPL-3.0-or-later` (`LICENSE`). Follow `docs/ARCHITECTURE.md` 5.2 for FFmpeg, third-party notices and release sources. Never enable FFmpeg nonfree components.

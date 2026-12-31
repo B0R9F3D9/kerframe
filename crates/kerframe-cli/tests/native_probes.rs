@@ -167,9 +167,9 @@ fn codec_workers_have_typed_results_without_diagnostics_or_external_executables(
 }
 
 #[test]
-fn lgpl_software_candidates_return_typed_results() -> TestResult {
+fn gpl_software_candidates_encode_and_report_profiles() -> TestResult {
     let root = tempfile::tempdir()?;
-    for candidate in ["libopenh264", "libsvtav1"] {
+    for candidate in ["libx264", "libx265", "libsvtav1"] {
         let output = worker(root.path())
             .args(["--internal-probe-encoders", "--candidate", candidate])
             .output()?;
@@ -177,7 +177,24 @@ fn lgpl_software_candidates_return_typed_results() -> TestResult {
         let encoders: Vec<EncoderInfo> = parse_worker_json(&output.stdout)?;
         assert_eq!(encoders.len(), 1);
         assert_eq!(encoders[0].id, candidate);
-        assert_eq!(encoders[0].available, encoders[0].reason.is_none());
+        let info = &encoders[0];
+        assert!(info.available, "{candidate}: {:?}", info.reason);
+        assert!(info.reason.is_none());
+        let caps = &info.capabilities;
+        assert!(
+            caps.supported_pixel_formats
+                .iter()
+                .any(|f| f.as_str() == "yuv420p10le")
+        );
+        if candidate != "libsvtav1" {
+            assert!(caps.supports_b_frames && caps.supports_aq && caps.supports_lookahead);
+            assert!(
+                caps.supported_pixel_formats
+                    .iter()
+                    .any(|f| f.as_str() == "yuv422p10le")
+            );
+            assert!(caps.supported_levels.iter().any(|level| level == "4.1"));
+        }
     }
     Ok(())
 }

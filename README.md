@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/B0R9F3D9/kerframe/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/B0R9F3D9/kerframe/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/B0R9F3D9/kerframe)](https://github.com/B0R9F3D9/kerframe/releases/latest)
-[![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
 
 Kerframe is a native video editor (NLE) written in Rust: editing, audio, and GPU export. It works both as a desktop application and as an MCP server for an AI agent operating on the same project.
 
@@ -44,20 +44,21 @@ The macOS release archive is ad-hoc signed. If macOS blocks the unpacked binary,
 
 ## Quick Start
 
-Requirements: Rust (Edition 2024, see [rust-toolchain.toml](rust-toolchain.toml)), FFmpeg 8.x shared libraries, and development headers. FFmpeg 9.x is not supported.
+Requirements: Rust (Edition 2024, see [rust-toolchain.toml](rust-toolchain.toml)), GPL FFmpeg 8.x shared libraries and development headers (see [build requirements](docs/ARCHITECTURE.md#52-rsmpeg-ffmpeg-and-licensing)). FFmpeg 9.x is not supported.
+
+- Linux x86_64 — run `./scripts/setup-ffmpeg-linux.sh` and `make check-ffmpeg`.
+- Windows x64 — run `.\scripts\setup-ffmpeg-win.ps1` in PowerShell. Use `-Force` to replace an existing installation. Restart the terminal.
+- macOS arm64 — run `bash scripts/ci/macos-ffmpeg.sh`, `export FFMPEG8_PREFIX="$HOME/ffmpeg8-gpl"` and `make check-ffmpeg`.
 
 ```bash
-# Linux: installs a local FFmpeg 8 into ~/.local/share/kerframe/ffmpeg8
-./scripts/setup-ffmpeg-linux.sh
-# macOS: brew install ffmpeg@8; Windows: .\scripts\setup-ffmpeg-win.ps1
-
 # Launch the GUI editor (or use: make editor-release)
 cargo run --release -p kerframe-cli -- editor
 
 # CLI tools
 cargo run -p kerframe-cli -- encoders
 cargo run -p kerframe-cli -- probe clip.mp4
-cargo run --release -p kerframe-cli -- render project.kerframe.json out.mp4
+cargo run --release -p kerframe-cli -- render project.kerframe.json out.mp4 --encoder libx264 --crf 18
+cargo run --release -p kerframe-cli -- render project.kerframe.json master.mp4 --encoder libx265 --pixel-format yuv420p10le --encoder-speed quality
 ```
 
 ## Documentation
@@ -74,7 +75,9 @@ cargo run --release -p kerframe-cli -- render project.kerframe.json out.mp4
 
 ## License
 
-Source code and documentation are **MIT** (`LICENSE`). Official builds use dynamically linked LGPL FFmpeg (without `libx264`/`libx265`). See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) 5.2 for details.
+Copyright © 2026 Kerframe contributors. You may redistribute and modify Kerframe code and documentation under the [GNU General Public License](LICENSE), version 3 or any later version (`GPL-3.0-or-later`). Kerframe comes without warranty. [NOTICE-MIT](NOTICE-MIT) preserves the notice for contributions received under MIT. Third-party components retain their own licenses.
+
+Each [release](https://github.com/B0R9F3D9/kerframe/releases) includes `kerframe-<tag>-sources.tar.gz` alongside the binaries. See `THIRD_PARTY_LICENSES` and `FFMPEG-CONFIG.txt` in the bundle for component revisions, sources and configuration.
 
 Screenshots include cropped and composited frames from [Sintel](https://durian.blender.org/about/), © 2010 Blender Foundation, licensed under [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).
 

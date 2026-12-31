@@ -58,6 +58,7 @@ pub enum BenchFormatArg {
     Yuv420p,
     P010le,
     Yuv420p10le,
+    Yuv422p10le,
     Rgba8,
 }
 
@@ -68,6 +69,7 @@ impl From<BenchFormatArg> for BenchOutputFormat {
             BenchFormatArg::Yuv420p => Self::Yuv420p,
             BenchFormatArg::P010le => Self::P010le,
             BenchFormatArg::Yuv420p10le => Self::Yuv420p10le,
+            BenchFormatArg::Yuv422p10le => Self::Yuv422p10le,
             BenchFormatArg::Rgba8 => Self::Rgba8,
         }
     }

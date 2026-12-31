@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-prefix="$HOME/ffmpeg8-lgpl"
+prefix="$HOME/ffmpeg8-gpl"
 work="$(mktemp -d "${TMPDIR:-/tmp}/kerframe-ffmpeg8.XXXXXX")"
 deps="$work/deps"
 jobs="$(sysctl -n hw.ncpu)"
@@ -21,39 +21,7 @@ fi
 rm -rf -- "$prefix"
 mkdir -p "$deps" "$prefix/licenses"
 
-fetch() {
-    local name="$1" url="$2" sha="$3"
-    curl --fail --location --retry 3 "$url" -o "$work/$name"
-    printf '%s  %s\n' "$sha" "$work/$name" | shasum -a 256 -c -
-}
-
-pids=()
-fetch ffmpeg.tar.xz https://ffmpeg.org/releases/ffmpeg-8.0.1.tar.xz \
-    05ee0b03119b45c0bdb4df654b96802e909e0a752f72e4fe3794f487229e5a41 &
-pids+=("$!")
-fetch openh264.tar.gz https://github.com/cisco/openh264/archive/refs/tags/v2.6.0.tar.gz \
-    558544ad358283a7ab2930d69a9ceddf913f4a51ee9bf1bfb9e377322af81a69 &
-pids+=("$!")
-fetch libvpx.tar.gz https://github.com/webmproject/libvpx/archive/refs/tags/v1.15.2.tar.gz \
-    26fcd3db88045dee380e581862a6ef106f49b74b6396ee95c2993a260b4636aa &
-pids+=("$!")
-fetch opus.tar.gz https://downloads.xiph.org/releases/opus/opus-1.5.2.tar.gz \
-    65c1d2f78b9f2fb20082c38cbe47c951ad5839345876e46941612ee87f9a7ce1 &
-pids+=("$!")
-fetch dav1d.tar.gz https://github.com/videolan/dav1d/archive/refs/tags/1.4.3.tar.gz \
-    88a023e58d955e0886faf49c72940e0e90914a948a8e60c1326ce3e09e7a6099 &
-pids+=("$!")
-fetch svtav1.tar.gz https://github.com/AOMediaCodec/SVT-AV1/archive/refs/tags/v2.3.0.tar.gz \
-    cb5332146a5b407b79c254279053ebbe21c0cabe2141c469e45da1a9f0e6d924 &
-pids+=("$!")
-download_failed=0
-for pid in "${pids[@]}"; do
-    wait "$pid" || download_failed=1
-done
-if ((download_failed != 0)); then
-    echo "FFmpeg dependency download failed" >&2
-    exit 1
-fi
+bash scripts/ci/sources.sh "$work" mac
 
 echo "Building OpenH264..."
 tar xzf "$work/openh264.tar.gz" -C "$work"
@@ -104,6 +72,39 @@ cmake --install "$work/svtav1-build"
 cp "$work/SVT-AV1-2.3.0/LICENSE.md" "$prefix/licenses/svt-av1-LICENSE.txt"
 cp "$work/SVT-AV1-2.3.0/LICENSE-BSD2.md" "$prefix/licenses/svt-av1-LICENSE-BSD2.txt"
 
+for lib in x264 x265 rubberband vidstab; do
+    mkdir "$work/$lib"
+    tar xzf "$work/$lib.tar.gz" -C "$work/$lib" --strip-components=1
+done
+(
+    cd "$work/x264"
+    ./configure --prefix="$deps" --enable-static --enable-pic --disable-cli --bit-depth=all
+    make -j "$jobs"
+    make install
+)
+cp "$work/x264/COPYING" "$prefix/licenses/x264-COPYING.txt"
+
+# x265 dispatches through the 8-bit API. The 10-bit objects use a private namespace.
+common=(-S "$work/x265/source" -DCMAKE_INSTALL_PREFIX="$deps" -DCMAKE_BUILD_TYPE=Release
+    -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DENABLE_SHARED=OFF -DENABLE_CLI=OFF -DENABLE_PIC=ON)
+cmake "${common[@]}" -B "$work/main10" -DHIGH_BIT_DEPTH=ON -DEXPORT_C_API=OFF
+cmake --build "$work/main10" --parallel "$jobs"
+cmake "${common[@]}" -B "$work/main" -DEXTRA_LIB="$work/main10/libx265.a" -DLINKED_10BIT=ON
+cmake --build "$work/main" --parallel "$jobs"
+cmake --install "$work/main"
+xcrun libtool -static -o "$deps/lib/libx265.a" "$work/main/libx265.a" "$work/main10/libx265.a"
+cp "$work/x265/COPYING" "$prefix/licenses/x265-COPYING.txt"
+
+meson setup "$work/stretch" "$work/rubberband" --prefix="$deps" --libdir=lib \
+    --buildtype=release --default-library=static -Dauto_features=disabled -Dfft=builtin -Dresampler=builtin
+ninja -C "$work/stretch" install
+cp "$work/rubberband/COPYING" "$prefix/licenses/rubberband-COPYING.txt"
+cmake -S "$work/vidstab" -B "$work/stabilize" -DCMAKE_INSTALL_PREFIX="$deps" \
+    -DBUILD_SHARED_LIBS=OFF -DUSE_OMP=OFF -DCMAKE_INSTALL_LIBDIR=lib
+cmake --build "$work/stabilize" --parallel "$jobs"
+cmake --install "$work/stabilize"
+cp "$work/vidstab/LICENSE" "$prefix/licenses/vidstab-LICENSE.txt"
+
 echo "Building FFmpeg..."
 tar xzf "$work/ffmpeg.tar.xz" -C "$work"
 cd "$work/ffmpeg-8.0.1"
@@ -111,15 +112,20 @@ PKG_CONFIG_LIBDIR="$deps/lib/pkgconfig" PKG_CONFIG_PATH="" \
 ./configure --prefix="$prefix" --enable-shared --disable-static --disable-doc \
     --disable-autodetect --pkg-config-flags="--static" \
     --extra-cflags="-I$deps/include" --extra-ldflags="-L$deps/lib" \
+    --enable-gpl --enable-version3 --enable-libx264 --enable-libx265 --enable-librubberband --enable-libvidstab \
     --enable-zlib --enable-bzlib --enable-iconv \
     --enable-libopenh264 --enable-libvpx --enable-libopus --enable-libdav1d --enable-libsvtav1 \
     --extra-libs="-liconv -lc++" \
     --enable-videotoolbox --enable-audiotoolbox --disable-debug
 make -j "$jobs"
 make install
-cp COPYING.LGPLv2.1 "$prefix/LICENSE.txt"
+cp COPYING.GPLv3 "$prefix/LICENSE.txt"
 
 echo "Verifying FFmpeg codecs..."
+for encoder in libx264 libx265; do
+    "$prefix/bin/ffmpeg" -v error -f lavfi -i color=size=64x64 -frames:v 1 \
+        -c:v "$encoder" -pix_fmt yuv422p10le -preset ultrafast -f null -
+done
 "$prefix/bin/ffmpeg" -v error -y -f lavfi -i color=size=32x32 -frames:v 1 "$work/test.png"
 "$prefix/bin/ffmpeg" -v error -i "$work/test.png" -f null -
 "$prefix/bin/ffmpeg" -v error -y -f lavfi -i color=size=64x64 -frames:v 1 \

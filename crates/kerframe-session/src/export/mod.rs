@@ -4,6 +4,7 @@ mod audio;
 mod audio_source;
 mod bridge;
 mod native;
+mod preview;
 mod service;
 
 pub use audio::start_export_audio;
@@ -15,4 +16,5 @@ pub use native::{
     export_video_prefetched_device, export_video_with_options, plan_export, project_duration_us,
     resolve_export_config,
 };
+pub use preview::PreviewEncoding;
 pub use service::ExportService;

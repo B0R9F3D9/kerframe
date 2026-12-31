@@ -334,3 +334,41 @@ fn auto_selection_skips_unavailable_and_vaapi_encoders() {
         "libx264"
     );
 }
+
+#[test]
+fn software_speed_and_controls_reach_native_dictionaries() {
+    for (codec, id, fast, quality) in [
+        ("h264", "libx264", "veryfast", "slow"),
+        ("hevc", "libx265", "veryfast", "slow"),
+        ("av1", "libsvtav1", "10", "4"),
+    ] {
+        let mut config = config_for(codec, id);
+        let fast_spec = spec_for(&config);
+        config.encoder_speed = EncoderSpeed::Quality;
+        let quality_spec = spec_for(&config);
+
+        assert_eq!(fast_spec.internal_options["preset"], fast);
+        assert_eq!(quality_spec.internal_options["preset"], quality);
+    }
+
+    let mut config = config_for("hevc", "libx265");
+    config.pixel_format = ExportPixelFormat::Yuv422p10le;
+    config.profile = Some("main422-10".into());
+    config.level = Some("4.1".into());
+    config.b_frames = Some(3);
+    config.lookahead_frames = Some(12);
+    config.aq_strength = Some(2);
+    config.rate_control = RateControl::Cbr { bitrate_kbps: 6000 };
+    config
+        .encoder_options
+        .insert("x265-params".into(), "aq-strength=1".into());
+
+    let spec = spec_for(&config);
+
+    assert_eq!(spec.internal_options["bf"], "3");
+    assert_eq!(
+        spec.user_options["x265-params"],
+        "strict-cbr=1:level-idc=4.1:rc-lookahead=12:aq-mode=1:aq-strength=2:aq-strength=1"
+    );
+    assert!(!spec.internal_options.contains_key("level"));
+}

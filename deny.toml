@@ -1,4 +1,4 @@
-# cargo-deny policy for Kerframe (project code is MIT; official FFmpeg is LGPL shared).
+# Kerframe is GPL-3.0-or-later.
 [graph]
 targets = [
     "aarch64-apple-darwin",
@@ -18,8 +18,13 @@ exceptions = [
     { name = "doctest-file", allow = ["0BSD"] },
     { name = "recvmsg", allow = ["0BSD"] },
 ]
-# Only MIT-compatible licenses for Rust crates.
+# GPL-2.0-only and nonfree licenses remain outside the allow-list.
 allow = [
+    "GPL-3.0-only",
+    "GPL-3.0-or-later",
+    "GPL-2.0-or-later",
+    "LGPL-2.1-or-later",
+    "LGPL-3.0-or-later",
     "MIT",
     "Apache-2.0",
     "BSD-2-Clause",
@@ -32,8 +37,6 @@ allow = [
     "CC0-1.0",
     "CDLA-Permissive-2.0",
 ]
-# GPL/AGPL/LGPL are not in `allow`, so they are denied automatically
-# (cargo-deny removed the separate `deny` list in favour of the allow-list).
 confidence-threshold = 0.8
 # The allow-list is a policy catalog; not every license must appear in every build graph.
 unused-allowed-license = "allow"

@@ -88,8 +88,8 @@ impl CodecFamily {
                 "h264_amf",
                 "h264_qsv",
                 "h264_videotoolbox",
-                "libopenh264",
                 "libx264",
+                "libopenh264",
             ],
             Self::Hevc => &[
                 "hevc_nvenc",
@@ -257,7 +257,8 @@ fn choose_encoder_from_infos(
     if let Some(info) = infos
         .iter()
         .filter(|info| info.kind == EncoderKind::Software)
-        .find(valid)
+        .filter(valid)
+        .min_by_key(|info| info.id == "libopenh264")
     {
         return Ok(info.id.clone());
     }
@@ -479,6 +480,11 @@ fn build_video_spec(
     ) || encoder.ends_with("_vulkan");
     let pixel_format = if hardware_planes {
         match config.pixel_format {
+            ExportPixelFormat::Yuv422p10le => {
+                return Err(RenderError::ExportConfig(
+                    "hardware export requires 4:2:0".to_owned(),
+                ));
+            }
             ExportPixelFormat::Yuv420p | ExportPixelFormat::Nv12 => ExportPixelFormat::Nv12,
             ExportPixelFormat::Yuv420p10le | ExportPixelFormat::P010le => ExportPixelFormat::P010le,
         }
@@ -547,7 +553,18 @@ fn build_native_defaults(
         }
         append_preset(&mut defaults, custom, family)?;
     } else {
-        append_preset(&mut defaults, config.preset.as_deref(), family)?;
+        let mut preset = config.preset.as_deref();
+        if matches!(
+            family,
+            EncoderFamily::Libx264 | EncoderFamily::Libx265 | EncoderFamily::Libsvtav1
+        ) && matches!(preset, None | Some("medium"))
+        {
+            preset = Some(match config.encoder_speed {
+                EncoderSpeed::Fast => "veryfast",
+                EncoderSpeed::Quality => "slow",
+            });
+        }
+        append_preset(&mut defaults, preset, family)?;
     }
     if let Some(profile) = validate_profile(
         config.profile.as_deref(),
@@ -557,27 +574,72 @@ fn build_native_defaults(
     )? {
         insert_native_option(&mut defaults, "profile", &profile);
     }
-    if let Some(level) = config.level.as_deref().map(str::trim)
-        && !level.is_empty()
-    {
-        insert_native_option(&mut defaults, "level", level);
-    }
-    if let KeyframeInterval::Frames(frames) = config.keyframe_interval {
-        insert_native_option(&mut defaults, "gop_size", &frames.to_string());
-    }
-    if let Some(b_frames) = config.b_frames {
-        insert_native_option(&mut defaults, "max_b_frames", &b_frames.to_string());
-    }
-    if let Some(lookahead) = config.lookahead_frames {
-        insert_native_option(&mut defaults, "rc-lookahead", &lookahead.to_string());
-    }
-    if let Some(aq) = config.aq_strength {
-        insert_native_option(&mut defaults, "aq-strength", &aq.to_string());
-    }
+    append_video_controls(&mut defaults, config, family);
     if family == EncoderFamily::VideoToolbox {
         insert_native_option(&mut defaults, "realtime", "0");
     }
     Ok(defaults)
+}
+
+fn append_video_controls(
+    defaults: &mut BTreeMap<String, String>,
+    config: &ExportConfig,
+    family: EncoderFamily,
+) {
+    if let Some(level) = config.level.as_deref().map(str::trim)
+        && !level.is_empty()
+    {
+        if family == EncoderFamily::Libx265 {
+            append_param(defaults, "x265-params", "level-idc", level);
+        } else {
+            insert_native_option(defaults, "level", level);
+        }
+    }
+    if let KeyframeInterval::Frames(frames) = config.keyframe_interval {
+        insert_native_option(defaults, "g", &frames.to_string());
+    }
+    if let Some(b_frames) = config.b_frames {
+        insert_native_option(defaults, "bf", &b_frames.to_string());
+    }
+    if let Some(lookahead) = config.lookahead_frames {
+        match family {
+            EncoderFamily::Libx265 => append_param(
+                defaults,
+                "x265-params",
+                "rc-lookahead",
+                &lookahead.to_string(),
+            ),
+            EncoderFamily::Libsvtav1 => append_param(
+                defaults,
+                "svtav1-params",
+                "lookahead",
+                &lookahead.to_string(),
+            ),
+            _ => insert_native_option(defaults, "rc-lookahead", &lookahead.to_string()),
+        }
+    }
+    if let Some(aq) = config.aq_strength {
+        let mode = if aq == 0 { "0" } else { "1" };
+        if family == EncoderFamily::Libx265 {
+            append_param(defaults, "x265-params", "aq-mode", mode);
+            append_param(defaults, "x265-params", "aq-strength", &aq.to_string());
+        } else {
+            if family == EncoderFamily::Libx264 {
+                insert_native_option(defaults, "aq-mode", mode);
+            }
+            insert_native_option(defaults, "aq-strength", &aq.to_string());
+        }
+    }
+}
+
+fn append_param(options: &mut BTreeMap<String, String>, dictionary: &str, key: &str, value: &str) {
+    let params = options.entry(dictionary.to_owned()).or_default();
+    if !params.is_empty() {
+        params.push(':');
+    }
+    params.push_str(key);
+    params.push('=');
+    params.push_str(value);
 }
 
 fn insert_native_option(options: &mut BTreeMap<String, String>, key: &str, value: &str) {
@@ -918,8 +980,8 @@ impl RateControlOptions<'_> {
 
 fn profile_allowed(family: EncoderFamily, codec: CodecFamily) -> &'static [&'static str] {
     match family {
-        EncoderFamily::Libx264 => &["baseline", "main", "high", "high10"],
-        EncoderFamily::Libx265 => &["main", "main10", "mainstillpicture"],
+        EncoderFamily::Libx264 => &["baseline", "main", "high", "high10", "high422"],
+        EncoderFamily::Libx265 => &["main", "main10", "main422-10", "mainstillpicture"],
         EncoderFamily::Libsvtav1 => &["main"],
         EncoderFamily::Libopenh264 => &["constrained_baseline", "main", "high"],
         EncoderFamily::Generic(CodecFamily::ProRes) => {
@@ -964,6 +1026,19 @@ fn validate_profile(
             "unsupported profile '{raw}' for {family:?} / codec {codec:?}; supported: {}",
             allowed.join(", ")
         )));
+    }
+    if matches!(family, EncoderFamily::Libx264 | EncoderFamily::Libx265) {
+        let compatible = match lower.as_str() {
+            "high422" | "main422-10" => pixel_format == ExportPixelFormat::Yuv422p10le,
+            "high10" | "main10" => pixel_format == ExportPixelFormat::Yuv420p10le,
+            _ => !pixel_format.is_10bit(),
+        };
+        if !compatible {
+            return Err(RenderError::ExportConfig(format!(
+                "profile '{raw}' is incompatible with {}",
+                pixel_format.as_str()
+            )));
+        }
     }
     if ((lower == "main10" || lower == "high10") || (codec == CodecFamily::Vp9 && lower == "2"))
         && !pixel_format.is_10bit()

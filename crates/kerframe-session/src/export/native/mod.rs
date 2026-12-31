@@ -851,6 +851,7 @@ fn output_format_for(video: &VideoEncodeSpec) -> OutputFormat {
             ExportPixelFormat::P010le => OutputFormat::P010le,
             ExportPixelFormat::Yuv420p => OutputFormat::Yuv420p,
             ExportPixelFormat::Yuv420p10le => OutputFormat::Planar10,
+            ExportPixelFormat::Yuv422p10le => OutputFormat::Yuv422p10le,
         }
     }
 }

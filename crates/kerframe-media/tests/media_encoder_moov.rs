@@ -110,7 +110,7 @@ impl Drop for LogCapture {
 }
 
 fn available_encoder() -> Option<&'static str> {
-    ["libopenh264", "libx264", "mpeg4"]
+    ["libx264", "libopenh264", "mpeg4"]
         .into_iter()
         .find(|name| {
             std::ffi::CString::new(*name)

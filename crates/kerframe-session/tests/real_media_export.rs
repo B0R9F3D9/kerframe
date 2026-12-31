@@ -2,8 +2,7 @@
 //! `asset_from_probe` -> `MediaEngine` (FrameProvider) -> `Compositor` -> `export_video` ->
 //! re-decode of the exported MP4.
 //!
-//! Requires FFmpeg 8 (`ffmpeg`/`ffprobe`) on PATH; selects available H.264 encoders so
-//! tests run on both GPL (`libx264`) and LGPL (`libopenh264`/hardware) FFmpeg builds.
+//! Requires the project FFmpeg 8 build on PATH.
 
 #![expect(
     clippy::panic,

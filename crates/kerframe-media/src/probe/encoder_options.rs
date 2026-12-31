@@ -12,9 +12,17 @@ use rsmpeg::avcodec::AVCodec;
 use rsmpeg::ffi;
 
 const SERVICE_PROFILES: &[&str] = &["auto", "unknown", "none", "unspecific", "default"];
-const H264_HEVC_LEVELS: &[&str] = &[
+pub(super) const H264_HEVC_LEVELS: &[&str] = &[
     "3.0", "3.1", "4.0", "4.1", "4.2", "5.0", "5.1", "5.2", "6.0", "6.1", "6.2",
 ];
+pub(super) fn x26x_profiles(id: &str) -> &'static [&'static str] {
+    match id {
+        "libx264" => &["baseline", "main", "high", "high10", "high422"],
+        "libx265" => &["main", "main10", "main422-10", "mainstillpicture"],
+        _ => &[],
+    }
+}
+
 const AV1_LEVELS: &[&str] = &[
     "2.0", "2.1", "3.0", "3.1", "4.0", "4.1", "5.0", "5.1", "5.2", "5.3", "6.0", "6.1", "6.2",
     "6.3",
@@ -222,6 +230,10 @@ pub(crate) fn profile_candidates(
     encoder_id: &str,
     codec_family: &str,
 ) -> Vec<String> {
+    let profiles = x26x_profiles(encoder_id);
+    if !profiles.is_empty() {
+        return profiles.iter().copied().map(str::to_owned).collect();
+    }
     let options = raw_options(codec);
     if let Some(profiles) = class_profile_constants(&options, encoder_id, codec_family)
         && !profiles.is_empty()

@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Install a pinned LGPL-shared FFmpeg 8.x build for Kerframe (rsmpeg 0.18 /
+# Install a pinned GPL-shared FFmpeg 8.x build for Kerframe (rsmpeg 0.18 /
 # rusty_ffmpeg 0.16.7) on Linux x86_64 without touching a system FFmpeg 9+.
 set -euo pipefail
 
-# Pinned BtbN/FFmpeg-Builds Linux x64 LGPL-shared archive (FFmpeg 8.0 line).
+# Pinned BtbN/FFmpeg-Builds Linux x64 GPL-shared archive (FFmpeg 8.0 line).
 # Keep in sync with the BtbN archive used by CI and by the Windows setup script.
 ARCHIVE_TAG="autobuild-2026-02-28-12-59"
-ARCHIVE_NAME="ffmpeg-n8.0.1-66-g27b8d1a017-linux64-lgpl-shared-8.0.tar.xz"
-ARCHIVE_URL="https://github.com/BtbN/FFmpeg-Builds/releases/download/${ARCHIVE_TAG}/${ARCHIVE_NAME}"
-ARCHIVE_SHA256="af6f0dda128d9e8e798f7f3375da3ff5949f3024d0b7cad55145091530482779"
+ARCHIVE_NAME="ffmpeg-n8.0.1-66-g27b8d1a017-linux64-gpl-shared-8.0.tar.xz"
+ARCHIVE_URL="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/${ARCHIVE_TAG}/${ARCHIVE_NAME}"
+ARCHIVE_SHA256="38f5363bef58d74547e5055846d76d8b20bb2872a87b0aab71611b010b437a6f"
 
 REQUIRED_LIBRARIES=(avcodec avdevice avfilter avformat avutil swresample swscale)
 
@@ -18,7 +18,7 @@ die() {
 }
 
 if [ "$(uname -s)" != "Linux" ]; then
-    die "this script only supports Linux x86_64; on macOS use 'brew install ffmpeg@8'"
+    die "this script only supports Linux x86_64; on macOS use 'bash scripts/ci/macos-ffmpeg.sh'"
 fi
 case "$(uname -m)" in
     x86_64 | amd64) ;;
@@ -129,6 +129,8 @@ validate_runtime() {
             die "$root/bin/ffprobe -version failed"
         fi
     fi
+    LD_LIBRARY_PATH="$root/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        bash "$(dirname "$0")/check-ffmpeg.sh" "$root/bin/ffmpeg"
     pc_version="$(PKG_CONFIG_PATH="$root/lib/pkgconfig" pkg-config --modversion libavcodec 2>/dev/null || true)"
     case "$pc_version" in
         62.*) ;;
@@ -140,7 +142,7 @@ validate_runtime() {
     fi
 }
 
-echo "Kerframe FFmpeg 8.x setup (Linux x86_64, LGPL shared)"
+echo "Kerframe FFmpeg 8.x setup (Linux x86_64, GPL shared)"
 echo "Pinned archive: $ARCHIVE_NAME (tag: $ARCHIVE_TAG)"
 echo "Install directory: $INSTALL_DIR"
 

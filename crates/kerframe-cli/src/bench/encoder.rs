@@ -94,6 +94,7 @@ pub(super) fn source_pixel_candidates(format: BenchOutputFormat) -> &'static [Ex
         BenchOutputFormat::Yuv420p => &[Yuv420p, Nv12],
         BenchOutputFormat::P010le => &[P010le, Yuv420p10le],
         BenchOutputFormat::Yuv420p10le => &[Yuv420p10le, P010le],
+        BenchOutputFormat::Yuv422p10le => &[Yuv422p10le],
     }
 }
 
@@ -103,6 +104,7 @@ pub(super) fn bench_format(pixel: ExportPixelFormat) -> BenchOutputFormat {
         ExportPixelFormat::P010le => BenchOutputFormat::P010le,
         ExportPixelFormat::Yuv420p => BenchOutputFormat::Yuv420p,
         ExportPixelFormat::Yuv420p10le => BenchOutputFormat::Yuv420p10le,
+        ExportPixelFormat::Yuv422p10le => BenchOutputFormat::Yuv422p10le,
     }
 }
 
@@ -205,9 +207,10 @@ pub(super) fn export_pixel_format(format: BenchOutputFormat) -> Result<ExportPix
         BenchOutputFormat::P010le => Ok(ExportPixelFormat::P010le),
         BenchOutputFormat::Yuv420p => Ok(ExportPixelFormat::Yuv420p),
         BenchOutputFormat::Yuv420p10le => Ok(ExportPixelFormat::Yuv420p10le),
+        BenchOutputFormat::Yuv422p10le => Ok(ExportPixelFormat::Yuv422p10le),
         BenchOutputFormat::Rgba8 => {
             anyhow::bail!(
-                "--input supports only YUV bench formats (nv12, p010le, yuv420p, yuv420p10le)"
+                "--input supports only YUV bench formats (nv12, p010le, yuv420p, yuv420p10le, yuv422p10le)"
             )
         }
     }

@@ -41,12 +41,14 @@ impl BenchTarget {
             BenchOutputFormat::P010le => OutputFormat::P010le,
             BenchOutputFormat::Yuv420p => OutputFormat::Yuv420p,
             BenchOutputFormat::Yuv420p10le => OutputFormat::Planar10,
+            BenchOutputFormat::Yuv422p10le => OutputFormat::Yuv422p10le,
         };
         match format {
             OutputFormat::Rgba8 => validate_dimensions(width, height)?,
             OutputFormat::Nv12
             | OutputFormat::P010le
             | OutputFormat::Yuv420p
+            | OutputFormat::Yuv422p10le
             | OutputFormat::Planar10 => validate_even_dimensions(width, height)?,
         }
         let limits = device.limits();

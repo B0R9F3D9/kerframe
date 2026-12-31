@@ -24,6 +24,7 @@ pub(crate) fn export(p: &mut Page<'_>) {
                 ("YouTube 4K60", Preset::YouTube4k60),
                 ("Discord 10 MB", Preset::Discord10Mb),
                 ("Master 10-bit", Preset::Master10Bit),
+                ("AV1 CPU 10-bit", Preset::Av1Cpu10Bit),
             ],
             x.default_preset,
             M::SetDefaultPreset,

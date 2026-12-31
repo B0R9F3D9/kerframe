@@ -194,3 +194,56 @@ fn tier1_storage_surface_outputs_match_tier3_when_supported() {
         }
     }
 }
+
+#[test]
+fn planar_422_keeps_chroma_on_each_scanline() -> Result<(), RenderError> {
+    let (gpu, compositor) = setup();
+    for width in [2, 162, 164] {
+        let height = 4;
+        let project = pattern_project(width, height);
+        let mut data = Vec::new();
+        for row in 0..height {
+            let rgba = if row % 2 == 0 {
+                [255, 0, 0, 255]
+            } else {
+                [0, 0, 255, 255]
+            };
+            data.extend(rgba.repeat(width as usize));
+        }
+        let frame = VideoFrame::rgba8(width, height, data, ColorMetadata::default(), 0);
+        let mut provider = MockProvider::new().with("pat", frame);
+
+        let pending = compositor.submit_output_timed_export(
+            &gpu.device,
+            &gpu.queue,
+            &project,
+            0,
+            &mut provider,
+            width,
+            height,
+            kerframe_render::OutputFormat::Yuv422p10le,
+            false,
+        )?;
+        let (codes, _) = compositor.finish_pending_with(&gpu.device, pending, |bytes| {
+            Ok(bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|p| u16::from_le_bytes(*p))
+                .collect::<Vec<_>>())
+        })?;
+
+        let pixels = (width * height) as usize;
+        assert_eq!(codes.len(), pixels * 2);
+        let (u, v) = codes[pixels..].split_at(pixels / 2);
+        for (i, (&cb, &cr)) in u.iter().zip(v).enumerate() {
+            let red = (i / (width as usize / 2)).is_multiple_of(2);
+            let expected = if red { (409, 960) } else { (960, 471) };
+            assert!(
+                cb.abs_diff(expected.0) <= 2 && cr.abs_diff(expected.1) <= 2,
+                "{width} {i}: {cb} {cr}"
+            );
+        }
+    }
+    Ok(())
+}

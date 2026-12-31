@@ -52,7 +52,7 @@ runs:
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/ffmpeg8
-        key: ffmpeg8-linux-8.0.1-20260228 # keep in sync with scripts/setup-ffmpeg-linux.sh pins
+        key: ffmpeg8-linux-gpl-8.0.1-20260228 # keep in sync with scripts/setup-ffmpeg-linux.sh pins
 
     - name: Install FFmpeg 8 (Linux)
       if: runner.os == 'Linux' && steps.cache-ffmpeg-linux.outputs.cache-hit != 'true'
@@ -94,7 +94,7 @@ runs:
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: C:\deps\ffmpeg8
-        key: ffmpeg8-win-8.0.1-20260228 # keep in sync with scripts/setup-ffmpeg-win.ps1 pins
+        key: ffmpeg8-win-gpl-8.0.1-20260228 # keep in sync with scripts/setup-ffmpeg-win.ps1 pins
 
     - name: Install FFmpeg 8 (Windows)
       if: runner.os == 'Windows' && steps.cache-ffmpeg-win.outputs.cache-hit != 'true'
@@ -134,16 +134,16 @@ runs:
         "FFMPEG_BUILD=$($version.Split(' ')[2])" >> $env:GITHUB_ENV
 
     # --- macOS ---
-    - name: Cache macOS LGPL libraries
+    - name: Cache macOS GPL libraries
       if: runner.os == 'macOS'
-      id: mac-lgpl
+      id: mac-gpl
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: ~/ffmpeg8-lgpl
-        key: macos-lgpl-${{ runner.arch }}-8.0.1-v2 # bump when scripts/ci/macos-ffmpeg.sh changes its recipe
+        path: ~/ffmpeg8-gpl
+        key: macos-gpl-${{ runner.arch }}-8.0.1-${{ hashFiles('scripts/ci/macos-ffmpeg.sh', 'scripts/ci/media-sources.tsv') }}
 
-    - name: Build macOS LGPL libraries
-      if: runner.os == 'macOS' && steps.mac-lgpl.outputs.cache-hit != 'true'
+    - name: Build macOS GPL libraries
+      if: runner.os == 'macOS' && steps.mac-gpl.outputs.cache-hit != 'true'
       shell: bash
       run: bash scripts/ci/macos-ffmpeg.sh
 
@@ -151,10 +151,15 @@ runs:
       if: runner.os == 'macOS'
       shell: bash
       run: |
-        prefix="$HOME/ffmpeg8-lgpl"
+        prefix="$HOME/ffmpeg8-gpl"
         echo "$prefix/bin" >> "$GITHUB_PATH"
         echo "FFMPEG8_PREFIX=$prefix" >> "$GITHUB_ENV"
         echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig" >> "$GITHUB_ENV"
+
+    - name: Verify Windows codec configuration
+      if: runner.os == 'Windows'
+      shell: bash
+      run: bash scripts/check-ffmpeg.sh "$FFMPEG8_PREFIX/bin/ffmpeg.exe"
 
     - name: Verify FFmpeg ABI
       if: runner.os != 'Windows'

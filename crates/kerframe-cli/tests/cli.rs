@@ -652,7 +652,6 @@ fn render_two_video_tracks_with_alpha_crop_transform_and_stage_timings() -> Test
     let output_path = dir.path().join("out.mp4");
     let diag_dir = dir.path().join("diag");
 
-    // No --encoder: exercises auto-selection with VBR (compatible with GPL and LGPL/HW encoders).
     let render_output = Command::new(env!("CARGO_BIN_EXE_kerframe"))
         .args(["render"])
         .arg(&project_path)

@@ -51,6 +51,7 @@ pub enum ExportModalMessage {
     FpsChanged(String),
     MatchProjectToggled(bool),
     BitDepthChanged(bool),
+    Select422,
     RateControlKindChanged(RateControlKind),
     BitrateChanged(String),
     MaxBitrateChanged(String),

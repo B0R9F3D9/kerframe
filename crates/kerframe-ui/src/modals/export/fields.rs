@@ -17,7 +17,7 @@ use iced::{
 use kerframe_core::Project;
 use kerframe_core::export::{
     AudioCodec, EncoderInfo, EncoderKind, EncoderSelection, EncoderSpeed, ExportContainer,
-    KeyframeInterval, RateControlKind, ResampleQuality,
+    ExportPixelFormat, KeyframeInterval, RateControlKind, ResampleQuality,
 };
 
 pub(crate) struct Form<'a> {
@@ -415,18 +415,25 @@ impl<'a> Form<'a> {
             .push(self.number(&a.fps_text, 100., M::FpsChanged, locked))
             .push(self.unit("fps"));
 
+        let supports_422 = a.effective_encoder(self.encoders).is_some_and(|info| {
+            info.capabilities
+                .supported_pixel_formats
+                .contains(&ExportPixelFormat::Yuv422p10le)
+        });
         let depth = segments(
             t,
             [
-                ("8-bit", false, None),
+                ("8-bit", Some(false), None),
                 (
                     "10-bit",
-                    true,
+                    Some(true),
                     a.disabled_reason(ExportField::BitDepth10, self.encoders),
                 ),
-            ],
-            c.pixel_format.is_10bit(),
-            M::BitDepthChanged,
+            ]
+            .into_iter()
+            .chain(supports_422.then_some(("10-bit 4:2:2", None, None))),
+            (c.pixel_format != ExportPixelFormat::Yuv422p10le).then_some(c.pixel_format.is_10bit()),
+            |depth| depth.map_or(M::Select422, M::BitDepthChanged),
         );
         let alpha = self.switch(
             c.export_alpha,

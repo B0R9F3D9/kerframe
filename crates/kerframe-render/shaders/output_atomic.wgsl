@@ -273,3 +273,31 @@ fn cs_yuv420p(@builtin(global_invocation_id) gid: vec3<u32>) {
     write_u8_at(u_base_bytes + chroma_idx, block.uv.x);
     write_u8_at(v_base_bytes + chroma_idx, block.uv.y);
 }
+
+@compute @workgroup_size(8, 8)
+fn cs_yuv422p10(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let width = params.row3.x;
+    let height = params.row3.y;
+    if gid.x >= width / 2u || gid.y >= height {
+        return;
+    }
+    let pos = vec2<i32>(i32(2u * gid.x), i32(gid.y));
+    let left = ycbcr_raw(load_linear(pos));
+    let right = ycbcr_raw(load_linear(pos + vec2<i32>(1, 0)));
+    let prev = ycbcr_raw(load_linear(vec2<i32>(max(0, pos.x - 1), pos.y)));
+    let ign = ign_2x2(gid.x, gid.y & ~1u, (width & 3u) == 0u);
+    let noise = select(ign.xy, ign.zw, (gid.y & 1u) != 0u);
+    let y = quantize_luma4(vec4<f32>(left.x, right.x, 0.0, 0.0), vec4<f32>(noise, 0.0, 0.0));
+
+    // The shared chroma scale includes a half for vertical averaging in 4:2:0.
+    let chroma = params.row2.z * prev.yz + params.row2.w * left.yz
+        + (1.0 - params.row2.z - params.row2.w) * right.yz;
+    let base = dot(vec2<f32>(gid.xy), IGN_K);
+    let uv_ign = fract(IGN_MULT * fract(vec2<f32>(base, base + IGN_V_SHIFT)));
+    let uv = quantize_chroma2(chroma, uv_ign, 2.0 * params.row2.xy);
+    let index = gid.y * (width / 2u) + gid.x;
+    let pixels = width * height;
+    atomicStore(&out_words[index], y.x | (y.y << 16u));
+    write_u16_code_at(2u * pixels + 2u * index, uv.x);
+    write_u16_code_at(3u * pixels + 2u * index, uv.y);
+}
