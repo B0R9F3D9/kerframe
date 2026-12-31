@@ -752,3 +752,42 @@ fn detach_uses_first_stream_and_rejects_overlaps_without_mutation() {
     ));
     assert_eq!(engine.project(), &before);
 }
+
+#[test]
+fn normalize_volume_preserves_key_times_and_clamps_with_one_undo() -> Result<(), CoreError> {
+    let mut engine = audio_engine();
+    let key = |t, v| {
+        add_kf(
+            "ac",
+            AnimatedProperty::AudioVolume,
+            t,
+            AnimatedValue::Float(v),
+        )
+    };
+    apply(
+        &mut engine,
+        "Envelope",
+        vec![key(0, 0.25), key(500_000, 10.0)],
+    );
+    let before = engine.project().clone();
+
+    apply(
+        &mut engine,
+        "Normalize Clip Peak",
+        vec![set_prop(PropertyChange::ScaleAudioVolume {
+            clip_id: "ac".into(),
+            multiplier: 2.0,
+        })],
+    );
+
+    assert_eq!(
+        clip_ref(&engine, "ac").audio.volume,
+        Animated::Keyframed(vec![
+            Keyframe::new(0, 0.5, Interpolation::Linear),
+            Keyframe::new(500_000, 16.0, Interpolation::Linear),
+        ])
+    );
+    engine.undo()?;
+    assert_eq!(engine.project(), &before);
+    Ok(())
+}

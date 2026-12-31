@@ -297,6 +297,12 @@ pub enum Message {
     },
     InspectorSubmitText(InspectorField),
     InspectorCancelText(InspectorField),
+    InspectorNormalizePeak(ClipId),
+    InspectorPeakReady {
+        identity: u64,
+        revision: u64,
+        result: Result<Option<PropertyChange>, String>,
+    },
     InspectorCommand {
         label: &'static str,
         command: Box<EditCommand>,

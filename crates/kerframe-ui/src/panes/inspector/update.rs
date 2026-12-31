@@ -497,6 +497,12 @@ pub(crate) fn handle_inspector_message(
             handle_inspector_cancel_text(host, &field);
             Task::none()
         }
+        Message::InspectorNormalizePeak(id) => normalize_peak(host, id),
+        Message::InspectorPeakReady {
+            identity,
+            revision,
+            result,
+        } => finish_peak(host, identity, revision, result),
         Message::InspectorCommand { label, command } => {
             handle_inspector_command(host, label, vec![*command])
         }
@@ -556,5 +562,56 @@ pub(crate) fn handle_inspector_message(
         ),
         Message::ColorPicker(event) => handle_color_picker_message(host, event),
         _ => Task::none(),
+    }
+}
+
+fn normalize_peak(host: &impl InspectorHost, id: ClipId) -> Task<Message> {
+    let snapshot = std::sync::Arc::clone(host.insp_snapshot());
+    let (identity, revision) = (snapshot.identity(), snapshot.revision());
+    let dir = host.insp_project_dir().cloned();
+
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                kerframe_session::control::audio::normalize_clip_peak(
+                    snapshot.project(),
+                    id,
+                    dir.as_deref(),
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())
+        },
+        move |result| Message::InspectorPeakReady {
+            identity,
+            revision,
+            result,
+        },
+    )
+}
+
+fn finish_peak(
+    host: &mut impl InspectorHost,
+    identity: u64,
+    revision: u64,
+    result: Result<Option<PropertyChange>, String>,
+) -> Task<Message> {
+    let current = host.insp_snapshot();
+    if current.identity() != identity || current.revision() != revision {
+        return Task::none();
+    }
+
+    match result {
+        Ok(Some(change)) => handle_inspector_command(
+            host,
+            "Normalize Clip Peak",
+            vec![EditCommand::SetProperty { change }],
+        ),
+        Ok(None) => Task::none(),
+        Err(error) => {
+            host.insp_record_action_error(error);
+            Task::none()
+        }
     }
 }

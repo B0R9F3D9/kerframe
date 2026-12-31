@@ -159,3 +159,44 @@ fn impulse_splits_peak_pause_but_rms_recovers_from_a_corrupt_sidecar()
     assert_eq!(std::fs::read(&sidecar)?, bytes);
     Ok(())
 }
+
+#[test]
+fn clip_peak_excludes_louder_neighbors_in_the_same_bucket() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("cuts.wav");
+    silent_wav(&path, 1, 1)?;
+    let mut wav = std::fs::read(&path)?;
+    for (frame, sample) in [
+        (39, 32000_i16),
+        (40, -16384),
+        (90, 8192),
+        (203, 4096),
+        (204, -32000),
+    ] {
+        let offset = 44 + frame * 2;
+        wav[offset..offset + 2].copy_from_slice(&sample.to_le_bytes());
+    }
+    std::fs::write(&path, wav)?;
+    let asset = asset_from_probe(
+        AssetId::from("cuts"),
+        &path,
+        dir.path(),
+        &probe_file(&path)?,
+    );
+    let audio = AudioAnalysis {
+        asset: &asset,
+        project_dir: None,
+        cache: AudioConformCache::new(dir.path()),
+    };
+
+    let peak = audio.clip_peak(0, 5_000, 25_500)?;
+    let inner = audio.clip_peak(0, 5_125, 25_500)?;
+    let tail = audio.clip_peak(0, 25_000, 25_500)?;
+
+    assert!((peak - 0.5).abs() < 1e-4, "{peak}");
+    assert!((inner - 0.25).abs() < 1e-4, "{inner}");
+    assert!((tail - 0.125).abs() < 1e-4, "{tail}");
+    assert_eq!(audio.clip_peak(0, 30_000, 90_000)?, 0.0);
+    Ok(())
+}

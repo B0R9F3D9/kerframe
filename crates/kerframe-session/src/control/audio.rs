@@ -1,5 +1,5 @@
 use kerframe_core::{
-    Asset, TimeUs,
+    Animated, Asset, ClipId, Project, PropertyChange, TimeUs, TrackKind,
     frames::{AudioPeaks, SilenceMode},
 };
 use kerframe_media::audio::rms::INTERVAL_MS;
@@ -22,6 +22,50 @@ pub struct AudioAnalysis<'a> {
     pub asset: &'a Asset,
     pub project_dir: Option<&'a Path>,
     pub cache: AudioConformCache,
+}
+
+/// Run on an analysis worker and apply only to the same project revision.
+pub fn normalize_clip_peak(
+    project: &Project,
+    id: ClipId,
+    project_dir: Option<&Path>,
+) -> Result<Option<PropertyChange>, AnalysisError> {
+    let (track, _, clip) = project
+        .find_clip(&id)
+        .ok_or(AnalysisError::Invalid("clip unavailable"))?;
+    if track.locked || track.kind != TrackKind::Audio {
+        return Err(AnalysisError::Invalid("select an unlocked audio clip"));
+    }
+
+    let asset = clip
+        .asset_id()
+        .and_then(|id| project.find_asset(id))
+        .ok_or(AnalysisError::Invalid("audio asset unavailable"))?;
+    let audio = AudioAnalysis {
+        asset,
+        project_dir,
+        cache: AudioConformCache::user()
+            .ok_or(AnalysisError::Invalid("audio cache unavailable"))?,
+    };
+    let end = clip
+        .source_end()
+        .ok_or(AnalysisError::Invalid("invalid retime"))?;
+    let peak = audio.clip_peak(clip.audio.stream_index, clip.source_in, end)?;
+    let multiplier = kerframe_audio::normalize_peak_gain(peak, -3.0);
+    if multiplier == 1.0 {
+        return Ok(None);
+    }
+
+    Ok(Some(match &clip.audio.volume {
+        Animated::Static(value) => PropertyChange::AudioVolume {
+            clip_id: id,
+            value: (value * multiplier).clamp(0.0, 16.0),
+        },
+        Animated::Keyframed(_) => PropertyChange::ScaleAudioVolume {
+            clip_id: id,
+            multiplier,
+        },
+    }))
 }
 
 impl AudioAnalysis<'_> {
@@ -64,6 +108,46 @@ impl AudioAnalysis<'_> {
 
         self.prepare(stream)?;
         read()?.ok_or_else(|| MediaError::Other("prepared waveform unavailable".into()).into())
+    }
+
+    /// Full buckets use min/max pairs. A cut through a bucket needs its exact PCM interval.
+    pub fn clip_peak(&self, stream: u32, start: TimeUs, end: TimeUs) -> Result<f32, AnalysisError> {
+        self.resolve_stream(Some(stream))?;
+        if start < 0 || end <= start {
+            return Err(AnalysisError::Invalid("invalid clip source range"));
+        }
+
+        let step = i64::from(PEAK_STEP_MS) * 1000;
+        let left = start.saturating_add(step - 1) / step * step;
+        let right = end / step * step;
+        let mut peak = 0.0_f32;
+        let mut cursor = left;
+        while cursor < right {
+            let stop = cursor.saturating_add(step * 10_000).min(right);
+            let block = self.waveform(Some(stream), |_| (0, cursor..stop))?;
+            for pair in block.peaks {
+                peak = peak.max(pair.min.abs()).max(pair.max.abs());
+            }
+            cursor = stop;
+        }
+
+        for (from, to) in [(start, left.min(end)), (right.max(left), end)] {
+            if to <= from {
+                continue;
+            }
+
+            let file =
+                self.cache
+                    .ensure_range(self.asset, self.project_dir, stream, from, to - from)?;
+            let chunk = file
+                .read_range(from, to - from)?
+                .ok_or(AnalysisError::Invalid("missing PCM at clip boundary"))?;
+            for sample in chunk.samples.iter() {
+                peak = peak.max(sample.abs());
+            }
+        }
+
+        Ok(peak)
     }
 
     pub fn peaks(

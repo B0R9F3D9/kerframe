@@ -27,7 +27,9 @@ pub use clock::{ClockSeqlock, ClockSnapshot, ClockState, ShuttleRate};
 pub use device_render::{DeviceRenderer, PlaybackSource, ProjectUpdate};
 pub use kerframe_core::frames::AudioChunk;
 pub use live::LiveAudioOverride;
-pub use loudness::{LoudnessMeter, LoudnessReading, NormalizationOptions, NormalizedAudio};
+pub use loudness::{
+    LoudnessMeter, LoudnessReading, NormalizationOptions, NormalizedAudio, normalize_peak_gain,
+};
 pub use meters::PlaybackMeters;
 pub use mixer::{OfflineMixer, PcmBlock};
 #[cfg(feature = "playback")]

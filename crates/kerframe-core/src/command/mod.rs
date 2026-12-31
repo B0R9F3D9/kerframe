@@ -175,6 +175,10 @@ pub enum PropertyChange {
         clip_id: ClipId,
         enabled: bool,
     },
+    ScaleAudioVolume {
+        clip_id: ClipId,
+        multiplier: f32,
+    },
     AudioVolume {
         clip_id: ClipId,
         value: f32,
@@ -295,6 +299,7 @@ impl PropertyChange {
             | Self::EffectLutAssetId { clip_id, .. }
             | Self::EffectKeyColor { clip_id, .. }
             | Self::AudioEnabled { clip_id, .. }
+            | Self::ScaleAudioVolume { clip_id, .. }
             | Self::AudioVolume { clip_id, .. }
             | Self::AudioPan { clip_id, .. }
             | Self::AudioFade { clip_id, .. }

@@ -532,10 +532,26 @@ impl NormalizedAudio {
     }
 }
 
+/// Linear gain from the absolute sample peak across all channels.
+pub fn normalize_peak_gain(peak: f32, target_dbfs: f32) -> f32 {
+    if !peak.is_finite() || peak <= 0.0 || !target_dbfs.is_finite() {
+        return 1.0;
+    }
+
+    (10_f32.powf(target_dbfs / 20.0) / peak).min(f32::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{LoudnessMeter, Pass1Meter};
     use crate::AudioError;
+
+    #[test]
+    fn peak_gain_ignores_silence_and_targets_absolute_dbfs() {
+        assert_eq!(super::normalize_peak_gain(0.0, -3.0), 1.0);
+        assert_eq!(super::normalize_peak_gain(f32::NAN, -3.0), 1.0);
+        assert!((super::normalize_peak_gain(0.5, -3.0) - 1.4158915).abs() < 1e-6);
+    }
 
     fn deterministic_blocks(rate: u32, frames: usize) -> (Vec<f32>, Vec<f32>) {
         let mut left = Vec::with_capacity(frames);

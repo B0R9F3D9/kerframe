@@ -222,6 +222,15 @@ fn audio_clip_rows<'a>(
                 })),
             ),
         ),
+        selector_row(
+            host,
+            "Peak",
+            host.insp_segment_button(
+                "Normalize −3 dB",
+                false,
+                Message::InspectorNormalizePeak(clip_id.clone()),
+            ),
+        ),
         scrub_row(
             host,
             "Volume",

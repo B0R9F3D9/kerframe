@@ -227,6 +227,23 @@ fn apply_audio_property(clip: &mut Clip, change: &PropertyChange) -> Option<Resu
             clip.audio.enabled = *enabled;
             Ok(())
         }
+        PropertyChange::ScaleAudioVolume { multiplier, .. } => {
+            if !multiplier.is_finite() || *multiplier < 0.0 {
+                return Some(Err(CoreError::validation("invalid volume multiplier")));
+            }
+
+            let scale = |v: &mut f32| *v = (*v * multiplier).clamp(0.0, 16.0);
+            match &mut clip.audio.volume {
+                Animated::Static(value) => scale(value),
+                Animated::Keyframed(keys) => {
+                    for key in keys {
+                        scale(&mut key.value);
+                    }
+                }
+            }
+
+            Ok(())
+        }
         PropertyChange::AudioVolume { value, .. } => {
             clip.audio.volume = Animated::Static(*value);
             Ok(())
