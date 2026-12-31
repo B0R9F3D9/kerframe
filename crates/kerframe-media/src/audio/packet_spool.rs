@@ -283,10 +283,10 @@ fn read_packet(file: &mut impl Read) -> Result<AVPacket, MediaError> {
             return Err(overflow());
         }
         #[cfg_attr(
-            windows,
+            all(windows, target_env = "msvc"),
             expect(
                 trivial_numeric_casts,
-                reason = "bindgen maps AVPacketSideDataType to i32 on Windows"
+                reason = "bindgen maps AVPacketSideDataType to i32 with the MSVC target"
             )
         )]
         let kind = raw_kind as ffi::AVPacketSideDataType;
