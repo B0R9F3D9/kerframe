@@ -1961,7 +1961,7 @@ dependencies = [
 
 [[package]]
 name = "kerframe-audio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "audio-stretch",
@@ -1978,7 +1978,7 @@ dependencies = [
 
 [[package]]
 name = "kerframe-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2003,7 +2003,7 @@ dependencies = [
 
 [[package]]
 name = "kerframe-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "schemars",
@@ -2015,7 +2015,7 @@ dependencies = [
 
 [[package]]
 name = "kerframe-design"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "iced",
@@ -2029,7 +2029,7 @@ dependencies = [
 
 [[package]]
 name = "kerframe-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64",
@@ -2059,7 +2059,7 @@ dependencies = [
 
 [[package]]
 name = "kerframe-media"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "cc",
@@ -2082,7 +2082,7 @@ dependencies = [
 
 [[package]]
 name = "kerframe-render"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "image",
@@ -2097,7 +2097,7 @@ dependencies = [
 
 [[package]]
 name = "kerframe-session"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "blake3",
@@ -2127,7 +2127,7 @@ dependencies = [
 
 [[package]]
 name = "kerframe-ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "bytemuck",
