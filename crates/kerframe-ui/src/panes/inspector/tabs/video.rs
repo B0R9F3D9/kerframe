@@ -43,7 +43,7 @@ pub(crate) fn inspector_video_tab<'a>(host: &'a impl InspectorHost) -> Element<'
             host,
             "video.mask",
             "Layer mask",
-            super::mask::mask_rows(host, &id, None, clip.mask.as_ref()),
+            super::mask::mask_rows(host, &id, None, clip.mask.as_ref(), false),
         ),
         section(
             host,

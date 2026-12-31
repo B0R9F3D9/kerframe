@@ -1305,7 +1305,7 @@ fn layer_makes_backdrop_opaque(layer: &PreparedLayer) -> bool {
         && !layer
             .effects
             .iter()
-            .any(|fx| matches!(fx.kind, crate::scene::PreEffect::ChromaKey { .. }))
+            .any(|fx| matches!(fx.kind, crate::scene::LayerEffect::ChromaKey { .. }))
         && layer.geometry.covers_clip_viewport()
         && match &layer.content {
             LayerContent::UnsupportedConstantLuminance => false,

@@ -74,7 +74,7 @@ pub use geometry::{
     LayerGeometry, LayerScreenGeometry, compute_geometry, compute_geometry_with_sar,
     compute_layer_screen_geometry, displayed_source_dimensions, is_supported_input_format,
 };
-pub use options::{PreEffect, SampledColorGrade, SampledEffect, SampledMask, SceneRenderOptions};
+pub use options::{LayerEffect, SampledColorGrade, SampledEffect, SampledMask, SceneRenderOptions};
 pub use prepare::{
     LayerContent, PreparedLayer, PreparedScene, prepare_scene, prepare_scene_with_override,
     prepare_scene_with_override_and_options,

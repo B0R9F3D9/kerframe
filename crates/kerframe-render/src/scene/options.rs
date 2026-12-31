@@ -58,7 +58,12 @@ impl SampledMask {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum PreEffect {
+pub enum LayerEffect {
+    Vignette {
+        amount: f32,
+        midpoint: f32,
+        feather: f32,
+    },
     Grade(SampledColorGrade),
     ChromaKey {
         color: [f32; 3],
@@ -70,6 +75,6 @@ pub enum PreEffect {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SampledEffect {
-    pub kind: PreEffect,
+    pub kind: LayerEffect,
     pub mask: Option<SampledMask>,
 }

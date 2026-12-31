@@ -14,6 +14,7 @@ pub enum AudioEffectTarget {
 pub enum InspectorEffectKind {
     ColorGrade,
     ChromaKey,
+    Vignette,
     DualKawaseBlur,
     DropShadow,
 }

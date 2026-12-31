@@ -10,6 +10,7 @@ pub(super) fn mask_rows<'a>(
     id: &ClipId,
     effect: Option<&EffectId>,
     mask: Option<&Mask>,
+    source_space: bool,
 ) -> Vec<Element<'a, Message>> {
     let set = |value| {
         Message::Property(Box::new(PropertyChange::Mask {
@@ -20,7 +21,7 @@ pub(super) fn mask_rows<'a>(
     };
     let shape = |kind| {
         let mut next = mask.cloned().unwrap_or_else(|| Mask {
-            center: Animated::Static(if effect.is_some() {
+            center: Animated::Static(if source_space {
                 Vec2::new(0.5, 0.5)
             } else {
                 Vec2::ZERO

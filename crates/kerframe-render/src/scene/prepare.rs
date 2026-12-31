@@ -18,7 +18,7 @@ use super::geometry::{
 };
 use super::occlusion::Rect;
 use super::options::{
-    PreEffect, SampledColorGrade, SampledEffect, SampledMask, SceneRenderOptions,
+    LayerEffect, SampledColorGrade, SampledEffect, SampledMask, SceneRenderOptions,
 };
 use super::preview::{PreviewOverride, video_fade_factor_with_override};
 
@@ -454,6 +454,15 @@ fn sample_effects(clip: &Clip, local_time: TimeUs) -> Vec<SampledEffect> {
         .filter(|effect| effect.enabled)
         .filter_map(|effect| {
             let kind = match &effect.kind {
+                EffectKind::Vignette {
+                    amount,
+                    midpoint,
+                    feather,
+                } => LayerEffect::Vignette {
+                    amount: amount.sample(local_time).clamp(0., 1.),
+                    midpoint: midpoint.sample(local_time).clamp(0., 2.),
+                    feather: feather.sample(local_time).clamp(0., 2.),
+                },
                 EffectKind::ColorGrade {
                     exposure,
                     contrast,
@@ -464,7 +473,7 @@ fn sample_effects(clip: &Clip, local_time: TimeUs) -> Vec<SampledEffect> {
                     gamma,
                     gain,
                     ..
-                } => PreEffect::Grade(SampledColorGrade {
+                } => LayerEffect::Grade(SampledColorGrade {
                     exposure: exposure.sample(local_time),
                     contrast: contrast.sample(local_time),
                     saturation: saturation.sample(local_time),
@@ -479,7 +488,7 @@ fn sample_effects(clip: &Clip, local_time: TimeUs) -> Vec<SampledEffect> {
                     similarity,
                     smoothness,
                     spill,
-                } => PreEffect::ChromaKey {
+                } => LayerEffect::ChromaKey {
                     color: [key_color.r, key_color.g, key_color.b],
                     similarity: similarity.sample(local_time).clamp(0.0, 1.0),
                     smoothness: smoothness.sample(local_time).clamp(0.0, 1.0),
@@ -489,10 +498,9 @@ fn sample_effects(clip: &Clip, local_time: TimeUs) -> Vec<SampledEffect> {
             };
             Some(SampledEffect {
                 kind,
-                mask: effect
-                    .mask
-                    .as_ref()
-                    .map(|m| SampledMask::sample(m, local_time, false)),
+                mask: effect.mask.as_ref().map(|m| {
+                    SampledMask::sample(m, local_time, matches!(kind, LayerEffect::Vignette { .. }))
+                }),
             })
         })
         .collect()

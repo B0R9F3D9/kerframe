@@ -791,3 +791,58 @@ fn normalize_volume_preserves_key_times_and_clamps_with_one_undo() -> Result<(),
     assert_eq!(engine.project(), &before);
     Ok(())
 }
+
+#[test]
+fn vignette_defaults_animate_and_invalid_values_roll_back() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut engine = effects_engine();
+    let before = engine.project().clone();
+    let kind: EffectKind = serde_json::from_str(r#"{"type":"vignette"}"#)?;
+    assert_eq!(kind.param(EffectParam::Feather)?, &Animated::Static(0.5));
+    let add = EditCommand::AddEffect {
+        clip_id: "c1".into(),
+        effect: Effect::new("vig".into(), kind),
+        index: None,
+    };
+    let animate = add_kf(
+        "c1",
+        AnimatedProperty::EffectParam {
+            effect_id: "vig".into(),
+            param: EffectParam::Amount,
+        },
+        100_000,
+        AnimatedValue::Float(0.75),
+    );
+
+    apply(
+        &mut engine,
+        "Vignette",
+        vec![
+            add,
+            animate,
+            effect_param_cmd("vig", EffectParam::Midpoint, 1.25),
+        ],
+    );
+    let edited = engine.project().clone();
+    let effect = clip_ref(&engine, "c1")
+        .effects
+        .last()
+        .ok_or("effect missing")?;
+    assert_eq!(
+        effect.kind.param(EffectParam::Amount)?.sample(100_000),
+        0.75
+    );
+    assert_eq!(effect.kind.param(EffectParam::Midpoint)?.sample(0), 1.25);
+
+    for (param, value) in [
+        (EffectParam::Amount, 1.1),
+        (EffectParam::Feather, -0.1),
+        (EffectParam::Midpoint, 2.1),
+    ] {
+        let _ = apply_err(&mut engine, vec![effect_param_cmd("vig", param, value)]);
+        assert_eq!(engine.project(), &edited);
+    }
+    engine.undo()?;
+    assert_eq!(engine.project(), &before);
+    Ok(())
+}

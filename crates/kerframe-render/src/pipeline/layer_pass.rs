@@ -71,7 +71,7 @@ use crate::pipeline::common::{
     max_mip_level_count, sampler_entry, storage_buffer, storage_entry, texture_entry,
 };
 use crate::pipeline::shaders::{LAYER_WGSL, LayerUniforms};
-use crate::scene::{LayerContent, PreEffect, PreparedLayer, SampledEffect, SampledMask};
+use crate::scene::{LayerContent, LayerEffect, PreparedLayer, SampledEffect, SampledMask};
 
 /// Shader specialization variant of the Layer Uber-Shader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -589,13 +589,21 @@ pub(crate) fn effect_uniforms(effect: &SampledEffect) -> LayerUniforms {
         ..Default::default()
     };
     match effect.kind {
-        PreEffect::Grade(cg) => {
+        LayerEffect::Vignette {
+            amount,
+            midpoint,
+            feather,
+        } => {
+            record.row7 = [amount, midpoint, feather, 0.];
+            record.row10[2] = 3.0;
+        }
+        LayerEffect::Grade(cg) => {
             record.row7 = [cg.exposure, cg.contrast, cg.saturation, cg.temperature];
             record.row8 = [cg.tint, cg.lift[0], cg.lift[1], cg.lift[2]];
             record.row9 = [cg.gamma[0], cg.gamma[1], cg.gamma[2], cg.gain[0]];
             record.row10 = [cg.gain[1], cg.gain[2], 1.0, 0.0];
         }
-        PreEffect::ChromaKey {
+        LayerEffect::ChromaKey {
             color,
             similarity,
             smoothness,

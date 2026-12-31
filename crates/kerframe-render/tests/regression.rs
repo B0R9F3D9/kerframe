@@ -1789,3 +1789,46 @@ fn wide_gamut_layers_convert_linear_primaries_and_preserve_alpha() {
         }
     }
 }
+
+#[test]
+fn vignette_uses_unclipped_bounds_and_canvas_mask_without_changing_alpha() -> Result<(), RenderError>
+{
+    let (gpu, compositor) = setup();
+    let mut project = single_layer_project(64);
+    let mut provider = MockProvider::new().with("src", solid_rgba(64, 64, [255, 255, 255, 128]));
+    let clip = clip_mut(&mut project, 0, 0);
+    clip.transform.position = Animated::Static(Vec2::new(0.5, 0.0));
+    let mut vignette = Effect::new(
+        EffectId::from("edge"),
+        EffectKind::Vignette {
+            amount: Animated::Keyframed(vec![
+                Keyframe::new(0, 0., Interpolation::Linear),
+                Keyframe::new(500_000, 1., Interpolation::Linear),
+            ]),
+            midpoint: Animated::Static(0.25),
+            feather: Animated::Static(0.),
+        },
+    );
+    vignette.mask = Some(Mask {
+        size: Animated::Static(Vec2::new(0.5, 1.0)),
+        ..Default::default()
+    });
+    clip.effects.push(vignette);
+
+    for (time, value) in [(0, 255), (250_000, linear_to_srgb8(0.5)), (500_000, 0)] {
+        let frame = compositor.render_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &project,
+            time,
+            &mut provider,
+            64,
+            64,
+        )?;
+
+        assert_pixel_close(&frame, 64, 36, 32, [value, value, value, 128], 2, "falloff");
+        assert_pixel_close(&frame, 64, 46, 32, [255, 255, 255, 128], 2, "center");
+        assert_pixel_close(&frame, 64, 60, 32, [255, 255, 255, 128], 2, "outside mask");
+    }
+    Ok(())
+}

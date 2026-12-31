@@ -131,6 +131,7 @@ fn effects_add_section<'a>(
         add_row = add_row.push(item);
     }
     add_rows.push(add_row.into());
+    add_rows.push(add_button(InspectorEffectKind::Vignette));
     add_rows.push(
         row![
             add_button(InspectorEffectKind::DropShadow),
@@ -163,6 +164,7 @@ fn effect_header_row<'a>(
     let type_name = match header.effect.kind {
         EffectKind::ColorGrade { .. } => "Color Grade",
         EffectKind::ChromaKey { .. } => "Chroma Key",
+        EffectKind::Vignette { .. } => "Vignette",
         EffectKind::DualKawaseBlur { .. } => "Dual Kawase Blur",
         EffectKind::DropShadow { .. } => "Drop Shadow",
     };
@@ -275,6 +277,16 @@ fn effect_body_rows<'a>(
     let effect_id = &effect.id;
     let mut body = Vec::new();
     match &effect.kind {
+        EffectKind::Vignette { .. } => body.extend(effect_param_rows(
+            host,
+            clip_id,
+            effect_id,
+            &[
+                ("Amount", EffectParam::Amount, 0.01),
+                ("Midpoint", EffectParam::Midpoint, 0.01),
+                ("Feather", EffectParam::Feather, 0.01),
+            ],
+        )),
         EffectKind::DualKawaseBlur { .. } => {
             body.extend(effect_param_rows(
                 host,
@@ -351,12 +363,13 @@ fn effect_body_rows<'a>(
             ));
         }
     }
-    if effect_stage(&effect.kind) == 0 {
+    if effect_stage(&effect.kind) == 0 || matches!(effect.kind, EffectKind::Vignette { .. }) {
         body.extend(super::mask::mask_rows(
             host,
             clip_id,
             Some(effect_id),
             effect.mask.as_ref(),
+            effect_stage(&effect.kind) == 0,
         ));
     }
     body

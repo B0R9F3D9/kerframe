@@ -1043,6 +1043,7 @@ impl InspectorField {
                 }
             }
             Self::EffectParam { param, .. } => match param {
+                EffectParam::Amount | EffectParam::Midpoint | EffectParam::Feather => 0.5,
                 EffectParam::Radius => 3.0,
                 EffectParam::OffsetX | EffectParam::OffsetY => 4.0,
                 EffectParam::Blur => 8.0,

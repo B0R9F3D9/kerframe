@@ -15,6 +15,9 @@ use crate::time::TimeUs;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EffectParam {
+    Amount,
+    Midpoint,
+    Feather,
     Radius,
     OffsetX,
     OffsetY,
@@ -37,6 +40,14 @@ pub enum EffectParam {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EffectKind {
+    Vignette {
+        #[serde(default = "static_half")]
+        amount: Animated<f32>,
+        #[serde(default = "static_half")]
+        midpoint: Animated<f32>,
+        #[serde(default = "static_half")]
+        feather: Animated<f32>,
+    },
     DualKawaseBlur {
         #[serde(default = "static_three")]
         radius: Animated<f32>,
@@ -170,6 +181,7 @@ impl EffectKind {
 
     pub fn type_name(&self) -> &'static str {
         match self {
+            Self::Vignette { .. } => "vignette",
             Self::DualKawaseBlur { .. } => "dual_kawase_blur",
             Self::DropShadow { .. } => "drop_shadow",
             Self::ColorGrade { .. } => "color_grade",
@@ -180,7 +192,10 @@ impl EffectKind {
     pub fn supports_param(&self, param: EffectParam) -> bool {
         matches!(
             (self, param),
-            (Self::DualKawaseBlur { .. }, EffectParam::Radius)
+            (
+                Self::Vignette { .. },
+                EffectParam::Amount | EffectParam::Midpoint | EffectParam::Feather
+            ) | (Self::DualKawaseBlur { .. }, EffectParam::Radius)
                 | (
                     Self::DropShadow { .. },
                     EffectParam::OffsetX
@@ -209,6 +224,9 @@ impl EffectKind {
     pub fn param(&self, param: EffectParam) -> Result<&Animated<f32>, CoreError> {
         let type_name = self.type_name();
         match (self, param) {
+            (Self::Vignette { amount, .. }, EffectParam::Amount) => Ok(amount),
+            (Self::Vignette { midpoint, .. }, EffectParam::Midpoint) => Ok(midpoint),
+            (Self::Vignette { feather, .. }, EffectParam::Feather) => Ok(feather),
             (Self::DualKawaseBlur { radius }, EffectParam::Radius) => Ok(radius),
             (Self::DropShadow { offset_x, .. }, EffectParam::OffsetX) => Ok(offset_x),
             (Self::DropShadow { offset_y, .. }, EffectParam::OffsetY) => Ok(offset_y),
@@ -237,6 +255,9 @@ impl EffectKind {
     pub fn param_mut(&mut self, param: EffectParam) -> Result<&mut Animated<f32>, CoreError> {
         let type_name = self.type_name();
         match (self, param) {
+            (Self::Vignette { amount, .. }, EffectParam::Amount) => Ok(amount),
+            (Self::Vignette { midpoint, .. }, EffectParam::Midpoint) => Ok(midpoint),
+            (Self::Vignette { feather, .. }, EffectParam::Feather) => Ok(feather),
             (Self::DualKawaseBlur { radius }, EffectParam::Radius) => Ok(radius),
             (Self::DropShadow { offset_x, .. }, EffectParam::OffsetX) => Ok(offset_x),
             (Self::DropShadow { offset_y, .. }, EffectParam::OffsetY) => Ok(offset_y),
@@ -294,6 +315,15 @@ impl EffectKind {
     /// Applies a transformation to every animated numeric parameter of the effect.
     pub(crate) fn map_f32_params(&mut self, transform: &mut impl FnMut(&mut Animated<f32>)) {
         match self {
+            Self::Vignette {
+                amount,
+                midpoint,
+                feather,
+            } => {
+                for value in [amount, midpoint, feather] {
+                    transform(value);
+                }
+            }
             Self::DualKawaseBlur { radius } => transform(radius),
             Self::DropShadow {
                 offset_x,
@@ -374,6 +404,15 @@ impl EffectKind {
             }
         }
         match self {
+            Self::Vignette {
+                amount,
+                midpoint,
+                feather,
+            } => {
+                clamp(amount, 0., 1.);
+                clamp(midpoint, 0., 2.);
+                clamp(feather, 0., 2.);
+            }
             Self::DualKawaseBlur { radius } => clamp(radius, 0.0, 256.0),
             Self::DropShadow {
                 offset_x,
@@ -420,11 +459,24 @@ impl EffectKind {
     }
 
     pub fn validate(&self, duration_us: TimeUs) -> Result<(), CoreError> {
+        let scalar = |param: &Animated<f32>, low, high, name| {
+            param.validate_with(duration_us, |value| {
+                finite_in_range(*value, low, high, name)
+            })
+        };
+
         match self {
+            Self::Vignette {
+                amount,
+                midpoint,
+                feather,
+            } => {
+                scalar(amount, 0., 1., "amount")?;
+                scalar(midpoint, 0., 2., "midpoint")?;
+                scalar(feather, 0., 2., "feather")?;
+            }
             Self::DualKawaseBlur { radius } => {
-                radius.validate_with(duration_us, |value| {
-                    finite_in_range(*value, 0.0, 256.0, "radius")
-                })?;
+                scalar(radius, 0.0, 256.0, "radius")?;
             }
             Self::DropShadow {
                 offset_x,
@@ -432,18 +484,10 @@ impl EffectKind {
                 blur,
                 opacity,
             } => {
-                offset_x.validate_with(duration_us, |value| {
-                    finite_in_range(*value, -1024.0, 1024.0, "offset_x")
-                })?;
-                offset_y.validate_with(duration_us, |value| {
-                    finite_in_range(*value, -1024.0, 1024.0, "offset_y")
-                })?;
-                blur.validate_with(duration_us, |value| {
-                    finite_in_range(*value, 0.0, 256.0, "blur")
-                })?;
-                opacity.validate_with(duration_us, |value| {
-                    finite_in_range(*value, 0.0, 1.0, "opacity")
-                })?;
+                scalar(offset_x, -1024.0, 1024.0, "offset_x")?;
+                scalar(offset_y, -1024.0, 1024.0, "offset_y")?;
+                scalar(blur, 0.0, 256.0, "blur")?;
+                scalar(opacity, 0.0, 1.0, "opacity")?;
             }
             Self::ColorGrade {
                 exposure,
@@ -463,21 +507,11 @@ impl EffectKind {
                         "color_grade lut_asset_id must not be empty",
                     ));
                 }
-                exposure.validate_with(duration_us, |value| {
-                    finite_in_range(*value, -10.0, 10.0, "exposure")
-                })?;
-                contrast.validate_with(duration_us, |value| {
-                    finite_in_range(*value, 0.0, 4.0, "contrast")
-                })?;
-                saturation.validate_with(duration_us, |value| {
-                    finite_in_range(*value, 0.0, 4.0, "saturation")
-                })?;
-                temperature.validate_with(duration_us, |value| {
-                    finite_in_range(*value, -1.0, 1.0, "temperature")
-                })?;
-                tint.validate_with(duration_us, |value| {
-                    finite_in_range(*value, -1.0, 1.0, "tint")
-                })?;
+                scalar(exposure, -10.0, 10.0, "exposure")?;
+                scalar(contrast, 0.0, 4.0, "contrast")?;
+                scalar(saturation, 0.0, 4.0, "saturation")?;
+                scalar(temperature, -1.0, 1.0, "temperature")?;
+                scalar(tint, -1.0, 1.0, "tint")?;
                 let validate_color =
                     |animated: &Animated<[f32; 3]>, min: f32, max: f32, name: &str| {
                         animated.validate_with(duration_us, |value| {
@@ -508,15 +542,9 @@ impl EffectKind {
                         "chroma key color channels must be within [0.0; 1.0]",
                     ));
                 }
-                similarity.validate_with(duration_us, |value| {
-                    finite_in_range(*value, 0.0, 1.0, "similarity")
-                })?;
-                smoothness.validate_with(duration_us, |value| {
-                    finite_in_range(*value, 0.0, 1.0, "smoothness")
-                })?;
-                spill.validate_with(duration_us, |value| {
-                    finite_in_range(*value, 0.0, 1.0, "spill")
-                })?;
+                scalar(similarity, 0.0, 1.0, "similarity")?;
+                scalar(smoothness, 0.0, 1.0, "smoothness")?;
+                scalar(spill, 0.0, 1.0, "spill")?;
             }
         }
         Ok(())

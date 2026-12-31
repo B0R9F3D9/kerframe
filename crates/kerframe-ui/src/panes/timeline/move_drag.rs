@@ -838,6 +838,15 @@ fn visit_effect_keyframes(
     visit: &mut impl FnMut(TimeUs),
 ) {
     match kind {
+        EffectKind::Vignette {
+            amount,
+            midpoint,
+            feather,
+        } => {
+            for value in [amount, midpoint, feather] {
+                visit_keyframes_in_range(value, low, high, visit);
+            }
+        }
         EffectKind::DualKawaseBlur { radius } => {
             visit_keyframes_in_range(radius, low, high, visit);
         }

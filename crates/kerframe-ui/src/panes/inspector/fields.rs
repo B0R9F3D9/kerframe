@@ -83,6 +83,8 @@ pub(crate) fn update_track(
 
 pub(crate) fn effect_param_range(param: EffectParam) -> (f32, f32) {
     match param {
+        EffectParam::Amount => (0., 1.),
+        EffectParam::Midpoint | EffectParam::Feather => (0., 2.),
         EffectParam::Radius | EffectParam::Blur => (0.0, 256.0),
         EffectParam::OffsetX | EffectParam::OffsetY => (-1024.0, 1024.0),
         EffectParam::Opacity
@@ -209,6 +211,11 @@ pub(crate) fn inspector_effect_kind(kind: InspectorEffectKind) -> EffectKind {
             smoothness: Animated::Static(0.1),
             spill: Animated::Static(0.5),
         },
+        InspectorEffectKind::Vignette => EffectKind::Vignette {
+            amount: Animated::Static(0.5),
+            midpoint: Animated::Static(0.5),
+            feather: Animated::Static(0.5),
+        },
         InspectorEffectKind::DualKawaseBlur => EffectKind::DualKawaseBlur {
             radius: Animated::Static(3.0),
         },
@@ -226,6 +233,7 @@ pub(crate) fn inspector_effect_kind_label(kind: InspectorEffectKind) -> &'static
     match kind {
         InspectorEffectKind::ColorGrade => "Color Grade",
         InspectorEffectKind::ChromaKey => "Chroma Key",
+        InspectorEffectKind::Vignette => "Vignette",
         InspectorEffectKind::DualKawaseBlur => "Blur",
         InspectorEffectKind::DropShadow => "Drop Shadow",
     }
@@ -235,13 +243,24 @@ pub(crate) fn inspector_effect_kind_label(kind: InspectorEffectKind) -> &'static
 pub(crate) fn effect_stage(kind: &EffectKind) -> u8 {
     match kind {
         EffectKind::ColorGrade { .. } | EffectKind::ChromaKey { .. } => 0,
-        EffectKind::DualKawaseBlur { .. } | EffectKind::DropShadow { .. } => 1,
+        EffectKind::Vignette { .. }
+        | EffectKind::DualKawaseBlur { .. }
+        | EffectKind::DropShadow { .. } => 1,
     }
 }
 
 pub(crate) fn reset_effect_commands(clip: &Clip, effect: &Effect) -> Vec<EditCommand> {
     let mut builder = EffectResetBuilder::new(&clip.id, &effect.id);
     match &effect.kind {
+        EffectKind::Vignette { .. } => {
+            for param in [
+                EffectParam::Amount,
+                EffectParam::Midpoint,
+                EffectParam::Feather,
+            ] {
+                builder.scalar(param, 0.5);
+            }
+        }
         EffectKind::DualKawaseBlur { .. } => {
             builder.scalar(EffectParam::Radius, 3.0);
         }

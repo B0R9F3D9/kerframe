@@ -408,6 +408,7 @@ fn pre_effects(layer: LayerUniforms, color: vec4<f32>, uv: vec2<f32>, dx: vec2<f
     let dims = select(size, size.yx, (u32(layer.row5.w) & 1u) == 1u);
     for (var i = 0u; i < u32(layer.row6.w); i++) {
         let fx = layers[u32(layer.row6.z) + i];
+        if fx.row10.z == 3.0 { continue; }
         let weight = mask_alpha(fx.row0, fx.row1, uv * dims, dims, dx * dims, dy * dims);
         var processed: vec4<f32>;
         if fx.row10.z == 2.0 {
@@ -418,6 +419,29 @@ fn pre_effects(layer: LayerUniforms, color: vec4<f32>, uv: vec2<f32>, dx: vec2<f
         result = mix(result, processed, weight);
     }
     return result;
+}
+
+// Full transformed bounds keep the falloff stationary as the layer crosses canvas edges.
+fn spatial_effects(layer: LayerUniforms, color: vec4<f32>, pixel: vec2<f32>) -> vec4<f32> {
+    let center = layer.row0.xy + 0.5 * (layer.row0.zw + layer.row1.xy);
+    let extent = max(abs(layer.row0.zw) + abs(layer.row1.xy), vec2<f32>(1e-6));
+    let ndc = (pixel / layer.row5.xy - 0.5) * vec2<f32>(2.0, -2.0);
+    let distance = length(2.0 * (ndc - center) / extent);
+    var rgb = color.rgb;
+    for (var i = 0u; i < u32(layer.row6.w); i++) {
+        let fx = layers[u32(layer.row6.z) + i];
+        if fx.row10.z != 3.0 || fx.row7.x <= 0.0 { continue; }
+        let midpoint = fx.row7.y;
+        let half_width = fx.row7.z * 0.5;
+        var falloff = select(0.0, 1.0, distance > midpoint);
+        if midpoint + half_width > midpoint - half_width {
+            falloff = smoothstep(midpoint - half_width, midpoint + half_width, distance);
+        }
+        let weight = mask_alpha(fx.row0, fx.row1, pixel, layer.row5.xy,
+                                vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0));
+        rgb *= 1.0 - weight * fx.row7.x * falloff;
+    }
+    return vec4<f32>(rgb, color.a);
 }
 
 @fragment
@@ -495,7 +519,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
     let coverage_mask = mask_alpha(layer.row7, layer.row8, in.position.xy, layer.row5.xy,
                                    vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0));
-    let layer_color = combined * (coverage_mask * clamp(layer.row3.x, 0.0, 1.0));
+    let masked = combined * (coverage_mask * clamp(layer.row3.x, 0.0, 1.0));
+    let layer_color = spatial_effects(layer, masked, in.position.xy);
 
     if BACKDROP_MULTIPLY {
         // Zero premultiplied coverage (empty AA corners / opacity 0) must not touch the work
