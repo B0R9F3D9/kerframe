@@ -82,6 +82,7 @@ jobs:
               - 'about.toml'
               - 'assets/fonts/**'
               - 'vendor/**/LICENSE'
+              - 'vendor/svt-av1/*.patch'
               - 'LICENSE'
               - 'NOTICE-MIT'
               - 'Makefile'
@@ -182,6 +183,15 @@ jobs:
           cargo build --locked --all-features -p kerframe-cli
           target/debug/kerframe doctor --skip-encoder-probe --output "$RUNNER_TEMP/doctor-bundle.zip"
           target/debug/kerframe bench --resolution 1080p --frames 12 --warmup 2 --format nv12 --json > "$RUNNER_TEMP/bench.json"
+      - name: Collect macOS export crash reports
+        if: failure() && runner.os == 'macOS'
+        shell: bash
+        run: |
+          shopt -s nullglob
+          reports=("$HOME"/Library/Logs/DiagnosticReports/native_export-*.ips)
+          if (( ${#reports[@]} )); then
+            cp "${reports[@]}" "$RUNNER_TEMP/"
+          fi
       - name: Upload diagnostics
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -191,6 +201,7 @@ jobs:
             ${{ runner.temp }}/doctor-bundle.zip
             ${{ runner.temp }}/bench.json
             target/nextest/ci/junit.xml
+            ${{ runner.temp }}/native_export-*.ips
           if-no-files-found: ignore
       - name: Test and timing summary
         if: always()

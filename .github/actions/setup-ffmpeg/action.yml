@@ -140,7 +140,7 @@ runs:
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/ffmpeg8-gpl
-        key: macos-gpl-${{ runner.arch }}-8.0.1-${{ hashFiles('scripts/ci/macos-ffmpeg.sh', 'scripts/ci/media-sources.tsv') }}
+        key: macos-gpl-${{ runner.arch }}-8.0.1-${{ hashFiles('scripts/ci/macos-ffmpeg.sh', 'scripts/ci/media-sources.tsv', 'vendor/svt-av1/*.patch') }}
 
     - name: Build macOS GPL libraries
       if: runner.os == 'macOS' && steps.mac-gpl.outputs.cache-hit != 'true'
