@@ -24,12 +24,7 @@ pub(crate) fn top_menu_file_groups() -> Vec<TopMenuGroup> {
         vec![
             ("New Project", Message::NewProject, None, None),
             ("Open…", Message::OpenProject, None, None),
-            (
-                "Open Recent",
-                Message::OpenRecentMenu,
-                None,
-                Some("›".to_owned()),
-            ),
+            ("Open Recent", Message::OpenRecentMenu, None, None),
         ],
         vec![
             ("Save", Message::RequestSave, None, None),

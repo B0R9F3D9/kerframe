@@ -1,5 +1,6 @@
 //! Timeline canvas decoration drawing shared by the program and overlay passes.
 
+use kerframe_design::icons::Icon;
 use std::collections::BTreeSet;
 
 use iced::mouse::ScrollDelta;
@@ -316,8 +317,14 @@ fn draw_new_track_overlay(
         TrackKind::OverlayText => "T",
     };
     let next_number = tracks.iter().filter(|track| track.kind == kind).count() + 1;
-    let mut row_label = canvas::Text::from(format!("+ {prefix}{next_number}"));
-    row_label.position = Point::new(8.0 * scale, row_top + 4.0 * scale);
+    Icon::Plus.draw(
+        frame,
+        Point::new(8. * scale, row_top + 5. * scale),
+        12. * scale,
+        tokens.ui.text_primary.to_iced(),
+    );
+    let mut row_label = canvas::Text::from(format!("{prefix}{next_number}"));
+    row_label.position = Point::new(22.0 * scale, row_top + 4.0 * scale);
     row_label.color = tokens.ui.text_primary.to_iced();
     row_label.size = (11.0 * scale).into();
     row_label.font = fonts::GEIST_MONO;

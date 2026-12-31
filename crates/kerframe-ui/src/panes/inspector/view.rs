@@ -64,7 +64,7 @@ pub(crate) fn inspector_selection_header(host: &impl InspectorHost) -> Element<'
     };
     let multi = host.insp_selected_clip_count();
     let badge = if multi > 1 {
-        format!("{multi} selected · editing primary")
+        format!("{multi} selected, editing primary")
     } else {
         String::new()
     };

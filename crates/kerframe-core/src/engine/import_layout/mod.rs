@@ -57,7 +57,7 @@ fn audio_track_name(ordinal: usize, stream: &AudioStreamInfo) -> String {
         .as_deref()
         .map(str::trim)
         .filter(|language| !language.is_empty() && !language.eq_ignore_ascii_case("und"));
-    let base = format!("Audio {ordinal} · S{}", stream.stream_index);
+    let base = format!("Audio {ordinal} | S{}", stream.stream_index);
     match language {
         Some(language) => format!("{base} ({language})"),
         None => base,

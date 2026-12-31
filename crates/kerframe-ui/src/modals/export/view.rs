@@ -7,6 +7,7 @@ use iced::{
 };
 use kerframe_core::Project;
 use kerframe_core::export::EncoderInfo;
+use kerframe_design::icons::Icon;
 
 use super::{BUILTIN_PRESETS, ExportModalMessage as M, ExportModalState as State, fields, monitor};
 use kerframe_design::{
@@ -143,7 +144,7 @@ fn header<'a>(state: &'a State, t: &'a Theme) -> View<'a> {
             .width(Fill)
             .wrapping(text::Wrapping::None),
         action(t, "Copy JSON", Some(M::CopyConfigJson), style::button_ghost),
-        button(container(text("×").size(18. * s)).center(Fill))
+        button(container(Icon::X.view(16. * s)).center(Fill))
             .width(28. * s)
             .height(28. * s)
             .padding(0)

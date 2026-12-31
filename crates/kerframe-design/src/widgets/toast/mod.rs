@@ -2,6 +2,7 @@ mod ring;
 #[cfg(test)]
 mod tests;
 
+use crate::icons::Icon;
 use iced::{
     Alignment, Color, Element, Fill, Length,
     widget::{Space, button, container, mouse_area, opaque, shader, stack, text},
@@ -247,15 +248,8 @@ fn toast_close_button<'a, M: Clone + 'a>(
             .height(size),
         );
     }
-    let close = close.push(
-        container(
-            text("×")
-                .line_height(text::LineHeight::Relative(1.))
-                .size(15. * s)
-                .color(ui.text_primary.to_iced()),
-        )
-        .center(size),
-    );
+    let close =
+        close.push(container(Icon::X.view(14. * s).color(ui.text_primary.to_iced())).center(size));
     button(close)
         .padding(0)
         .width(size)

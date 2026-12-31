@@ -205,18 +205,18 @@ impl ExplorerListModel<'_> {
         let y = cell.y + 8. * s;
         let info = match details.metadata.as_deref() {
             Some(m) if kind == EntryKind::Images => format!(
-                "{}×{} · {}",
+                "{}×{} | {}",
                 m.width,
                 m.height,
                 name.rsplit('.').next().unwrap_or_default().to_uppercase()
             ),
             Some(m) if kind == EntryKind::Audio => format!(
-                "{} · {}k",
+                "{} | {}k",
                 clock(m.duration_us),
                 m.audio_streams.first().map_or(0, |v| v.sample_rate / 1000)
             ),
             Some(m) => format!(
-                "{} · {}p{:.0}",
+                "{} | {}p{:.0}",
                 clock(m.duration_us),
                 m.height,
                 m.fps.map_or(0., |v| v.as_f64())

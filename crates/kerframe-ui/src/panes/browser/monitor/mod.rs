@@ -16,6 +16,7 @@ use iced::{Fill, Length, Theme};
 use iced::{Point, Rectangle, Size, mouse, widget::canvas};
 use kerframe_core::{AssetKind, TimeUs};
 use kerframe_design::fonts;
+use kerframe_design::icons::Icon;
 use kerframe_design::style;
 use kerframe_design::theme::ThemeTokens;
 use kerframe_design::widgets::elided;
@@ -170,7 +171,7 @@ fn format_timecode(us: TimeUs) -> String {
 
 pub(crate) fn source_timecode_label(position: TimeUs, start: TimeUs, end: TimeUs) -> String {
     format!(
-        "{} • {} – {}",
+        "{} | {} – {}",
         format_timecode(position),
         format_timecode(start),
         format_timecode(end)
@@ -307,37 +308,12 @@ impl canvas::Program<Message> for Wave<'_> {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         let scale = self.tokens.ui_scale.min(bounds.height / 96.);
         let color = self.tokens.ui.accent.to_iced();
-        let icon = canvas::Path::new(|builder| {
-            let x = bounds.width / 2.0;
-            builder.move_to(Point::new(x - 18.0 * scale, 15.0 * scale));
-            for (dx, y) in [
-                (-10.0, 15.0),
-                (0.0, 6.0),
-                (0.0, 36.0),
-                (-10.0, 27.0),
-                (-18.0, 27.0),
-            ] {
-                builder.line_to(Point::new(x + dx * scale, y * scale));
-            }
-            builder.close();
-        });
-        frame.fill(&icon, color);
-        for radius in [6.0, 12.0] {
-            let wave = canvas::Path::new(|builder| {
-                let x = bounds.width / 2.0 + 5.0 * scale;
-                builder.move_to(Point::new(x, (21.0 - radius) * scale));
-                builder.quadratic_curve_to(
-                    Point::new(x + radius * scale, 21.0 * scale),
-                    Point::new(x, (21.0 + radius) * scale),
-                );
-            });
-            frame.stroke(
-                &wave,
-                canvas::Stroke::default()
-                    .with_width(2.0 * scale)
-                    .with_color(color),
-            );
-        }
+        Icon::Volume2.draw(
+            &mut frame,
+            Point::new(bounds.width / 2. - 18. * scale, 3. * scale),
+            36. * scale,
+            color,
+        );
         let target_blocks = bounds.width.round().max(1.0) as usize;
         if let Some(level) = self.source.peaks.load_full().or_else(|| {
             self.timeline_media

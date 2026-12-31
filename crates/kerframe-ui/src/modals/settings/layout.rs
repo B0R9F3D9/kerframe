@@ -6,6 +6,7 @@ use iced::{
     Alignment, Fill, Font,
     widget::{button, column, container, row, scrollable, space, text, text_input},
 };
+use kerframe_design::icons::Icon;
 use kerframe_design::{fonts, style, theme::ThemeTokens as Theme};
 
 pub const SIDEBAR_WIDTH: f32 = 230.;
@@ -42,16 +43,11 @@ fn sidebar_search<'a>(a: &'a State, t: &'a Theme) -> View<'a> {
         });
     let search = iced::widget::stack![
         search,
-        container(
-            iced::widget::canvas(SearchIcon(t))
-                .width(14. * s)
-                .height(14. * s)
-        )
-        .padding(8. * s)
+        container(Icon::Search.view(14. * s).color(t.ui.text_muted.to_iced())).padding(8. * s)
     ];
     let mut tools = row![search].align_y(Alignment::Center);
     if !a.query.is_empty() {
-        tools = tools.push(action(t, "×", Some(M::Search(String::new())), true));
+        tools = tools.push(super::widgets::clear_button(t, M::Search(String::new())));
     }
     container(tools).padding(12. * t.ui_scale).into()
 }
@@ -132,9 +128,9 @@ fn sidebar<'a>(a: &'a State, t: &'a Theme, counts: [usize; 11]) -> View<'a> {
         divider(t, false),
         container(
             text(if cfg!(target_os = "macos") {
-                "Esc  Close    ·    Cmd+F  Search"
+                "Esc  Close    |    Cmd+F  Search"
             } else {
-                "Esc  Close    ·    Ctrl+F  Search"
+                "Esc  Close    |    Ctrl+F  Search"
             })
             .size(11. * s)
             .color(t.ui.text_muted.to_iced())
@@ -181,7 +177,7 @@ pub fn modal_shell<'a>(a: &'a State, t: &'a Theme, window: iced::Size) -> View<'
             (modified && !search).then_some(M::ResetTab),
             false
         ),
-        button(container(text("×").size(18. * s)).center(Fill))
+        button(container(Icon::X.view(16. * s)).center(Fill))
             .width(28. * s)
             .height(28. * s)
             .padding(0)
@@ -240,36 +236,4 @@ pub fn modal_shell<'a>(a: &'a State, t: &'a Theme, window: iced::Size) -> View<'
         .clip(true)
         .style(|_| style::modal_card(t))
         .into()
-}
-
-struct SearchIcon<'a>(&'a Theme);
-impl iced::widget::canvas::Program<M> for SearchIcon<'_> {
-    type State = ();
-    fn draw(
-        &self,
-        _: &(),
-        renderer: &iced::Renderer,
-        _: &iced::Theme,
-        bounds: iced::Rectangle,
-        _: iced::mouse::Cursor,
-    ) -> Vec<iced::widget::canvas::Geometry> {
-        use iced::widget::canvas;
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
-        let s = self.0.ui_scale;
-        let stroke = canvas::Stroke::default()
-            .with_width(1.4 * s)
-            .with_color(self.0.ui.text_secondary.to_iced());
-        frame.stroke(
-            &canvas::Path::circle(iced::Point::new(5.8 * s, 5.8 * s), 4.4 * s),
-            stroke,
-        );
-        frame.stroke(
-            &canvas::Path::line(
-                iced::Point::new(9. * s, 9. * s),
-                iced::Point::new(13. * s, 13. * s),
-            ),
-            stroke,
-        );
-        vec![frame.into_geometry()]
-    }
 }

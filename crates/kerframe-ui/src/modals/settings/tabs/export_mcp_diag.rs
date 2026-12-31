@@ -90,11 +90,9 @@ pub(crate) fn export(p: &mut Page<'_>) {
             p.push(
                 row![
                     text(&item.name).width(Fill).size(13. * t.ui_scale),
-                    action(
+                    super::super::widgets::clear_button(
                         t,
-                        "×",
-                        Some(M::DeleteExportTemplate(item.path.clone())),
-                        true
+                        M::DeleteExportTemplate(item.path.clone())
                     )
                 ]
                 .align_y(Alignment::Center)

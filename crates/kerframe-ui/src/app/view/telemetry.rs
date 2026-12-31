@@ -11,6 +11,7 @@ use iced::{Alignment, Element, Fill, Length};
 use kerframe_core::settings::ZeroCopyPolicy;
 use kerframe_core::telemetry::{ActiveRenderPath, ZeroCopyPath};
 use kerframe_design::fonts;
+use kerframe_design::icons::Icon;
 use kerframe_design::style;
 use kerframe_design::theme::{HexColor, PaletteColor};
 use kerframe_design::widgets::elided::{self, ElidedText};
@@ -244,7 +245,7 @@ impl App {
                 .color(self.tokens.ui.text_primary.to_iced()),
             container(
                 self.mono(format!(
-                    "Last: {:.1} ms · p95: {:.1} ms · Peak: {:.1} ms · Budget: {:.2} ms",
+                    "Last: {:.1} ms | p95: {:.1} ms | Peak: {:.1} ms | Budget: {:.2} ms",
                     last.total() / 1000.,
                     p95 / 1000.,
                     peak / 1000.,
@@ -255,7 +256,7 @@ impl App {
             .width(Fill)
             .clip(true),
             self.hud_button("Purge RAM/VRAM Cache", Message::PurgeMemory),
-            self.hud_button("×", Message::CloseHud)
+            self.dismiss_button(style::COMPACT_HEIGHT, Message::CloseHud)
         ]
         .align_y(iced::Center)
         .spacing(10. * s);
@@ -332,7 +333,7 @@ impl App {
         {
             legend = legend.push(
                 column![
-                    self.label(format!("● {stage}")).color(color),
+                    self.label(*stage).color(color),
                     self.mono(format!("{:.2}", us / 1000.))
                 ]
                 .spacing(2. * s)
@@ -357,7 +358,7 @@ impl App {
 
         column![
             row![
-                title("Frame Time · 120 frames"),
+                title("Frame Time | 120 frames"),
                 space::horizontal(),
                 self.label("CPU submit")
             ],
@@ -402,7 +403,7 @@ impl App {
 
         let mut details = column![
             title("Pipeline"),
-            self.label(format!("{} · {}", g.adapter_name, g.backend)),
+            self.label(format!("{} | {}", g.adapter_name, g.backend)),
             self.label(format!(
                 "Decode → {} → {path} → Output {}",
                 self.path_name(),
@@ -454,7 +455,7 @@ impl App {
                 "Audio: off".into()
             } else {
                 format!(
-                    "{} · {} · {} kHz",
+                    "{} | {} | {} kHz",
                     a.device_name,
                     a.host,
                     a.device_rate_hz as f32 / 1000.
@@ -496,7 +497,7 @@ impl App {
             self.label("Resources & Caches")
                 .color(self.tokens.ui.text_primary.to_iced()),
             self.label(format!(
-                "HW Dec {} · HW Enc {} · IO {:.0}% · VRAM {vram}",
+                "HW Dec {} | HW Enc {} | IO {:.0}% | VRAM {vram}",
                 leases(b.hw_decode_active, b.hw_decode_limit),
                 leases(b.hw_encode_active, b.hw_encode_limit),
                 b.io_budget_used_permille as f32 / 10.
@@ -671,7 +672,7 @@ impl App {
         let c = &self.snapshot.project().canvas;
         vec![
             self.mono(format!(
-                "{}×{} · {} fps",
+                "{}×{} | {} fps",
                 c.width,
                 c.height,
                 crate::format::fps(c.fps)
@@ -707,16 +708,12 @@ impl App {
             ))
             .into(),
             self.status_bar_divider(s),
-            row![
-                self.label("●").color(health.to_iced()),
-                self.mono(if ring.len == 0 {
-                    "— ms".into()
-                } else {
-                    format!("{:.1} ms", x.total() / 1000.)
-                })
-            ]
-            .spacing(5. * s)
-            .align_y(iced::Center)
+            self.mono(if ring.len == 0 {
+                "— ms".into()
+            } else {
+                format!("{:.1} ms", x.total() / 1000.)
+            })
+            .color(health.to_iced())
             .into(),
             self.status_widget(s),
         ]
@@ -730,7 +727,7 @@ impl App {
         let name = g.adapter_name.trim_start_matches("NVIDIA GeForce ");
         vec![
             self.label(format!(
-                "{} · {}",
+                "{} | {}",
                 name.chars().take(26).collect::<String>(),
                 g.backend
             ))
@@ -746,7 +743,7 @@ impl App {
         let t = &self.hud.snapshot;
         vec![
             self.mono(format!(
-                "L2 {} · L3 {}",
+                "L2 {} | L3 {}",
                 bytes(t.caches.l2.used_bytes),
                 bytes(t.caches.l3.usage.used_bytes)
             ))
@@ -777,9 +774,9 @@ impl App {
             Mcp::Disabled => ("MCP off".to_owned(), ui.text_muted),
             Mcp::Starting => ("MCP …".to_owned(), ui.text_muted),
             Mcp::Error(_) => ("MCP err".to_owned(), ui.danger),
-            Mcp::Socket(_) => ("MCP ipc ●".to_owned(), ui.success),
+            Mcp::Socket(_) => ("MCP ipc".to_owned(), ui.success),
             Mcp::Loopback { endpoint, .. } => (
-                format!("MCP :{} ●", endpoint.rsplit(':').next().unwrap_or_default()),
+                format!("MCP :{}", endpoint.rsplit(':').next().unwrap_or_default()),
                 ui.success,
             ),
         };
@@ -819,9 +816,15 @@ impl App {
     fn status_bar_jobs_button<'a>(&'a self, s: f32) -> Element<'a, Message> {
         let ui = &self.tokens.ui;
         let n = self.hud.jobs.active_count();
+        let color = if n > 0 { ui.accent } else { ui.text_muted }.to_iced();
+
         button(
-            self.label(format!("{}Jobs: {n} ▾", if n > 0 { "● " } else { "" }))
-                .color(if n > 0 { ui.accent } else { ui.text_muted }.to_iced()),
+            row![
+                self.label(format!("Jobs: {n}")).color(color),
+                Icon::ChevronDown.view(14. * s).color(color)
+            ]
+            .spacing(3. * s)
+            .align_y(iced::Center),
         )
         .padding([0., 8. * s])
         .style(|_, st| style::button_ghost(&self.tokens, st))
@@ -839,7 +842,7 @@ impl App {
         .unwrap_or_default();
         let [d, u, m, o, v] = x.stages().map(|n| n / 1000.);
         format!(
-            "Telemetry Drawer ({chord})\n{} · {} · {}\nDecode {d:.2} / Upload {u:.2} / Composite {m:.2} / Output {o:.2} / UI {v:.2} ms",
+            "Telemetry Drawer ({chord})\n{} | {} | {}\nDecode {d:.2} / Upload {u:.2} / Composite {m:.2} / Output {o:.2} / UI {v:.2} ms",
             g.adapter_name,
             g.backend,
             self.path_name()

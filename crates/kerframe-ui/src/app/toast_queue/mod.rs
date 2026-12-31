@@ -146,7 +146,7 @@ impl App {
             .count();
         if count > 0 {
             self.show_notice(
-                format!("Offline media · {count}"),
+                format!("Offline media ({count})"),
                 ToastKind::Warning,
                 Some(ToastAction::RelinkMedia),
                 None,

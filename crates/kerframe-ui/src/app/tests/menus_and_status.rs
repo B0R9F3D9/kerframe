@@ -141,7 +141,7 @@ fn history_panel_renders_ui_and_mcp_bracketed_badges_across_undo()
         status: McpBridgeStatus::Socket("local".into()),
     });
     let labels = collect_labels(&app)?;
-    assert!(labels.iter().any(|text| text == "MCP ipc ●"), "{labels:?}");
+    assert!(labels.iter().any(|text| text == "MCP ipc"), "{labels:?}");
     assert!(labels.iter().any(|text| text == "[UI]"), "{labels:?}");
     assert!(labels.iter().any(|text| text == "[MCP]"), "{labels:?}");
     assert!(labels.iter().any(|text| text == "human edit"), "{labels:?}");

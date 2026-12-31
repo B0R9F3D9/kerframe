@@ -13,6 +13,7 @@ use iced::widget::{button, column, container, row, space, text, text_input};
 use iced::widget::{mouse_area, opaque, responsive, stack};
 use iced::{Alignment, Element, Fill, Length};
 use iced::{Background, Border};
+use kerframe_design::icons::Icon;
 use kerframe_design::style;
 use kerframe_design::style::button_ghost;
 use kerframe_design::widgets::controls::{ButtonSize, ButtonVariant};
@@ -200,11 +201,11 @@ impl App {
         );
         let replay = match candidate.source {
             kerframe_session::RecoverySource::CheckpointWithJournal { replayed_ops, .. } => {
-                format!(" · {replayed_ops} journal ops")
+                format!(" | {replayed_ops} journal ops")
             }
-            kerframe_session::RecoverySource::CheckpointOnly => " · checkpoint".to_owned(),
-            kerframe_session::RecoverySource::EmergencyDump => " · emergency dump".to_owned(),
-            kerframe_session::RecoverySource::RollingAutosave => " · rolling autosave".to_owned(),
+            kerframe_session::RecoverySource::CheckpointOnly => " | checkpoint".to_owned(),
+            kerframe_session::RecoverySource::EmergencyDump => " | emergency dump".to_owned(),
+            kerframe_session::RecoverySource::RollingAutosave => " | rolling autosave".to_owned(),
         };
         let mut info = column![
             row![
@@ -224,7 +225,7 @@ impl App {
             .align_y(Alignment::Center)
             .width(Fill),
             text(format!(
-                "{reason} · {} · {}{}",
+                "{reason} | {} | {}{}",
                 format_recovery_time(candidate.updated_at_unix_s),
                 path_label,
                 replay
@@ -492,6 +493,7 @@ impl App {
             row![
                 text("FPS").size(style::FONT_CONTROL * s),
                 iced::widget::pick_list(rates, Some(current), Message::Fps)
+                    .handle(Icon::pick_handle(13. * s))
                     .text_size(style::FONT_CONTROL * s)
                     .padding([4. * s, 6. * s])
                     .style(|_, status| {
@@ -945,9 +947,8 @@ impl App {
         let s = self.tokens.ui_scale;
         button(
             container(
-                text("×")
-                    .size(14. * s)
-                    .wrapping(text::Wrapping::None)
+                Icon::X
+                    .view(14. * s)
                     .color(self.tokens.ui.text_secondary.to_iced()),
             )
             .center(Fill),

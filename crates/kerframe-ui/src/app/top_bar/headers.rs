@@ -7,6 +7,8 @@ use super::{
     panel_container, row, space, style, text, text_input,
 };
 use iced::widget::column;
+use kerframe_design::icons::Icon;
+use kerframe_design::widgets::controls::add_button;
 
 pub(in crate::app) const HEADERS_WIDTH: f32 = 206.0;
 pub(crate) const GAIN_SLIDER_WIDTH: f32 = 112.0;
@@ -588,9 +590,13 @@ impl App {
         let s = self.tokens.ui_scale;
         container(
             row![
-                self.compact_button("+ Video", false, Message::AddTrack(TrackKind::Video)),
-                self.compact_button("+ Audio", false, Message::AddTrack(TrackKind::Audio)),
-                self.compact_button("+ Text", false, Message::AddTrack(TrackKind::OverlayText)),
+                add_button(&self.tokens, "Video", Message::AddTrack(TrackKind::Video)),
+                add_button(&self.tokens, "Audio", Message::AddTrack(TrackKind::Audio)),
+                add_button(
+                    &self.tokens,
+                    "Text",
+                    Message::AddTrack(TrackKind::OverlayText)
+                ),
             ]
             .spacing(3. * s)
             .align_y(Alignment::Center),
@@ -685,8 +691,8 @@ impl App {
         .align_x(Alignment::Center)
         .into();
         let id_button = self.track_id_button(t, format!("{prefix}{count}"), marker, next, s);
-        let lock = self.compact_button(
-            "L",
+        let lock = self.compact_icon(
+            if t.locked { Icon::Lock } else { Icon::LockOpen },
             t.locked,
             Message::Property(Box::new(P::TrackLocked {
                 track_id: t.id.clone(),
@@ -900,8 +906,12 @@ impl App {
                     compact_row = compact_row.push(button);
                 }
             } else {
-                compact_row = compact_row.push(self.compact_button(
-                    "H",
+                compact_row = compact_row.push(self.compact_icon(
+                    if track.hidden {
+                        Icon::EyeOff
+                    } else {
+                        Icon::Eye
+                    },
                     track.hidden,
                     Message::Property(Box::new(P::TrackHidden {
                         track_id: track.id.clone(),
@@ -933,8 +943,12 @@ impl App {
             buttons = buttons.push(gain);
         }
         if track.kind != K::Audio {
-            buttons = buttons.push(self.compact_button(
-                "H",
+            buttons = buttons.push(self.compact_icon(
+                if track.hidden {
+                    Icon::EyeOff
+                } else {
+                    Icon::Eye
+                },
                 track.hidden,
                 Message::Property(Box::new(P::TrackHidden {
                     track_id: track.id.clone(),

@@ -20,7 +20,7 @@ impl App {
             |context| {
                 let details = context.diagnostics();
                 format!(
-                    "{} · {} · vendor {:#06x} · device {:#06x} · 16-bit-norm {} · NV12 {} · P010 {}",
+                    "{} | {} | vendor {:#06x} | device {:#06x} | 16-bit-norm {} | NV12 {} | P010 {}",
                     details.name,
                     details.backend,
                     details.vendor,
@@ -33,7 +33,7 @@ impl App {
         );
         let ffmpeg = kerframe_session::media::ffmpeg_runtime_info();
         format!(
-            "Kerframe: {}\nGPU: {gpu}\nFFmpeg: avcodec {} · avformat {} · {} ({})\nAudio: {} · {} · {}",
+            "Kerframe: {}\nGPU: {gpu}\nFFmpeg: avcodec {} | avformat {} | {} ({})\nAudio: {} | {} | {}",
             env!("CARGO_PKG_VERSION"),
             ffmpeg.avcodec,
             ffmpeg.avformat,

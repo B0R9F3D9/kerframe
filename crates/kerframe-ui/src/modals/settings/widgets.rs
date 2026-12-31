@@ -3,6 +3,7 @@ use iced::{
     Alignment, Element, Fill,
     widget::{Column, button, container, pick_list, row, text, text_input},
 };
+use kerframe_design::icons::Icon;
 use kerframe_design::{fonts, style, theme::ThemeTokens as Theme};
 pub(crate) type View<'a> = Element<'a, M>;
 
@@ -44,6 +45,7 @@ pub(crate) fn pick<'a, T: ToString + Clone + PartialEq + 'a>(
     })
     .on_open(M::Dropdown(true))
     .on_close(M::Dropdown(false))
+    .handle(Icon::pick_handle(13. * s))
     .text_size(12. * s)
     .padding([6. * s, 9. * s])
     .width(width * s)
@@ -151,7 +153,7 @@ pub(crate) fn path<'a>(a: &'a State, t: &'a Theme, f: F, hint: &str, browse: M) 
     ]
     .spacing(4. * t.ui_scale);
     if !a.text(f).is_empty() {
-        r = r.push(action(t, "×", Some(M::TextChanged(f, String::new())), true));
+        r = r.push(clear_button(t, M::TextChanged(f, String::new())));
     }
     r.into()
 }
@@ -159,9 +161,20 @@ pub(crate) fn divider(t: &Theme, vertical: bool) -> View<'_> {
     style::divider(t, vertical)
 }
 
-pub(crate) fn loading(a: &State) -> &'static str {
-    ["◴", "◷", "◶", "◵"][a.loading_frame % 4]
+pub(crate) fn clear_button(t: &Theme, msg: M) -> View<'_> {
+    let s = t.ui_scale;
+
+    button(container(Icon::X.view(14. * s)).center(28. * s))
+        .padding(0)
+        .on_press(msg)
+        .style(move |_, status| style::button_ghost(t, status))
+        .into()
 }
+
+pub(crate) fn loading(a: &State) -> Icon {
+    [Icon::Clock12, Icon::Clock3, Icon::Clock6, Icon::Clock9][a.loading_frame % 4]
+}
+
 pub(crate) fn numeric_stepper<'a>(
     a: &'a State,
     t: &'a Theme,
@@ -206,8 +219,8 @@ pub(crate) fn numeric_stepper<'a>(
         };
         Some(M::TextChanged(f, value))
     };
-    let key = |label: &'static str, up| {
-        button(container(text(label).size(14. * s).line_height(1.)).center(Fill))
+    let key = |icon: Icon, up| {
+        button(container(icon.view(14. * s)).center(Fill))
             .width(size)
             .height(size)
             .padding(0)
@@ -226,9 +239,9 @@ pub(crate) fn numeric_stepper<'a>(
             style::input_numeric(t, matches!(status, text_input::Status::Focused { .. }))
         });
     let controls = row![
-        key("−", false),
+        key(Icon::Minus, false),
         field,
-        key("+", true),
+        key(Icon::Plus, true),
         text(unit)
             .size(12. * s)
             .color(t.ui.text_secondary.to_iced())
@@ -252,9 +265,12 @@ pub(crate) fn busy<'a>(t: &'a Theme, a: &State, label: &str) -> View<'a> {
     let s = t.ui_scale;
     button(
         container(
-            text(format!("{}  {label}", loading(a)))
-                .shaping(text::Shaping::Advanced)
-                .size(12. * s),
+            row![
+                loading(a).view(14. * s),
+                text(label.to_owned()).size(12. * s)
+            ]
+            .align_y(Alignment::Center)
+            .spacing(5. * s),
         )
         .center_y(Fill),
     )

@@ -2,6 +2,7 @@ use super::{
     ExportField, ExportModalMessage as M, ExportModalState as State, ExportTab,
     controls::{View, action, fps_label, heading},
 };
+use kerframe_design::icons::Icon;
 use kerframe_design::{
     fonts,
     style::{self, divider, hint, segments, toggle, toggle_maybe},
@@ -151,6 +152,7 @@ impl<'a> Form<'a> {
             })
             .on_open(M::Dropdown(true))
             .on_close(M::Dropdown(false))
+            .handle(Icon::pick_handle(13. * s))
             .text_size(12. * s)
             .padding([6. * s, 9. * s])
             .width(width * s)
@@ -654,15 +656,13 @@ impl<'a> Form<'a> {
         let s = t.ui_scale;
         let a = self.state;
         let c = &a.config;
-        let title = if a.advanced_open {
-            "▾  Advanced Encoding"
-        } else {
-            "▸  Advanced Encoding"
-        };
         let header = button(
-            heading(t, title)
-                .width(Fill)
-                .shaping(text::Shaping::Advanced),
+            row![
+                Icon::disclosure(!a.advanced_open).view(14. * s),
+                heading(t, "Advanced Encoding")
+            ]
+            .spacing(5. * s)
+            .align_y(iced::Center),
         )
         .width(Fill)
         .padding([6. * s, 0.])
@@ -780,7 +780,7 @@ impl<'a> Form<'a> {
         let enabled = self.state.config.include_video;
         let add = action(
             t,
-            "+ Add option",
+            "Add option",
             enabled.then_some(M::AddEncoderOption),
             style::button_secondary,
         );
@@ -812,12 +812,12 @@ impl<'a> Form<'a> {
                             input("Value", value)
                                 .on_input(move |v| M::EncoderOptionValueChanged(index, v)),
                         )
-                        .push(action(
-                            t,
-                            "×",
-                            Some(M::RemoveEncoderOption(index)),
-                            style::button_ghost,
-                        )),
+                        .push(
+                            button(container(Icon::X.view(14. * s)).center(28. * s))
+                                .padding(0)
+                                .on_press(M::RemoveEncoderOption(index))
+                                .style(move |_, status| style::button_ghost(t, status)),
+                        ),
                 );
             }
         }

@@ -5,6 +5,7 @@ use super::{
 };
 use kerframe_core::settings::ToastPosition::*;
 use kerframe_core::settings::WaveformStyle;
+use kerframe_design::icons::Icon;
 fn title(id: &str) -> String {
     id.split('-')
         .map(|word| {
@@ -220,10 +221,20 @@ fn timeline_section(p: &mut Page<'_>) {
 }
 
 fn button_chip<'a>(t: &'a Theme, id: &'a str) -> View<'a> {
-    iced::widget::button(container(text(format!("{id}  ×")).size(12. * t.ui_scale)).center_y(Fill))
-        .height(28. * t.ui_scale)
-        .padding([0., 8. * t.ui_scale])
-        .style(|_, status| style::button_secondary(t, status))
-        .on_press(M::RemoveEffectFavorite(id.to_owned()))
-        .into()
+    iced::widget::button(
+        container(
+            iced::widget::row![
+                text(id).size(12. * t.ui_scale),
+                Icon::X.view(13. * t.ui_scale)
+            ]
+            .spacing(6. * t.ui_scale)
+            .align_y(iced::Center),
+        )
+        .center_y(Fill),
+    )
+    .height(28. * t.ui_scale)
+    .padding([0., 8. * t.ui_scale])
+    .style(|_, status| style::button_secondary(t, status))
+    .on_press(M::RemoveEffectFavorite(id.to_owned()))
+    .into()
 }

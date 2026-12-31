@@ -15,6 +15,7 @@ use iced::{
     widget::{Column, column, container, row, text, tooltip},
 };
 use kerframe_core::settings::AppSettings;
+use kerframe_design::icons::Icon;
 use kerframe_design::{fonts, style, theme::ThemeTokens as Theme};
 
 pub(crate) struct Page<'a> {
@@ -168,14 +169,12 @@ impl<'a> Page<'a> {
             .align_y(Alignment::Center)
             .spacing(5. * s);
         if let Some(msg) = reset {
-            let b = iced::widget::button(
-                container(text("↺").size(14. * s).shaping(text::Shaping::Advanced)).center(Fill),
-            )
-            .width(18. * s)
-            .height(18. * s)
-            .padding(0)
-            .on_press(msg)
-            .style(move |_, status| style::button_ghost(t, status));
+            let b = iced::widget::button(container(Icon::RotateCcw.view(14. * s)).center(Fill))
+                .width(18. * s)
+                .height(18. * s)
+                .padding(0)
+                .on_press(msg)
+                .style(move |_, status| style::button_ghost(t, status));
             label = label.push(
                 tooltip(
                     b,

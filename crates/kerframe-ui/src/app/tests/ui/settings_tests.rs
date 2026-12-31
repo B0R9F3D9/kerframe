@@ -1,6 +1,7 @@
 //! Task 3.10a end-to-end Settings coverage.
 
 use SettingsMessage as M;
+use kerframe_design::icons::Icon;
 use kerframe_session::control::{McpBridgeStatus, UiEvent};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -707,7 +708,7 @@ fn settings_modal_layout_contract_and_eleven_tabs() -> Result<(), Box<dyn std::e
     }
     assert!(texts.contains(&"Open settings.json"));
     assert!(texts.contains(&"Reset Section"));
-    assert!(texts.contains(&"×"));
+    assert!(texts.contains(&Icon::X.glyph()));
     assert_eq!(
         app.settings_modal_state()
             .map(|state: &SettingsModalState| state.tab),

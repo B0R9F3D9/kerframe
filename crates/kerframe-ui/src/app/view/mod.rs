@@ -8,6 +8,7 @@ pub(crate) mod inspector_host;
 pub(crate) mod shell;
 pub(crate) mod telemetry;
 
+use kerframe_design::icons::Icon;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -18,7 +19,7 @@ use crate::app::EditorLayoutMetrics;
 use crate::app::Message;
 use crate::app::PREVIEW_SCALES;
 use crate::app::PanelKind;
-use crate::app::PreviewErrorIcon;
+
 use crate::app::SaveState;
 use crate::app::SplitterKind;
 use crate::app::TimelineKey;
@@ -284,9 +285,9 @@ impl App {
         let error_width = (280.0 * scale).max(80.0);
         let card = container(
             column![
-                canvas(PreviewErrorIcon(&self.tokens))
-                    .width(Length::Fixed(28.0 * scale))
-                    .height(Length::Fixed(24.0 * scale)),
+                Icon::MonitorOff
+                    .view(24. * scale)
+                    .color(tokens.ui.danger.to_iced()),
                 text("Preview unavailable")
                     .size(style::FONT_CONTROL * scale)
                     .font(fonts::GEIST)
@@ -344,7 +345,6 @@ impl App {
 
     fn transport_bar(&self, scene: &EditorScene) -> Element<'_, Message> {
         let scale = scene.scale;
-        let playing = self.transport.is_playing();
         let shuttle = self.transport.playback_rate();
         let shuttle_label = if shuttle.numerator() == 0 {
             "1×".to_owned()
@@ -368,15 +368,27 @@ impl App {
         .align_x(Alignment::Center)
         .align_y(Alignment::Center);
         let transport_group = row![
-            self.compact_button("|‹", false, Message::Seek(0)),
-            self.compact_button("-1f", false, Message::StepFrame(-1)),
-            self.compact_button(
-                if playing { "Pause" } else { "Play" },
-                playing,
-                Message::TogglePlayback,
+            self.icon_tooltip(
+                self.compact_icon(Icon::SkipBack, false, Message::Seek(0)),
+                "Go to start"
             ),
-            self.compact_button("+1f", false, Message::StepFrame(1)),
-            self.compact_button("Loop", self.transport.loop_enabled(), Message::ToggleLoop),
+            self.icon_tooltip(
+                self.compact_icon(Icon::StepBack, false, Message::StepFrame(-1)),
+                "Previous frame"
+            ),
+            self.playback_button(),
+            self.icon_tooltip(
+                self.compact_icon(Icon::StepForward, false, Message::StepFrame(1)),
+                "Next frame"
+            ),
+            self.icon_tooltip(
+                self.compact_icon(
+                    Icon::Repeat,
+                    self.transport.loop_enabled(),
+                    Message::ToggleLoop
+                ),
+                "Loop"
+            ),
             self.compact_button("J", shuttle.numerator() < 0, Message::ShuttleReverse),
             self.compact_button("K", false, Message::ShuttleStop),
             self.compact_button("L", shuttle.numerator() > 0, Message::ShuttleForward),
@@ -473,8 +485,14 @@ impl App {
                 ),
                 space::horizontal(),
                 row![
-                    self.compact_button("-", false, Message::TimelineZoomOut),
-                    self.compact_button("+", false, Message::TimelineZoomIn),
+                    self.icon_tooltip(
+                        self.compact_icon(Icon::Minus, false, Message::TimelineZoomOut),
+                        "Zoom out"
+                    ),
+                    self.icon_tooltip(
+                        self.compact_icon(Icon::Plus, false, Message::TimelineZoomIn),
+                        "Zoom in"
+                    ),
                     self.compact_button("Fit", false, Message::TimelineFit),
                 ]
                 .spacing(4.0 * scale)
@@ -895,12 +913,13 @@ impl App {
         };
         button(
             container(
-                canvas(chrome::HistoryIcon(
-                    matches!(msg, Message::Redo),
-                    color.to_iced(),
-                ))
-                .width(14. * s)
-                .height(14. * s),
+                (if matches!(msg, Message::Redo) {
+                    Icon::Redo2
+                } else {
+                    Icon::Undo2
+                })
+                .view(16. * s)
+                .color(color.to_iced()),
             )
             .center(Fill),
         )
@@ -1060,18 +1079,20 @@ impl App {
                     !self.layout.inspector_collapsed,
                 ),
             ] {
-                let icon = canvas(chrome::DockIcon(
-                    kind,
+                let icon = match kind {
+                    PanelKind::Left => Icon::PanelLeft,
+                    PanelKind::Timeline => Icon::PanelBottom,
+                    PanelKind::Inspector => Icon::PanelRight,
+                }
+                .view(17. * scale)
+                .color(
                     if shown {
                         tokens.ui.text_primary
                     } else {
                         tokens.ui.text_muted
                     }
                     .to_iced(),
-                    scale,
-                ))
-                .width(18. * scale)
-                .height(18. * scale);
+                );
                 let toggle = button(container(icon).center(Fill))
                     .width(Length::Fixed(style::CONTROL_HEIGHT * scale))
                     .height(Length::Fixed(style::CONTROL_HEIGHT * scale))
@@ -1091,13 +1112,15 @@ impl App {
         right = right
             .push(
                 iced::widget::tooltip(
-                    self.control_button(
-                        ">_",
-                        ButtonVariant::Ghost,
-                        ButtonSize::Control,
-                        true,
-                        Message::Palette(crate::modals::command_palette::Event::Toggle),
-                    ),
+                    button(
+                        container(Icon::Terminal.view(16. * scale))
+                            .center(style::CONTROL_HEIGHT * scale),
+                    )
+                    .padding(0)
+                    .style(|_, st| button_ghost(&self.tokens, st))
+                    .on_press(Message::Palette(
+                        crate::modals::command_palette::Event::Toggle,
+                    )),
                     text("Command Palette").size(11. * scale),
                     iced::widget::tooltip::Position::Bottom,
                 )

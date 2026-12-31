@@ -1,5 +1,6 @@
 //! Iced views for the inline color trigger and floating GPU color picker popover.
 
+use crate::icons::Icon;
 use std::sync::Arc;
 
 use iced::widget::{
@@ -125,9 +126,12 @@ pub fn color_field_row<'a, M: 'a + Clone, Target: PickerTarget>(
         let reset_events = Arc::clone(&on_event);
         let reset_target = target.clone();
         let reset_button: iced::widget::Button<'_, M> = button(
-            text("↺")
-                .size(12. * s)
-                .color(tokens.ui.text_secondary.to_iced()),
+            container(
+                Icon::RotateCcw
+                    .view(13. * s)
+                    .color(tokens.ui.text_secondary.to_iced()),
+            )
+            .center(Fill),
         )
         .width(Length::Fixed(16. * s))
         .height(Length::Fixed(16. * s))

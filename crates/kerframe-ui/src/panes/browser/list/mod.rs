@@ -13,8 +13,7 @@ mod widget;
 use super::cards::{BrowserCardsService, CardRef, CardSource, PreviewKey, PreviewRequest};
 use super::item_draw::InspectionInfo;
 pub(crate) use super::item_draw::{
-    EmptyIcon, ViewGlyph, ViewIcon, asset_icon, asset_path, date, draw_text_line, file_size,
-    grid_border, thumbnail_box,
+    asset_icon, asset_path, date, draw_text_line, file_size, grid_border, thumbnail_box,
 };
 use super::monitor::ScrubPacer;
 use crate::gpu_primitives::BrowserFilmstripPrimitive;

@@ -1,4 +1,4 @@
-//! Splitter widgets, dock/history icons and shared shell layout helpers.
+//! Splitter widgets and shared shell layout helpers.
 
 use crate::app::{App, Message, PanelKind, SplitterKind};
 use crate::protocol::ui_layout::PANEL_HEADER_HEIGHT;
@@ -6,7 +6,7 @@ use crate::protocol::ui_layout::UiLayout;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Tree, Widget, tree};
 use iced::advanced::{Clipboard, Shell};
-use iced::widget::{button, canvas, column, container, space, text};
+use iced::widget::{button, column, container, space, text};
 use iced::{
     Background, Border, Element, Fill, Length, Point, Rectangle, Shadow, Size, Theme, Vector, mouse,
 };
@@ -294,66 +294,6 @@ impl<'a> Widget<Message, Theme, iced::Renderer> for SplitterWidget<'a> {
             rect,
             self.active_color,
         ))))
-    }
-}
-pub(crate) struct HistoryIcon(pub bool, pub iced::Color);
-impl canvas::Program<Message> for HistoryIcon {
-    type State = ();
-    fn draw(
-        &self,
-        _: &(),
-        renderer: &iced::Renderer,
-        _: &Theme,
-        bounds: Rectangle,
-        _: mouse::Cursor,
-    ) -> Vec<canvas::Geometry> {
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
-        let s = bounds.width / 14.;
-        let pt = |x: f32, y: f32| Point::new((if self.0 { 14. - x } else { x }) * s, y * s);
-        let path = canvas::Path::new(|p| {
-            p.move_to(pt(5., 1.));
-            p.line_to(pt(1.5, 4.5));
-            p.line_to(pt(5., 8.));
-            p.move_to(pt(1.5, 4.5));
-            p.line_to(pt(8., 4.5));
-            p.bezier_curve_to(pt(14., 4.5), pt(14., 12.), pt(8., 12.));
-            p.line_to(pt(4., 12.));
-        });
-        frame.stroke(
-            &path,
-            canvas::Stroke::default()
-                .with_width(1.5 * s)
-                .with_color(self.1),
-        );
-        vec![frame.into_geometry()]
-    }
-}
-pub(crate) struct DockIcon(pub PanelKind, pub iced::Color, pub f32);
-impl canvas::Program<Message> for DockIcon {
-    type State = ();
-    fn draw(
-        &self,
-        _: &(),
-        renderer: &iced::Renderer,
-        _: &Theme,
-        bounds: Rectangle,
-        _: mouse::Cursor,
-    ) -> Vec<canvas::Geometry> {
-        let mut f = canvas::Frame::new(renderer, bounds.size());
-        let s = self.2;
-        let outline =
-            canvas::Path::rectangle(Point::new(2. * s, 3. * s), Size::new(14. * s, 12. * s));
-        f.stroke(
-            &outline,
-            canvas::Stroke::default().with_width(s).with_color(self.1),
-        );
-        let (x, y, w, h) = match self.0 {
-            PanelKind::Left => (3.5, 4.5, 3., 9.),
-            PanelKind::Inspector => (11.5, 4.5, 3., 9.),
-            PanelKind::Timeline => (3.5, 10.5, 11., 3.),
-        };
-        f.fill_rectangle(Point::new(x * s, y * s), Size::new(w * s, h * s), self.1);
-        vec![f.into_geometry()]
     }
 }
 struct Guide(Rectangle, iced::Color);

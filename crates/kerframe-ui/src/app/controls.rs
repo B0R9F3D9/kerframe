@@ -2,6 +2,7 @@
 
 use iced::widget::button;
 use iced::{Element, Length};
+use kerframe_design::icons::Icon;
 use kerframe_design::style;
 use kerframe_design::widgets::controls;
 use kerframe_design::widgets::controls::{ButtonSize, ButtonVariant};
@@ -10,6 +11,29 @@ use crate::app::App;
 use crate::app::Message;
 
 impl App {
+    pub(crate) fn playback_button(&self) -> Element<'_, Message> {
+        let playing = self.transport.is_playing();
+        let (icon, label) = if playing {
+            (Icon::Pause, "Pause")
+        } else {
+            (Icon::Play, "Play")
+        };
+
+        self.icon_tooltip(
+            self.compact_icon(icon, playing, Message::TogglePlayback),
+            label,
+        )
+    }
+
+    pub(crate) fn compact_icon(
+        &self,
+        icon: Icon,
+        active: bool,
+        msg: Message,
+    ) -> Element<'_, Message> {
+        controls::compact_icon(&self.tokens, icon, active, msg)
+    }
+
     pub(crate) fn compact_button<'a>(
         &'a self,
         label: &'a str,
