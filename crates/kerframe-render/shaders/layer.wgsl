@@ -81,6 +81,8 @@
 //   row5: canvas_size.xy (output pixels), local_to_output_scale, uv_rotation (0/1/2/3)
 //   row6: backdrop_aabb_origin.xy (output pixels; only used when BACKDROP_MULTIPLY), effect start/count
 //   row7/8: canvas mask bounds and rotation/feather/signed kind
+//   row9: coded source dimensions and primaries selector
+//   row10.xy: active backdrop extent, excluding unused bucket capacity
 // Effect records follow draw records. Their row0/1 hold the source mask.
 //   row7: exposure, contrast, saturation, temperature
 //   row8: tint, lift.rgb
@@ -503,7 +505,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         }
         // Read the backdrop pixel from the screen-space AABB scratch copy of the work texture.
         let origin = vec2<i32>(i32(layer.row6.x), i32(layer.row6.y));
-        let scratch_size = vec2<i32>(textureDimensions(backdrop_tex));
+        let scratch_size = vec2<i32>(layer.row10.xy);
         let max_coord = max(scratch_size - vec2<i32>(1, 1), vec2<i32>(0, 0));
         let scratch_px = clamp(
             vec2<i32>(in.position.xy) - origin,

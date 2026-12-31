@@ -119,8 +119,7 @@ impl SceneResources<'_> {
         (view, generation)
     }
 
-    /// Returns the reusable Multiply backdrop scratch texture with capacity at least
-    /// `width x height`, growing (never shrinking) only when a larger AABB appears.
+    /// Reuse a fitting bucket until an animated bound outgrows either axis.
     fn acquire_multiply_scratch(
         &self,
         device: &wgpu::Device,
@@ -138,6 +137,8 @@ impl SceneResources<'_> {
         {
             cached.texture.clone()
         } else {
+            let limit = device.limits().max_texture_dimension_2d;
+            let [width, height] = scratch_bucket([width, height], limit);
             let texture = create_texture(
                 device,
                 "kerframe-multiply-backdrop",
@@ -243,7 +244,7 @@ pub(super) fn encode_scene_with(
         .iter()
         .zip(&infos)
         .map(|(layer, info)| {
-            build_layer_uniforms(layer, width, height, info.placeholder, info.backdrop_origin)
+            build_layer_uniforms(layer, width, height, info.placeholder, info.scratch_aabb)
         })
         .collect();
     for (index, layer) in layers.iter().enumerate() {
@@ -276,7 +277,6 @@ struct DrawInfo {
     layer_view: Option<wgpu::TextureView>,
     placeholder: bool,
     scratch_aabb: Option<crate::pipeline::layer_pass::LayerAabb>,
-    backdrop_origin: [u32; 2],
     first_layer: bool,
     backdrop_opaque: bool,
     skipped: bool,
@@ -335,7 +335,6 @@ impl SceneEncodeState<'_> {
                         layer_view: None,
                         placeholder: layer_placeholder(layer, None),
                         scratch_aabb: None,
-                        backdrop_origin: [0, 0],
                         first_layer: false,
                         backdrop_opaque: self.backdrop_opaque,
                         skipped: true,
@@ -373,13 +372,11 @@ impl SceneEncodeState<'_> {
             self.uploaded_bytes = self.uploaded_bytes.saturating_add(bytes);
         }
         let placeholder = layer_placeholder(layer, layer_view.as_ref());
-        let backdrop_origin = scratch_aabb.map(|aabb| [aabb.x, aabb.y]).unwrap_or([0, 0]);
         infos.push(DrawInfo {
             layer_index,
             layer_view,
             placeholder,
             scratch_aabb,
-            backdrop_origin,
             first_layer: !self.work_initialized,
             backdrop_opaque: self.backdrop_opaque,
             skipped: false,
@@ -480,5 +477,22 @@ impl SceneEncodeState<'_> {
                     end_of_pass_write_index: Some(1),
                 }),
         );
+    }
+}
+
+fn scratch_bucket(active: [u32; 2], limit: u32) -> [u32; 2] {
+    active.map(|axis| axis.div_ceil(64).saturating_mul(64).min(limit))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scratch_bucket;
+
+    #[test]
+    fn animated_scratch_bounds_share_capacity_up_to_the_device_limit() {
+        assert_eq!(scratch_bucket([1, 65], 4096), [64, 128]);
+        assert_eq!(scratch_bucket([64, 128], 4096), [64, 128]);
+        assert_eq!(scratch_bucket([65, 129], 4096), [128, 192]);
+        assert_eq!(scratch_bucket([1, 4010], 4020), [64, 4020]);
     }
 }

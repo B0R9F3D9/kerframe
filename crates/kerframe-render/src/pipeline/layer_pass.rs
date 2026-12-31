@@ -501,7 +501,7 @@ pub(crate) fn build_layer_uniforms(
     canvas_w: u32,
     canvas_h: u32,
     placeholder: bool,
-    backdrop_origin: [u32; 2],
+    backdrop: Option<LayerAabb>,
 ) -> LayerUniforms {
     let geometry = &layer.geometry;
     let (bounds, shape) = mask_uniforms(layer.mask);
@@ -548,15 +548,17 @@ pub(crate) fn build_layer_uniforms(
             layer.uv_rotation as f32,
         ],
         row6: [
-            backdrop_origin[0] as f32,
-            backdrop_origin[1] as f32,
+            backdrop.map_or(0.0, |rect| rect.x as f32),
+            backdrop.map_or(0.0, |rect| rect.y as f32),
             0.0,
             0.0,
         ],
         row7: bounds,
         row8: shape,
         row9: source,
-        row10: [0.; 4],
+        row10: backdrop.map_or([0.; 4], |rect| {
+            [rect.width as f32, rect.height as f32, 0., 0.]
+        }),
     }
 }
 
@@ -770,7 +772,7 @@ mod tests {
                 label: Some("kerframe-opacity-test-encoder"),
             });
         let layer = test_layer(opacity);
-        let uniforms = [build_layer_uniforms(&layer, 1, 1, true, [0, 0])];
+        let uniforms = [build_layer_uniforms(&layer, 1, 1, true, None)];
         let uniform_buffer = layer_uniforms_buffer(&gpu.device, &gpu.queue, &uniforms);
         keep.store_buffer(uniform_buffer.clone());
         gpu_resources
