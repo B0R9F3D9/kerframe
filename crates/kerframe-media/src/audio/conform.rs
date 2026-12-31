@@ -419,6 +419,7 @@ impl AudioConformCache {
         let target = peaks_cache_path_in_cache_dir(&self.root.join("peaks"), &path, stream)
             .with_extension("rms");
         let source = super::rms::Source {
+            path_hash: peaks_path_hash(&path),
             path: &path,
             fingerprint: &fingerprint,
             stream,

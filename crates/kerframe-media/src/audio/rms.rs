@@ -5,7 +5,6 @@ use std::path::Path;
 
 use kerframe_core::TimeUs;
 
-use super::peaks::peaks_path_hash;
 use crate::contract::MediaError;
 use crate::paths::{SourceFingerprint, fingerprint_file};
 
@@ -109,6 +108,7 @@ impl Accumulator {
 
 pub(super) struct Source<'a> {
     pub path: &'a Path,
+    pub path_hash: [u8; 8],
     pub fingerprint: &'a SourceFingerprint,
     pub stream: u32,
     pub rate: u32,
@@ -126,7 +126,7 @@ impl Source<'_> {
         bytes[12..16].copy_from_slice(&self.rate.to_le_bytes());
         bytes[16..20].copy_from_slice(&self.channels.to_le_bytes());
         bytes[20..24].copy_from_slice(&self.stream.to_le_bytes());
-        bytes[24..32].copy_from_slice(&peaks_path_hash(self.path));
+        bytes[24..32].copy_from_slice(&self.path_hash);
         bytes[32..40].copy_from_slice(&fp.size.to_le_bytes());
         bytes[40..48].copy_from_slice(&fp.mtime_ns.to_le_bytes());
         bytes[48..56].copy_from_slice(&fp.dev.to_le_bytes());

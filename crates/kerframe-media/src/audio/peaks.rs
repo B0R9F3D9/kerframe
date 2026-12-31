@@ -330,6 +330,7 @@ impl ComputedPeaksData {
         stream: u32,
     ) -> Result<(), MediaError> {
         super::rms::Source {
+            path_hash: peaks_path_hash(path),
             path,
             fingerprint,
             stream,
@@ -1142,6 +1143,7 @@ fn read_cached_peaks_level(
         return None;
     }
     let rms = super::rms::Source {
+        path_hash: lookup.path_hash,
         path: source,
         fingerprint: lookup.fingerprint,
         stream,
