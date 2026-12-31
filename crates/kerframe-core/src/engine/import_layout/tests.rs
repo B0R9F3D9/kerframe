@@ -84,15 +84,15 @@ fn multi_stream_layout_shares_link_group_and_uses_language_track_names()
     for (count, expected_names) in [
         (
             3usize,
-            vec!["Audio 1 · S1 (rus)", "Audio 2 · S2", "Audio 3 · S3 (eng)"],
+            vec!["Audio 1 | S1 (rus)", "Audio 2 | S2", "Audio 3 | S3 (eng)"],
         ),
         (
             4usize,
             vec![
-                "Audio 1 · S1 (rus)",
-                "Audio 2 · S2",
-                "Audio 3 · S3 (eng)",
-                "Audio 4 · S4",
+                "Audio 1 | S1 (rus)",
+                "Audio 2 | S2",
+                "Audio 3 | S3 (eng)",
+                "Audio 4 | S4",
             ],
         ),
     ] {
@@ -274,9 +274,9 @@ fn target_audio_track_fills_downward_and_preserves_stream_order()
         .collect();
     assert_eq!(new_audio.len(), 2);
     assert_eq!(new_audio[0].clips[0].audio.stream_index, 3);
-    assert_eq!(new_audio[0].name, "Audio 5 · S3");
+    assert_eq!(new_audio[0].name, "Audio 5 | S3");
     assert_eq!(new_audio[1].clips[0].audio.stream_index, 4);
-    assert_eq!(new_audio[1].name, "Audio 6 · S4");
+    assert_eq!(new_audio[1].name, "Audio 6 | S4");
     Ok(())
 }
 
@@ -324,7 +324,7 @@ fn non_contiguous_indices_and_pending_ids_avoid_existing_suffixes()
             .iter()
             .map(|track| track.name.as_str())
             .collect::<Vec<_>>(),
-        ["Audio 3 · S1 (rus)", "Audio 4 · S3", "Audio 5 · S4 (jpn)"]
+        ["Audio 3 | S1 (rus)", "Audio 4 | S3", "Audio 5 | S4 (jpn)"]
     );
     assert_eq!(
         new_tracks[1..]

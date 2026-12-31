@@ -11,6 +11,7 @@ use iced::{Alignment, Element, Fill, Length, Point, Shadow, Vector};
 use kerframe_core::PropertyChange as P;
 use kerframe_core::{ClipId, EditCommand, MarkerId, TimeUs, TrackId, TrackKind};
 use kerframe_design::fonts;
+use kerframe_design::icons::Icon;
 use kerframe_design::style;
 use kerframe_design::style::button_ghost;
 use kerframe_design::widgets::menu::MenuWidth;
@@ -77,32 +78,31 @@ impl App {
         }
         let mut content = row![].align_y(Alignment::Center).spacing(4. * s);
         if let Some(checked) = checked {
-            let marker = if checked { "✓" } else { "" };
             content = content.push(
-                container(
-                    text(marker)
-                        .size(11. * s)
-                        .font(fonts::GEIST_MONO)
-                        .wrapping(text::Wrapping::None)
-                        .color(if checked {
-                            self.tokens.ui.text_primary.to_iced()
-                        } else {
-                            iced::Color::TRANSPARENT
-                        }),
-                )
+                container(Icon::Check.view(13. * s).color(if checked {
+                    self.tokens.ui.text_primary.to_iced()
+                } else {
+                    iced::Color::TRANSPARENT
+                }))
                 .width(Length::Fixed(16. * s))
                 .height(Fill)
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center),
             );
         }
-        content = content.push(title).push(space::horizontal()).push(
+        let hint = if matches!(msg, Message::OpenRecentMenu) {
+            Icon::ChevronRight.view(13. * s)
+        } else {
             text(hint)
                 .font(fonts::GEIST_MONO)
                 .size(11. * s)
                 .wrapping(text::Wrapping::None)
-                .color(self.tokens.ui.text_muted.to_iced()),
-        );
+        };
+        content = content
+            .push(title)
+            .push(space::horizontal())
+            .push(hint.color(self.tokens.ui.text_muted.to_iced()));
+
         let tokens = &self.tokens;
         button(
             container(content.width(Fill))
@@ -346,9 +346,9 @@ impl App {
             ("Set In", Message::Action(Action::In)),
             ("Set Out", Message::Action(Action::Out)),
             ("Clear Work Area", Message::Action(Action::Clear)),
-            ("+ Video", Message::AddTrack(TrackKind::Video)),
-            ("+ Audio", Message::AddTrack(TrackKind::Audio)),
-            ("+ Text Track", Message::AddTrack(TrackKind::OverlayText)),
+            ("Add Video", Message::AddTrack(TrackKind::Video)),
+            ("Add Audio", Message::AddTrack(TrackKind::Audio)),
+            ("Add Text Track", Message::AddTrack(TrackKind::OverlayText)),
         ]
     }
 
@@ -490,7 +490,7 @@ impl App {
                         | "Ripple Delete"
                         | "Add Marker"
                         | "Set In"
-                        | "+ Video"
+                        | "Add Video"
                 )
             {
                 choices = choices.push(self.menu_rule());

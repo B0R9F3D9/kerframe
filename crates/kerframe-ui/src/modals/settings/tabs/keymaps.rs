@@ -3,6 +3,7 @@ use super::{
     segments, style, text,
 };
 use kerframe_core::settings::KeymapLayout;
+use kerframe_design::icons::Icon;
 const TELEMETRY: &str = if cfg!(target_os = "macos") {
     "Shift+Super+T"
 } else {
@@ -184,20 +185,18 @@ fn keymap_search_row(p: &mut Page<'_>) {
     } else {
         input(a, t, F::KeymapSearch, "Search actions or shortcuts…", 300.)
     };
-    let key = iced::widget::button(
-        container(text("⌨").size(16. * s).shaping(text::Shaping::Advanced)).center(Fill),
-    )
-    .height(28. * s)
-    .width(32. * s)
-    .padding(0)
-    .on_press(M::ToggleShortcutSearch)
-    .style(move |_, status| {
-        if recording {
-            style::button_primary(t, status)
-        } else {
-            style::button_secondary(t, status)
-        }
-    });
+    let key = iced::widget::button(container(Icon::Keyboard.view(16. * s)).center(Fill))
+        .height(28. * s)
+        .width(32. * s)
+        .padding(0)
+        .on_press(M::ToggleShortcutSearch)
+        .style(move |_, status| {
+            if recording {
+                style::button_primary(t, status)
+            } else {
+                style::button_secondary(t, status)
+            }
+        });
     let hint = iced::widget::tooltip(
         key,
         text("Search by key combination").size(12. * s),

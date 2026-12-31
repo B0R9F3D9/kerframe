@@ -7,6 +7,7 @@ pub(crate) mod file_info;
 pub(crate) mod video;
 
 use super::InspectorHost;
+use kerframe_design::icons::Icon;
 use std::sync::Arc;
 
 use iced::widget::{button, container, pick_list, row, space, text, text_input};
@@ -34,13 +35,12 @@ pub(crate) fn section<'a>(
 ) -> Element<'a, Message> {
     let s = host.insp_tokens().ui_scale;
     let collapsed = host.insp_inspector().collapsed(id);
-    let marker = if collapsed { "▸" } else { "▾" };
+    let marker = Icon::disclosure(collapsed);
     let header = button(
         container(
             row![
-                text(marker)
-                    .size(style::FONT_HUD * s)
-                    .font(fonts::GEIST_MONO)
+                marker
+                    .view(13. * s)
                     .color(host.insp_tokens().ui.text_muted.to_iced()),
                 text(title)
                     .size(style::FONT_CONTROL * s)
@@ -125,9 +125,12 @@ pub(crate) fn scrub_row<'a>(
     let reset_field = field.clone();
     let reset_slot: Element<'a, Message> = if modified {
         button(
-            text("↺")
-                .size(12. * s)
-                .color(host.insp_tokens().ui.text_secondary.to_iced()),
+            container(
+                Icon::RotateCcw
+                    .view(13. * s)
+                    .color(host.insp_tokens().ui.text_secondary.to_iced()),
+            )
+            .center(Fill),
         )
         .width(Length::Fixed(16. * s))
         .height(Length::Fixed(16. * s))
@@ -206,6 +209,7 @@ pub(crate) fn pick_list_control<'a>(
     let s = host.insp_tokens().ui_scale;
     let tokens = host.insp_tokens().clone();
     pick_list(options, selected, on_select)
+        .handle(Icon::pick_handle(13. * s))
         .text_size(style::FONT_HUD * s)
         .padding([2. * s, 4. * s])
         .width(Fill)

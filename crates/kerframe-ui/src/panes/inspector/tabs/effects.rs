@@ -4,10 +4,12 @@ use super::super::InspectorHost;
 use iced::widget::{column, row, text};
 use iced::{Alignment, Element, Fill};
 use kerframe_core::{ClipId, Effect, EffectId, EffectKind, EffectParam, PropertyChange};
+use kerframe_design::icons::Icon;
 
 use super::super::model::{HexColorTarget, InspectorEffectKind, InspectorField};
 use super::super::{effect_stage, inspector_effect_kind_label};
 use crate::protocol::Message;
+use kerframe_design::widgets::controls::{add_button, compact_icon};
 use kerframe_design::{fonts, style};
 
 use super::{hex_color_row, inspector_empty_state, scrub_row, section};
@@ -109,9 +111,9 @@ fn effects_add_section<'a>(
     s: f32,
 ) -> Element<'a, Message> {
     let add_button = |kind: InspectorEffectKind| {
-        host.insp_owned_compact_button(
-            format!("+ {}", inspector_effect_kind_label(kind)),
-            false,
+        add_button(
+            host.insp_tokens(),
+            inspector_effect_kind_label(kind),
             Message::InspectorAddEffect {
                 clip_id: clip_id.clone(),
                 kind,
@@ -166,18 +168,20 @@ fn effect_header_row<'a>(
     };
     let mut header_row = row![
         iced::widget::button(
-            text(format!(
-                "{} {type_name}",
-                if header.closed { "▸" } else { "▾" }
-            ))
-            .size(style::FONT_CONTROL * s)
-            .font(fonts::GEIST)
-            .width(Fill)
-            .color(if enabled {
-                host.insp_tokens().ui.text_primary.to_iced()
-            } else {
-                host.insp_tokens().ui.text_muted.to_iced()
-            })
+            row![
+                Icon::disclosure(header.closed).view(13. * s),
+                text(type_name)
+                    .size(style::FONT_CONTROL * s)
+                    .font(fonts::GEIST)
+                    .width(Fill)
+                    .color(if enabled {
+                        host.insp_tokens().ui.text_primary.to_iced()
+                    } else {
+                        host.insp_tokens().ui.text_muted.to_iced()
+                    })
+            ]
+            .spacing(4. * s)
+            .align_y(Alignment::Center)
         )
         .width(Fill)
         .padding([2. * s, 1. * s])
@@ -192,8 +196,9 @@ fn effect_header_row<'a>(
                 enabled: !enabled,
             })),
         ),
-        host.insp_compact_button(
-            "↺",
+        compact_icon(
+            host.insp_tokens(),
+            Icon::RotateCcw,
             false,
             Message::InspectorResetEffect {
                 clip_id: clip_id.clone(),
@@ -204,8 +209,9 @@ fn effect_header_row<'a>(
     .spacing(2. * s)
     .align_y(Alignment::Center);
     if header.has_prev {
-        header_row = header_row.push(host.insp_compact_button(
-            "↑",
+        header_row = header_row.push(compact_icon(
+            host.insp_tokens(),
+            Icon::ArrowUp,
             false,
             Message::InspectorReorderEffect {
                 clip_id: clip_id.clone(),
@@ -215,8 +221,9 @@ fn effect_header_row<'a>(
         ));
     }
     if header.has_next {
-        header_row = header_row.push(host.insp_compact_button(
-            "↓",
+        header_row = header_row.push(compact_icon(
+            host.insp_tokens(),
+            Icon::ArrowDown,
             false,
             Message::InspectorReorderEffect {
                 clip_id: clip_id.clone(),
@@ -225,8 +232,9 @@ fn effect_header_row<'a>(
             },
         ));
     }
-    header_row = header_row.push(host.insp_compact_button(
-        "×",
+    header_row = header_row.push(compact_icon(
+        host.insp_tokens(),
+        Icon::X,
         false,
         Message::InspectorRemoveEffect {
             clip_id: clip_id.clone(),

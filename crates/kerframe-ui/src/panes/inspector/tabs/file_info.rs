@@ -324,7 +324,7 @@ fn asset_audio_rows<'a>(
             host,
             format!("#{}", stream.stream_index),
             format!(
-                "{} · {} kHz · {} ch · {}",
+                "{} | {} kHz | {} ch | {}",
                 if stream.codec.is_empty() {
                     "—"
                 } else {

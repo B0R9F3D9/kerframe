@@ -5,6 +5,7 @@ use iced::advanced::widget::operation::{focusable, text_input as text_input_op};
 use iced::futures::StreamExt;
 use iced::keyboard::key::{Code, Named, Physical};
 use iced::keyboard::{Event as KeyEvent, Key, Location, Modifiers};
+use kerframe_design::icons::Icon;
 
 fn backspace_key_event() -> iced::Event {
     iced::Event::Keyboard(KeyEvent::KeyPressed {
@@ -139,7 +140,13 @@ fn rename_focus_tracks_first_click_blurs_on_outside_click_and_escape()
     let renderer = test_renderer()?;
     let size = iced::Size::new(1100.0, 760.0);
     let track_id = TrackId::from("t1");
-    for label in ["Play", "Loop", "Select", "+", "Fit"] {
+    for (label, glyph) in [
+        ("Play", Icon::Play.glyph()),
+        ("Loop", Icon::Repeat.glyph()),
+        ("Select", "Select"),
+        ("+", Icon::Plus.glyph()),
+        ("Fit", "Fit"),
+    ] {
         let mut app = test_app_with_project(video_project_with_work_area())?;
         let before_span = app.timeline_view().span_us;
         let mut tree = Tree::new(app.view());
@@ -156,7 +163,7 @@ fn rename_focus_tracks_first_click_blurs_on_outside_click_and_escape()
             let (_, bounds) = probe
                 .texts
                 .iter()
-                .find(|(text, _)| text == label)
+                .find(|(text, _)| text == glyph)
                 .ok_or_else(|| format!("missing button label {label}"))?;
             Point::new(
                 bounds.x + bounds.width / 2.0,

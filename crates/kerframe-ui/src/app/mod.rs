@@ -101,44 +101,6 @@ pub(crate) const PREVIEW_SCALES: [PreviewScale; 4] = [
     PreviewScale::Eighth,
 ];
 
-pub(crate) struct PreviewErrorIcon<'a>(&'a ThemeTokens);
-
-impl canvas::Program<Message> for PreviewErrorIcon<'_> {
-    type State = ();
-
-    fn draw(
-        &self,
-        _: &(),
-        renderer: &iced::Renderer,
-        _: &Theme,
-        bounds: iced::Rectangle,
-        _: iced::mouse::Cursor,
-    ) -> Vec<canvas::Geometry> {
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
-        let s = self.0.ui_scale;
-        let color = self.0.ui.danger.to_iced();
-        let path = canvas::Path::new(|path| {
-            path.rectangle(
-                iced::Point::new(3.0 * s, 4.0 * s),
-                iced::Size::new(22.0 * s, 16.0 * s),
-            );
-            path.move_to(iced::Point::new(9.0 * s, 8.0 * s));
-            path.line_to(iced::Point::new(19.0 * s, 8.0 * s));
-            path.move_to(iced::Point::new(9.0 * s, 16.0 * s));
-            path.line_to(iced::Point::new(19.0 * s, 16.0 * s));
-            path.move_to(iced::Point::new(5.0 * s, 22.0 * s));
-            path.line_to(iced::Point::new(23.0 * s, 2.0 * s));
-        });
-        frame.stroke(
-            &path,
-            canvas::Stroke::default()
-                .with_width(1.6 * s)
-                .with_color(color),
-        );
-        vec![frame.into_geometry()]
-    }
-}
-
 /// Inputs wired by the composition root (`kerframe-cli`) into the GUI.
 pub struct EditorOptions {
     pub project: Project,

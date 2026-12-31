@@ -175,7 +175,7 @@ fn color_lut_assets(project: &Project) -> Vec<(String, Option<AssetId>)> {
                             |name| name.to_string_lossy().into_owned(),
                         );
                     let missing = if asset.status == kerframe_core::AssetStatus::MissingMedia {
-                        " · Missing"
+                        " (Missing)"
                     } else {
                         ""
                     };

@@ -135,7 +135,7 @@ impl App {
                     if dir.is_empty() {
                         format!("recent: {name}")
                     } else {
-                        format!("recent: {name} · {dir}")
+                        format!("recent: {name} | {dir}")
                     },
                     M::OpenRecent(path.clone()),
                 )

@@ -1,6 +1,7 @@
 //! Audio inspector tab: Master bus, live LUFS, clip/track mix, ducking and audio FX.
 
 use super::super::InspectorHost;
+use kerframe_design::icons::Icon;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,7 @@ use crate::protocol::Message;
 use kerframe_design::fonts;
 use kerframe_design::style;
 use kerframe_design::theme::ThemeTokens;
+use kerframe_design::widgets::controls::{add_button, compact_icon};
 use kerframe_session::playback::transport::Transport;
 
 struct LufsMeter {
@@ -335,7 +337,7 @@ fn audio_stream_selector<'a>(
         .iter()
         .map(|stream| {
             format!(
-                "#{} {} · {} Hz · {} ch",
+                "#{} {} | {} Hz | {} ch",
                 stream.stream_index, stream.codec, stream.sample_rate, stream.channels
             )
         })
@@ -433,9 +435,9 @@ fn audio_track_add_fx<'a>(
     s: f32,
 ) -> Element<'a, Message> {
     let button = |kind: AudioEffectKind| {
-        host.insp_owned_compact_button(
-            format!("+ {}", audio_effect_kind_label(kind)),
-            false,
+        add_button(
+            host.insp_tokens(),
+            audio_effect_kind_label(kind),
             Message::InspectorAddAudioEffect {
                 target: AudioEffectTarget::Track(track_id.clone()),
                 kind,
@@ -619,8 +621,9 @@ fn audio_effect_rows<'a>(
                     .font(fonts::GEIST_MONO)
                     .width(Fill)
                     .color(host.insp_tokens().ui.text_secondary.to_iced()),
-                host.insp_compact_button(
-                    "×",
+                compact_icon(
+                    host.insp_tokens(),
+                    Icon::X,
                     false,
                     Message::InspectorRemoveAudioEffect {
                         target: target.clone(),

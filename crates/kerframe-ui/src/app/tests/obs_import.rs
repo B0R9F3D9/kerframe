@@ -268,7 +268,7 @@ fn obs_multitrack_mkv_and_mp4_layout_three_and_four_streams_in_one_transaction()
             assert_eq!(track.id.as_str(), expected_id);
             assert_eq!(
                 track.name,
-                format!("Audio {} · S{} (stream-{offset})", offset + 1, offset + 1)
+                format!("Audio {} | S{} (stream-{offset})", offset + 1, offset + 1)
             );
             assert_eq!(track.clips[0].audio.micro_fade_us, 12_000);
         }
@@ -389,7 +389,7 @@ fn reimport_reuses_obs_asset_and_allocates_unique_tracks_and_clips()
     let expected_names: Vec<_> = (0..8)
         .map(|index| {
             let stream = index % 4 + 1;
-            format!("Audio {} · S{stream} (stream-{})", index + 1, index % 4)
+            format!("Audio {} | S{stream} (stream-{})", index + 1, index % 4)
         })
         .collect();
     assert_eq!(audio_names, expected_names);
@@ -779,7 +779,7 @@ fn obs_import_with_non_contiguous_stream_indices_keeps_order_and_names()
             .iter()
             .map(|track| track.name.as_str())
             .collect::<Vec<_>>(),
-        ["Audio 1 · S1", "Audio 2 · S3", "Audio 3 · S4 (jpn)"]
+        ["Audio 1 | S1", "Audio 2 | S3", "Audio 3 | S4 (jpn)"]
     );
     let video_track = project
         .timeline

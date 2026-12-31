@@ -134,7 +134,7 @@ fn cache_usage_panel(p: &mut Page<'_>) {
                     t,
                     segment.into(),
                     format!(
-                        "{label} · {} ({:.1}%)\n{kind}: {limit}",
+                        "{label} | {} ({:.1}%)\n{kind}: {limit}",
                         bytes(n),
                         share * 100.
                     ),
@@ -148,7 +148,7 @@ fn cache_usage_panel(p: &mut Page<'_>) {
                         .height(Fill)
                         .style(|_| style::card_surface(t))
                         .into(),
-                    "Cache is empty · 0 B".into(),
+                    "Cache is empty (0 B)".into(),
                 );
             }
             bar.into()
@@ -157,8 +157,7 @@ fn cache_usage_panel(p: &mut Page<'_>) {
         let mut legend = row![].spacing(14. * s);
         for (label, n, color, _) in categories {
             legend = legend.push(
-                text(format!("● {label}  {}", bytes(n)))
-                    .shaping(text::Shaping::Advanced)
+                text(format!("{label}  {}", bytes(n)))
                     .size(11.5 * s)
                     .color(color.to_iced()),
             );
@@ -318,7 +317,7 @@ pub(crate) fn proxies(p: &mut Page<'_>) {
         || "Checking storage…".into(),
         |u| {
             format!(
-                "Used {} · Free {}",
+                "Used {} | Free {}",
                 bytes(u.proxies_bytes),
                 u.free_bytes.map_or_else(|| "unknown".into(), bytes)
             )

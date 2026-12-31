@@ -3,6 +3,7 @@
 use iced::widget::{column, container, progress_bar, row, space, text};
 use iced::{Element, Fill};
 use kerframe_core::export::{EncoderInfo, ExportBottleneck, ExportStage};
+use kerframe_design::icons::Icon;
 
 use super::state::{ExportModalMessage, ExportModalState};
 use kerframe_design::fonts::GEIST_MONO;
@@ -36,12 +37,7 @@ pub(crate) fn section<'a>(
     compact: bool,
 ) -> Element<'a, ExportModalMessage> {
     let s = t.ui_scale;
-    let metric = |label: String| {
-        text(label)
-            .font(GEIST_MONO)
-            .size(11. * s)
-            .color(t.ui.text_secondary.to_iced())
-    };
+    let metric = |label| metric_label(t, label);
     let mut content = column![].spacing(6. * s);
 
     if let Some(status) = &state.active_status {
@@ -101,36 +97,7 @@ pub(crate) fn section<'a>(
             content = content.push(text(error).size(11. * s).color(t.ui.danger.to_iced()));
         }
     } else {
-        let c = &state.config;
-        let mut chain = row![].spacing(if compact { 5. } else { 10. } * s);
-        if c.include_video || c.include_audio {
-            chain = chain.push(metric("Decode".into())).push(metric("›".into()));
-        } else {
-            chain = chain.push(metric("Select a stream to export".into()));
-        }
-
-        if c.include_video {
-            let encoder = state
-                .effective_encoder(encoders)
-                .filter(|info| info.available)
-                .map_or("Auto", |info| info.id.as_str());
-            chain = chain
-                .push(metric("GPU Composite".into()))
-                .push(metric("›".into()))
-                .push(metric(encoder.into()));
-        } else if c.include_audio {
-            chain = chain.push(metric("Audio Mix".into()));
-        }
-        if c.include_audio {
-            let codec = match c.resolved_audio_codec() {
-                kerframe_core::export::AudioCodec::Aac => "AAC",
-                kerframe_core::export::AudioCodec::Opus => "Opus",
-            };
-            chain = chain
-                .push(metric(if c.include_video { "+" } else { "›" }.into()))
-                .push(metric(codec.into()));
-        }
-        content = content.push(chain);
+        content = content.push(pipeline(state, t, encoders, compact));
     }
 
     container(content)
@@ -141,4 +108,61 @@ pub(crate) fn section<'a>(
             ..Default::default()
         })
         .into()
+}
+
+fn metric_label(t: &ThemeTokens, label: String) -> iced::widget::Text<'static> {
+    text(label)
+        .font(GEIST_MONO)
+        .size(11. * t.ui_scale)
+        .color(t.ui.text_secondary.to_iced())
+}
+
+fn pipeline(
+    state: &ExportModalState,
+    t: &ThemeTokens,
+    encoders: &[EncoderInfo],
+    compact: bool,
+) -> Element<'static, ExportModalMessage> {
+    let s = t.ui_scale;
+    let metric = |label| metric_label(t, label);
+    let separator = |icon: Icon| icon.view(13. * s).color(t.ui.text_secondary.to_iced());
+    let c = &state.config;
+    let mut chain = row![]
+        .align_y(iced::Center)
+        .spacing(if compact { 5. } else { 10. } * s);
+    if c.include_video || c.include_audio {
+        chain = chain
+            .push(metric("Decode".into()))
+            .push(separator(Icon::ChevronRight));
+    } else {
+        chain = chain.push(metric("Select a stream to export".into()));
+    }
+
+    if c.include_video {
+        let encoder = state
+            .effective_encoder(encoders)
+            .filter(|info| info.available)
+            .map_or("Auto", |info| info.id.as_str());
+        chain = chain
+            .push(metric("GPU Composite".into()))
+            .push(separator(Icon::ChevronRight))
+            .push(metric(encoder.into()));
+    } else if c.include_audio {
+        chain = chain.push(metric("Audio Mix".into()));
+    }
+    if c.include_audio {
+        let codec = match c.resolved_audio_codec() {
+            kerframe_core::export::AudioCodec::Aac => "AAC",
+            kerframe_core::export::AudioCodec::Opus => "Opus",
+        };
+        chain = chain
+            .push(separator(if c.include_video {
+                Icon::Plus
+            } else {
+                Icon::ChevronRight
+            }))
+            .push(metric(codec.into()));
+    }
+
+    chain.into()
 }

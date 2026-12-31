@@ -151,15 +151,6 @@ impl InspectorHost for App {
         App::compact_button(self, label, active, msg)
     }
 
-    fn insp_owned_compact_button<'a>(
-        &'a self,
-        label: String,
-        active: bool,
-        msg: Message,
-    ) -> Element<'a, Message> {
-        App::owned_compact_button(self, label, active, msg)
-    }
-
     fn insp_control_button<'a>(
         &'a self,
         label: &'a str,

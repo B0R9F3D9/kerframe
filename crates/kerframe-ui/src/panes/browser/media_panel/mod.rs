@@ -1,5 +1,6 @@
 //! Media Pool bins UI, virtualized asset list, cached usage counts and batch Relink.
 
+use kerframe_design::icons::Icon;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -106,16 +107,19 @@ impl MediaListModel<'_> {
             return;
         }
         let indent = row.depth as f32 * 10.0 * s;
-        let label = if row.cells.is_empty() {
-            format!("  {name}")
-        } else {
-            format!("▸ {name}")
-        };
+        if !row.cells.is_empty() {
+            Icon::ChevronRight.draw(
+                frame,
+                Point::new(4. * s + indent, row_top + 5. * s),
+                12. * s,
+                self.tokens.ui.text_secondary.to_iced(),
+            );
+        }
         super::list::draw_text_line(
             frame,
-            &label,
-            Point::new(6.0 * s + indent, row_top + 5.0 * s),
-            width - indent - 12.0 * s,
+            name,
+            Point::new(18. * s + indent, row_top + 5. * s),
+            width - indent - 24. * s,
             style::FONT_HUD * s,
             fonts::GEIST,
             if selected {
@@ -322,7 +326,7 @@ impl MediaListModel<'_> {
         }
         super::list::draw_text_line(
             frame,
-            &parts.join(" · "),
+            &parts.join(" | "),
             Point::new(cell.x + 66.0 * s, cell.y + 18.0 * s),
             cell.width - 70.0 * s,
             style::FONT_HUD * s,

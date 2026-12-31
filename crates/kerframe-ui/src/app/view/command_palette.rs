@@ -1,6 +1,7 @@
 use crate::app::App;
 use crate::modals::command_palette::{Entry, Event, INPUT, LIST, M, ROW, input::QueryInput};
 use crate::modals::settings::tabs::keymaps;
+use kerframe_design::icons::Icon;
 
 use iced::{
     Alignment, Element, Fill, Font,
@@ -166,7 +167,11 @@ impl App {
             );
         }
         if e.recent {
-            line = line.push(text("↺").size(13. * s).color(t.ui.text_muted.to_iced()))
+            line = line.push(
+                Icon::RotateCcw
+                    .view(13. * s)
+                    .color(t.ui.text_muted.to_iced()),
+            )
         }
         button(line)
             .width(Fill)

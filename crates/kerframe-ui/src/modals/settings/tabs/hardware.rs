@@ -9,6 +9,7 @@ use kerframe_core::settings::{
     GpuAdapterPolicy as Adapter, HwDecodeBackend as Backend, HwDecodePolicy as Policy,
     PreviewScale as Scale, ZeroCopyPolicy as Zero,
 };
+use kerframe_design::icons::Icon;
 
 pub(crate) fn gpu(p: &mut Page<'_>) {
     let adapters = gpu_adapters(p);
@@ -35,10 +36,14 @@ fn gpu_adapters(p: &mut Page<'_>) -> Vec<String> {
                 ("P010 Storage", g.p010_storage_supported),
             ] {
                 features = features.push(
-                    text(format!("●  {name}"))
-                        .shaping(text::Shaping::Advanced)
-                        .size(12. * s)
-                        .color(if on { t.ui.success } else { t.ui.text_muted }.to_iced()),
+                    row![
+                        (if on { Icon::CircleCheck } else { Icon::CircleX })
+                            .view(13. * s)
+                            .color(if on { t.ui.success } else { t.ui.text_muted }.to_iced()),
+                        text(name).size(12. * s)
+                    ]
+                    .align_y(iced::Center)
+                    .spacing(4. * s),
                 );
             }
             p.push(
@@ -47,7 +52,7 @@ fn gpu_adapters(p: &mut Page<'_>) -> Vec<String> {
                         row![
                             text(&g.name).width(Fill).size(15. * s),
                             text(format!(
-                                "{}   ·   {}",
+                                "{}   |   {}",
                                 g.backend,
                                 g.device_type.trim_end_matches("Gpu")
                             ))
@@ -56,8 +61,8 @@ fn gpu_adapters(p: &mut Page<'_>) -> Vec<String> {
                         features
                             .push(
                                 text(match a.boot_hardware.zero_copy_policy {
-                                    Zero::Auto => "Zero-copy · Auto",
-                                    Zero::ForceZeroCopy => "Zero-copy · Forced",
+                                    Zero::Auto => "Zero-copy (Auto)",
+                                    Zero::ForceZeroCopy => "Zero-copy (Forced)",
                                     Zero::ForceRamStaging => "RAM staging",
                                 })
                                 .size(12. * s)
@@ -360,7 +365,7 @@ fn encoders(p: &mut Page<'_>) {
         encoder_row(p, e, s);
     }
     if a.probes_running && a.codec_probes.is_empty() && p.query.is_empty() {
-        p.note(&format!("{}  Loading…", loading(a)));
+        p.push(super::super::widgets::busy(t, a, "Loading…"));
     }
 }
 
@@ -373,23 +378,27 @@ fn encoder_row(p: &mut Page<'_>, e: &EncoderInfo, s: f32) {
     } else {
         "Software"
     };
-    let (status, color) = if a.probes_running {
-        (format!("{}  Loading…", loading(a)), t.ui.text_secondary)
+    let (icon, status, color) = if a.probes_running {
+        (loading(a), "Loading…".to_owned(), t.ui.text_secondary)
     } else if e.available {
         (
+            Icon::CircleCheck,
             e.measured_ms.map_or_else(
-                || "●  Available".into(),
-                |ms| format!("●  Available · {ms:.1} ms"),
+                || "Available".into(),
+                |ms| format!("Available | {ms:.1} ms"),
             ),
             t.ui.success,
         )
     } else {
-        ("●  Unavailable".into(), t.ui.danger)
+        (Icon::CircleX, "Unavailable".into(), t.ui.danger)
     };
-    let status = text(status)
-        .size(12. * s)
-        .shaping(text::Shaping::Advanced)
-        .color(color.to_iced());
+    let status = row![
+        icon.view(13. * s).color(color.to_iced()),
+        text(status).size(12. * s).color(color.to_iced())
+    ]
+    .align_y(iced::Center)
+    .spacing(4. * s);
+
     let badge: View<'_> = if !a.probes_running
         && !e.available
         && let Some(reason) = &e.reason

@@ -6,6 +6,7 @@ use iced::widget::{button, container, text};
 use iced::{Alignment, Element, Fill, Length};
 
 use crate::fonts;
+use crate::icons::Icon;
 use crate::style;
 use crate::style::button_ghost;
 use crate::style::button_primary;
@@ -204,4 +205,50 @@ pub fn owned_compact_button<'a, M: Clone + 'a>(
         }
     })
     .into()
+}
+
+#[must_use]
+pub fn add_button<'a, M: Clone + 'a>(
+    tokens: &'a ThemeTokens,
+    label: &'a str,
+    msg: M,
+) -> Element<'a, M> {
+    let s = tokens.ui_scale;
+    let content = iced::widget::row![
+        Icon::Plus.view(12. * s),
+        text(label)
+            .size(style::FONT_CONTROL * s)
+            .wrapping(text::Wrapping::None)
+    ]
+    .spacing(2. * s)
+    .height(style::COMPACT_HEIGHT * s)
+    .align_y(Alignment::Center);
+
+    button(content)
+        .padding([0., 5. * s])
+        .on_press(msg)
+        .style(move |_, status| button_ghost(tokens, status))
+        .into()
+}
+
+#[must_use]
+pub fn compact_icon<'a, M: Clone + 'a>(
+    tokens: &'a ThemeTokens,
+    icon: Icon,
+    active: bool,
+    msg: M,
+) -> Element<'a, M> {
+    let side = style::COMPACT_HEIGHT * tokens.ui_scale;
+
+    button(container(icon.view(14. * tokens.ui_scale)).center(side))
+        .padding(0)
+        .on_press(msg)
+        .style(move |_, status| {
+            if active {
+                style::selected(tokens, status)
+            } else {
+                button_ghost(tokens, status)
+            }
+        })
+        .into()
 }

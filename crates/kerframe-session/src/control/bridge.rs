@@ -70,9 +70,9 @@ impl McpBridgeStatus {
         match self {
             Self::Disabled => "Disabled".into(),
             Self::Starting => "Starting…".into(),
-            Self::Error(error) => format!("MCP error · {error}"),
-            Self::Socket(path) => format!("IPC · {path}"),
-            Self::Loopback { endpoint, .. } => format!("Streamable HTTP · http://{endpoint}/mcp"),
+            Self::Error(error) => format!("MCP error | {error}"),
+            Self::Socket(path) => format!("IPC | {path}"),
+            Self::Loopback { endpoint, .. } => format!("Streamable HTTP | http://{endpoint}/mcp"),
         }
     }
 

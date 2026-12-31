@@ -96,10 +96,10 @@ fn grid_hit_testing_and_thumbnails_follow_column_count() -> Result<(), Box<dyn s
 #[test]
 fn table_shows_direction_only_for_active_column() {
     let mut browser = Browser::default();
-    assert_eq!(browser.sort_label(0, "Name"), "Name ▲");
-    assert_eq!(browser.sort_label(1, "Size"), "Size");
+    assert_eq!(browser.sort_direction(0), Some(false));
+    assert_eq!(browser.sort_direction(1), None);
     browser.reverse = true;
-    assert_eq!(browser.sort_label(0, "Name"), "Name ▼");
+    assert_eq!(browser.sort_direction(0), Some(true));
 }
 #[test]
 fn folders_first_in_both_directions() -> Result<(), Box<dyn std::error::Error>> {

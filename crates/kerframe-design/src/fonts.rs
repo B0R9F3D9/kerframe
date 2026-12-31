@@ -1,4 +1,4 @@
-//! Embedded Geist / Geist Mono fonts.
+//! Embedded Geist, Geist Mono and Lucide fonts.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -10,12 +10,14 @@ use iced::Font;
 
 pub const GEIST_BYTES: &[u8] = include_bytes!("../../../assets/fonts/Geist-Regular.ttf");
 pub const GEIST_MONO_BYTES: &[u8] = include_bytes!("../../../assets/fonts/GeistMono-Regular.ttf");
+pub const LUCIDE_BYTES: &[u8] = include_bytes!("../../../assets/fonts/Lucide.ttf");
 
 pub const GEIST: Font = Font::with_name("Geist");
 pub const GEIST_MONO: Font = Font::with_name("Geist Mono");
+pub const LUCIDE: Font = Font::with_name("KerframeLucide");
 
 /// Font bytes loaded by `iced::application(...).font(...)` at startup.
-pub const EMBEDDED_FONTS: [&[u8]; 2] = [GEIST_BYTES, GEIST_MONO_BYTES];
+pub const EMBEDDED_FONTS: [&[u8]; 3] = [GEIST_BYTES, GEIST_MONO_BYTES, LUCIDE_BYTES];
 
 /// Loads all embedded fonts through the Iced runtime.
 pub fn load_tasks() -> Vec<iced::Task<Result<(), iced::font::Error>>> {
@@ -171,7 +173,7 @@ mod tests {
 
     #[test]
     fn embedded_fonts_are_present_and_named() {
-        assert_eq!(EMBEDDED_FONTS.len(), 2);
+        assert_eq!(EMBEDDED_FONTS.len(), 3);
         for bytes in EMBEDDED_FONTS {
             assert!(bytes.len() > 1_000);
         }

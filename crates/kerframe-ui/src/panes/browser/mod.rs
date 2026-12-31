@@ -182,12 +182,8 @@ impl Browser {
         self.media_stats_generation = self.media_stats_generation.wrapping_add(1).max(1);
     }
 
-    pub(crate) fn sort_label(&self, i: usize, label: &str) -> String {
-        if self.sort == i {
-            format!("{label} {}", if self.reverse { "▼" } else { "▲" })
-        } else {
-            label.to_owned()
-        }
+    pub(crate) fn sort_direction(&self, i: usize) -> Option<bool> {
+        (self.sort == i).then_some(self.reverse)
     }
 
     pub(crate) fn watcher(&self) -> Subscription<Message> {

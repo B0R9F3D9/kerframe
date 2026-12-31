@@ -417,7 +417,7 @@ fn command_line(entry: &McpCommandLogEntry) -> String {
         .unwrap_or_else(|| "--:--:--".to_owned());
 
     format!(
-        "{clock} · {} · {} · {} ms",
+        "{clock} | {} | {} | {} ms",
         entry.tool, entry.status, entry.duration_ms
     )
 }
@@ -693,7 +693,7 @@ mod tests {
             duration_ms: 52,
         };
 
-        assert_eq!(command_line(&entry), "01:01:01 · test · ok · 52 ms");
+        assert_eq!(command_line(&entry), "01:01:01 | test | ok | 52 ms");
     }
 
     #[tokio::test(start_paused = true)]

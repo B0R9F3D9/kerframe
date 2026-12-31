@@ -90,12 +90,6 @@ pub(crate) trait InspectorHost {
         active: bool,
         msg: Message,
     ) -> Element<'a, Message>;
-    fn insp_owned_compact_button<'a>(
-        &'a self,
-        label: String,
-        active: bool,
-        msg: Message,
-    ) -> Element<'a, Message>;
     fn insp_control_button<'a>(
         &'a self,
         label: &'a str,

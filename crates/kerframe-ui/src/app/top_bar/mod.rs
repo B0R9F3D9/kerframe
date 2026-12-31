@@ -69,7 +69,7 @@ impl TopMenu {
 const FILE_MENU_ITEMS: [(MenuItemId, &str, Option<&str>); FILE_MENU_ITEM_COUNT] = [
     (MenuItemId::NewProject, "New Project", None),
     (MenuItemId::OpenProject, "Open…", None),
-    (MenuItemId::OpenRecent, "Open Recent", Some("›")),
+    (MenuItemId::OpenRecent, "Open Recent", None),
     (MenuItemId::Save, "Save", None),
     (MenuItemId::SaveAs, "Save As…", None),
     (MenuItemId::ProjectSettings, "Project Settings…", None),

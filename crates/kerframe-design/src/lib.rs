@@ -3,6 +3,7 @@
 //! This crate has no dependencies on other `kerframe-*` crates.
 
 pub mod fonts;
+pub mod icons;
 pub mod style;
 pub mod theme;
 pub mod widgets;

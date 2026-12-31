@@ -1,5 +1,6 @@
 //! Canvas drawing helpers shared by browser list, media pool and source monitor.
 
+use kerframe_design::icons::Icon;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -77,168 +78,19 @@ pub(crate) fn date(seconds: i64) -> String {
     time::OffsetDateTime::from_unix_timestamp(seconds)
         .map_or_else(|_| "—".into(), |t| t.date().to_string())
 }
-pub(crate) enum ViewIcon {
-    Table,
-    List,
-    Grid,
-    Options,
-}
-pub(crate) struct ViewGlyph<'a>(pub &'a ThemeTokens, pub ViewIcon);
-impl canvas::Program<Message> for ViewGlyph<'_> {
-    type State = ();
-    fn draw(
-        &self,
-        _: &(),
-        renderer: &iced::Renderer,
-        _: &Theme,
-        b: Rectangle,
-        _: iced::mouse::Cursor,
-    ) -> Vec<canvas::Geometry> {
-        let mut f = canvas::Frame::new(renderer, b.size());
-        let s = self.0.ui_scale;
-        let color = self.0.ui.text_secondary.to_iced();
-        match self.1 {
-            ViewIcon::Table => {
-                let stroke = canvas::Stroke::default().with_width(s).with_color(color);
-                f.stroke_rectangle(
-                    Point::new(4.5 * s, 5.5 * s),
-                    Size::new(13. * s, 11. * s),
-                    stroke,
-                );
-                for y in [9., 12.5] {
-                    f.fill_rectangle(Point::new(5. * s, y * s), Size::new(12. * s, s), color);
-                }
-                f.fill_rectangle(Point::new(10. * s, 6. * s), Size::new(s, 10. * s), color);
-            }
-            ViewIcon::Grid => {
-                for x in [5., 12.] {
-                    for y in [5., 12.] {
-                        f.stroke_rectangle(
-                            Point::new(x * s, y * s),
-                            Size::new(5. * s, 5. * s),
-                            canvas::Stroke::default().with_width(s).with_color(color),
-                        );
-                    }
-                }
-            }
-            ViewIcon::List => {
-                for y in [6., 10., 14.] {
-                    f.fill_rectangle(
-                        Point::new(5. * s, y * s),
-                        Size::new(12. * s, 1.5 * s),
-                        color,
-                    );
-                }
-            }
-            ViewIcon::Options => {
-                for x in [6., 11., 16.] {
-                    f.fill(
-                        &canvas::Path::circle(Point::new(x * s, 11. * s), 1.25 * s),
-                        color,
-                    );
-                }
-            }
-        }
-        vec![f.into_geometry()]
-    }
-}
-pub(crate) struct EmptyIcon<'a>(pub &'a ThemeTokens, pub bool);
-impl canvas::Program<Message> for EmptyIcon<'_> {
-    type State = ();
-    fn draw(
-        &self,
-        _: &(),
-        r: &iced::Renderer,
-        _: &Theme,
-        b: Rectangle,
-        _: iced::mouse::Cursor,
-    ) -> Vec<canvas::Geometry> {
-        let mut f = canvas::Frame::new(r, b.size());
-        let s = self.0.ui_scale;
-        if self.1 {
-            let p = canvas::Path::new(|p| {
-                p.rectangle(Point::new(6. * s, 15. * s), Size::new(24. * s, 17. * s));
-                p.move_to(Point::new(11. * s, 15. * s));
-                p.bezier_curve_to(
-                    Point::new(11. * s, 0.),
-                    Point::new(25. * s, 0.),
-                    Point::new(25. * s, 15. * s),
-                );
-            });
-            f.stroke(
-                &p,
-                canvas::Stroke::default()
-                    .with_color(self.0.ui.text_secondary.to_iced())
-                    .with_width(2. * s),
-            );
-        } else {
-            icon(
-                &mut f,
-                EntryKind::Folder,
-                Point::new(2. * s, 2. * s),
-                2. * s,
-                self.0,
-            );
-        }
-        vec![f.into_geometry()]
-    }
-}
 pub(crate) fn icon(f: &mut canvas::Frame, kind: EntryKind, origin: Point, s: f32, t: &ThemeTokens) {
-    let point = |x: f32, y: f32| Point::new(origin.x + x * s, origin.y + y * s);
-    let p = canvas::Path::new(|p| {
-        let line = |p: &mut canvas::path::Builder, coords: &[(f32, f32)]| {
-            p.move_to(point(coords[0].0, coords[0].1));
-            for &(x, y) in &coords[1..] {
-                p.line_to(point(x, y));
-            }
-        };
-        match kind {
-            EntryKind::Folder => line(
-                p,
-                &[
-                    (1., 14.),
-                    (1., 3.),
-                    (6., 3.),
-                    (8., 5.),
-                    (15., 5.),
-                    (15., 14.),
-                    (1., 14.),
-                ],
-            ),
-            EntryKind::Audio => {
-                line(p, &[(5., 12.), (5., 4.), (14., 2.), (14., 10.)]);
-                p.circle(point(3., 12.), 2. * s);
-                p.circle(point(12., 10.), 2. * s);
-            }
-            EntryKind::Luts => {
-                for x in [4., 8., 12.] {
-                    line(p, &[(x, 2.), (x, 14.)]);
-                    p.circle(point(x, 16. - x), 1.5 * s);
-                }
-            }
-            _ => {
-                p.rectangle(point(1., 2.), Size::new(14. * s, 12. * s));
-                match kind {
-                    EntryKind::Video => line(p, &[(6., 5.), (11., 8.), (6., 11.), (6., 5.)]),
-                    EntryKind::Images => {
-                        line(p, &[(1., 12.), (6., 7.), (9., 10.), (12., 7.), (15., 10.)])
-                    }
-                    EntryKind::Subtitles => {
-                        line(p, &[(3., 9.), (13., 9.)]);
-                        line(p, &[(4., 11.), (12., 11.)]);
-                    }
-                    _ => line(p, &[(4., 6.), (11., 6.)]),
-                }
-            }
-        }
-    });
-    f.stroke(
-        &p,
-        canvas::Stroke::default()
-            .with_width(1.3 * s)
-            .with_color(t.ui.text_secondary.to_iced()),
-    );
+    let icon = match kind {
+        EntryKind::Folder => Icon::Folder,
+        EntryKind::Audio => Icon::Music,
+        EntryKind::Luts => Icon::SlidersVertical,
+        EntryKind::Video => Icon::SquarePlay,
+        EntryKind::Images => Icon::Image,
+        EntryKind::Subtitles => Icon::Subtitles,
+        _ => Icon::File,
+    };
+    icon.draw(f, origin, 16. * s, t.ui.text_secondary.to_iced());
 }
+
 pub(crate) fn asset_icon(
     f: &mut canvas::Frame,
     kind: AssetKind,
@@ -324,7 +176,7 @@ pub(crate) fn inspect_lines(
             }
         } else if let Some(a) = m.audio_streams.first() {
             parts.push(format!(
-                "{} kHz · {} ch",
+                "{} kHz | {} ch",
                 a.sample_rate as f32 / 1000.,
                 a.channels
             ));
@@ -349,7 +201,7 @@ pub(crate) fn inspect_lines(
     if let Some(n) = usage {
         parts.push(format!("Used ×{n}"));
     }
-    [name, parts.join(" · ")]
+    [name, parts.join(" | ")]
 }
 pub(crate) struct Inspection<'a> {
     tokens: &'a ThemeTokens,

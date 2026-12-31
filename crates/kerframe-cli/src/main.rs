@@ -453,7 +453,7 @@ fn editor_diagnostics(
             );
             let threads = std::thread::available_parallelism().map_or(1, usize::from);
             format!(
-                "Build: {}\nOS: {} · {}\nCPU: {threads} logical processors\nRAM: {ram}",
+                "Build: {}\nOS: {} | {}\nCPU: {threads} logical processors\nRAM: {ram}",
                 env!("KERFRAME_GIT_COMMIT"),
                 std::env::consts::OS,
                 std::env::consts::ARCH

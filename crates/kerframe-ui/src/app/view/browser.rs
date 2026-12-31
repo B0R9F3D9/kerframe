@@ -21,9 +21,11 @@ use iced::widget::{button, canvas, container, row, space, stack, text, text_inpu
 use iced::{Alignment, Element, Fill, Length};
 use kerframe_core::RippleScope;
 use kerframe_design::fonts;
+use kerframe_design::icons::Icon;
 use kerframe_design::style;
 use kerframe_design::style::button_ghost;
 use kerframe_design::style::panel_container;
+use kerframe_design::widgets::controls::add_button;
 use kerframe_design::widgets::elided::ElidedText;
 use kerframe_design::widgets::menu::right_click_area;
 use std::fmt::Write as _;
@@ -89,11 +91,11 @@ impl App {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let mut summary = format!("{}×{} · {ext}", a.metadata.width, a.metadata.height);
+        let mut summary = format!("{}×{} | {ext}", a.metadata.width, a.metadata.height);
         if let Some((bytes, mtime)) = self.browser.card_stats(&path) {
-            let _ = write!(summary, " · {}", list::file_size(bytes));
+            let _ = write!(summary, " | {}", list::file_size(bytes));
             if mtime != 0 {
-                let _ = write!(summary, " · {}", list::date(mtime));
+                let _ = write!(summary, " | {}", list::date(mtime));
             }
         }
         let info = column![
@@ -147,16 +149,25 @@ impl App {
         #[cfg(test)]
         let timecode: Element<'a, Message> =
             Element::new(Tagged::<SourceTimecodeTag>::new(timecode));
-        let playing = self.transport.is_playing();
         let (insert, overwrite) = self.source_place_buttons();
         let buttons = row![
-            self.source_button("◀|", "Previous frame", Event::StepSource(-1)),
-            self.compact_button(
-                if playing { "Pause" } else { "Play" },
-                playing,
-                Message::TogglePlayback
+            self.icon_tooltip(
+                self.compact_icon(
+                    Icon::StepBack,
+                    false,
+                    Message::Browser(Event::StepSource(-1))
+                ),
+                "Previous frame"
             ),
-            self.source_button("|▶", "Next frame", Event::StepSource(1)),
+            self.playback_button(),
+            self.icon_tooltip(
+                self.compact_icon(
+                    Icon::StepForward,
+                    false,
+                    Message::Browser(Event::StepSource(1))
+                ),
+                "Next frame"
+            ),
             self.icon_tooltip(
                 self.compact_button("I", false, Message::Action(Action::In)),
                 "Set In point (I)"
@@ -190,12 +201,12 @@ impl App {
         let n = self.layout.grid_columns.clamp(2, 5);
         row![
             self.icon_tooltip(
-                self.compact_button("−", false, Message::Browser(Event::Columns(n - 1))),
+                self.compact_icon(Icon::Minus, false, Message::Browser(Event::Columns(n - 1))),
                 "Fewer columns"
             ),
             text(n.to_string()).size(style::FONT_HUD * self.tokens.ui_scale),
             self.icon_tooltip(
-                self.compact_button("+", false, Message::Browser(Event::Columns(n + 1))),
+                self.compact_icon(Icon::Plus, false, Message::Browser(Event::Columns(n + 1))),
                 "More columns"
             )
         ]
@@ -220,9 +231,9 @@ impl App {
             tools = tools.push(self.list_filter_picker());
         }
         for (glyph, mode, label) in [
-            (list::ViewIcon::List, ViewMode::List, "List view"),
-            (list::ViewIcon::Grid, ViewMode::Grid, "Grid view"),
-            (list::ViewIcon::Table, ViewMode::Table, "Table view"),
+            (Icon::List, ViewMode::List, "List view"),
+            (Icon::LayoutGrid, ViewMode::Grid, "Grid view"),
+            (Icon::Table2, ViewMode::Table, "Table view"),
         ] {
             tools = tools.push(self.list_mode_button(media, view, mode, glyph, label));
         }
@@ -283,7 +294,7 @@ impl App {
         if !query.is_empty() {
             search = search.push(
                 container(self.icon_tooltip(
-                    self.compact_button("×", false, edit(String::new())),
+                    self.compact_icon(Icon::X, false, edit(String::new())),
                     "Clear search",
                 ))
                 .align_right(Fill),
@@ -302,6 +313,7 @@ impl App {
         )
         .width(74. * s)
         .padding(3. * s)
+        .handle(Icon::pick_handle(13. * s))
         .text_size(style::FONT_HUD * s)
         .style(move |_, status| {
             style::pick_list_style(
@@ -325,40 +337,32 @@ impl App {
         media: bool,
         view: ViewMode,
         mode: ViewMode,
-        glyph: list::ViewIcon,
+        glyph: Icon,
         label: &'a str,
     ) -> Element<'a, Message> {
         let s = self.tokens.ui_scale;
         let active = view == mode;
-        let control = button(
-            canvas(list::ViewGlyph(&self.tokens, glyph))
-                .width(22. * s)
-                .height(22. * s),
-        )
-        .padding(0)
-        .width(22. * s)
-        .height(22. * s)
-        .on_press(Message::Browser(if media {
-            Event::MediaView(mode)
-        } else {
-            Event::ExplorerView(mode)
-        }))
-        .style(move |_, status| style::button_segment(&self.tokens, active, status));
+        let control = button(container(glyph.view(16. * s)).center(22. * s))
+            .padding(0)
+            .width(22. * s)
+            .height(22. * s)
+            .on_press(Message::Browser(if media {
+                Event::MediaView(mode)
+            } else {
+                Event::ExplorerView(mode)
+            }))
+            .style(move |_, status| style::button_segment(&self.tokens, active, status));
         self.icon_tooltip(control, label)
     }
 
     fn list_options_button<'a>(&'a self) -> Element<'a, Message> {
         let s = self.tokens.ui_scale;
-        let options = button(
-            canvas(list::ViewGlyph(&self.tokens, list::ViewIcon::Options))
-                .width(22. * s)
-                .height(22. * s),
-        )
-        .padding(0)
-        .on_press(Message::Browser(Event::Options))
-        .style(move |_, status| {
-            style::button_segment(&self.tokens, self.browser.options_open(), status)
-        });
+        let options = button(container(Icon::Ellipsis.view(16. * s)).center(22. * s))
+            .padding(0)
+            .on_press(Message::Browser(Event::Options))
+            .style(move |_, status| {
+                style::button_segment(&self.tokens, self.browser.options_open(), status)
+            });
         if self.browser.options_open() {
             options.into()
         } else {
@@ -385,11 +389,7 @@ impl App {
             row![container(ElidedText::new(label, size, fonts::GEIST, color)).width(Fill)]
                 .align_y(Alignment::Center);
         if let Some(descending) = reverse {
-            content = content.push(
-                text(if descending { "▼" } else { "▲" })
-                    .size(size)
-                    .color(color),
-            );
+            content = content.push(Icon::sort(descending).view(12. * s).color(color));
         }
         self.icon_tooltip(
             button(content)
@@ -508,17 +508,22 @@ impl App {
     ) -> Element<'a, Message> {
         let s = self.tokens.ui_scale;
         let h = style::COMPACT_HEIGHT * s;
-        let btn = |label, tip, event| -> Element<'a, Message> {
-            let control = button(text(label).size(style::FONT_CONTROL * s).center())
-                .width(h)
-                .height(h)
-                .padding(0)
-                .on_press(Message::Browser(event))
-                .style(|_, status| button_ghost(&self.tokens, status));
-            self.icon_tooltip(control, tip)
+        let btn = |icon, tip, event| {
+            self.icon_tooltip(
+                self.compact_icon(
+                    icon,
+                    matches!(event, Event::Favorite) && favorites.iter().any(|path| path == dir),
+                    Message::Browser(event),
+                ),
+                tip,
+            )
         };
-        let mut crumbs =
-            row![btn("…", "Computer & Drives", Event::Browse(PathBuf::new()))].spacing(4. * s);
+        let mut crumbs = row![btn(
+            Icon::Ellipsis,
+            "Computer & Drives",
+            Event::Browse(PathBuf::new())
+        )]
+        .spacing(4. * s);
         let depth = if width < EXPLORER_INLINE_WIDTH { 1 } else { 2 };
         let parts = dir.ancestors().take(depth).collect::<Vec<_>>();
         for path in parts.into_iter().rev() {
@@ -544,7 +549,11 @@ impl App {
                 crumb = crumb.max_width((width - 224.).clamp(0., 85.) * s);
             }
             crumbs = crumbs
-                .push(text("›").color(self.tokens.ui.text_muted.to_iced()))
+                .push(
+                    Icon::ChevronRight
+                        .view(12. * s)
+                        .color(self.tokens.ui.text_muted.to_iced()),
+                )
                 .push(
                     self.icon_tooltip(
                         button(crumb)
@@ -562,23 +571,15 @@ impl App {
             .clip(true)
             .style(|_| style::segmented_item(&self.tokens, false));
         row![
-            btn("‹", "Back", Event::Back(false)),
-            btn("›", "Forward", Event::Back(true)),
+            btn(Icon::ChevronLeft, "Back", Event::Back(false)),
+            btn(Icon::ChevronRight, "Forward", Event::Back(true)),
             btn(
-                "↑",
+                Icon::ArrowUp,
                 "Parent folder",
                 Event::Browse(dir.parent().unwrap_or(Path::new("")).into())
             ),
             path,
-            btn(
-                if favorites.contains(&dir.to_path_buf()) {
-                    "★"
-                } else {
-                    "☆"
-                },
-                "Toggle favorite",
-                Event::Favorite
-            )
+            btn(Icon::Star, "Toggle favorite", Event::Favorite)
         ]
         .height(TOOLS_HEIGHT * s)
         .spacing(2. * s)
@@ -598,11 +599,20 @@ impl App {
                 .file_name()
                 .unwrap_or(path.as_os_str())
                 .to_string_lossy();
-            chips = chips.push(self.owned_compact_button(
-                format!("★ {name}"),
-                false,
-                Message::Browser(Event::Browse(path.clone())),
-            ));
+            chips = chips.push(
+                button(
+                    row![
+                        Icon::Star.view(13. * s),
+                        text(name.into_owned()).size(style::FONT_CONTROL * s)
+                    ]
+                    .spacing(4. * s)
+                    .align_y(Alignment::Center),
+                )
+                .height(h)
+                .padding([0., 5. * s])
+                .style(|_, st| button_ghost(&self.tokens, st))
+                .on_press(Message::Browser(Event::Browse(path.clone()))),
+            );
         }
         vec![
             iced::widget::scrollable(chips)
@@ -635,9 +645,9 @@ impl App {
         };
         container(
             column![
-                canvas(list::EmptyIcon(&self.tokens, denied))
-                    .width(36. * s)
-                    .height(36. * s),
+                (if denied { Icon::Lock } else { Icon::Folder })
+                    .view(34. * s)
+                    .color(self.tokens.ui.text_secondary.to_iced()),
                 text(title).size(14. * s),
                 text(hint).size(style::FONT_HUD * s),
                 row![
@@ -670,28 +680,32 @@ impl App {
         let s = self.tokens.ui_scale;
         let h = style::COMPACT_HEIGHT * s;
         let sort_index = b.sort_index();
-        let item = |label: String, active: bool, event| {
-            button(
-                text(label)
-                    .size(style::FONT_CONTROL * s)
-                    .align_y(Alignment::Center)
-                    .height(h),
-            )
-            .width(Fill)
-            .padding([0., 6. * s])
-            .on_press(Message::Browser(event))
-            .style(move |_, status| {
-                if active {
-                    style::selected(&self.tokens, status)
-                } else {
-                    button_ghost(&self.tokens, status)
-                }
-            })
+        let item = |label: &'static str, active: bool, event| {
+            let mut line = row![text(label).size(style::FONT_CONTROL * s)]
+                .height(h)
+                .spacing(4. * s)
+                .align_y(Alignment::Center);
+            if let Event::Sort(i) = event
+                && let Some(reverse) = b.sort_direction(i)
+            {
+                line = line.push(Icon::sort(reverse).view(13. * s));
+            }
+            button(line)
+                .width(Fill)
+                .padding([0., 6. * s])
+                .on_press(Message::Browser(event))
+                .style(move |_, status| {
+                    if active {
+                        style::selected(&self.tokens, status)
+                    } else {
+                        button_ghost(&self.tokens, status)
+                    }
+                })
         };
         let mut options = column![
-            item("Show hidden".into(), b.show_hidden(), Event::Hidden),
-            item("Group sequences".into(), !b.is_expanded(), Event::Sequences),
-            item("Favorites".into(), !b.hide_favorites(), Event::FavoritesBar),
+            item("Show hidden", b.show_hidden(), Event::Hidden),
+            item("Group sequences", !b.is_expanded(), Event::Sequences),
+            item("Favorites", !b.hide_favorites(), Event::FavoritesBar),
             self.list_rule()
         ];
         for (i, label) in [
@@ -703,11 +717,7 @@ impl App {
         .into_iter()
         .enumerate()
         {
-            options = options.push(item(
-                b.sort_label(i, label),
-                sort_index == i,
-                Event::Sort(i),
-            ));
+            options = options.push(item(label, sort_index == i, Event::Sort(i)));
         }
         options = options.push(self.list_rule()).push(
             row![
@@ -759,7 +769,7 @@ impl App {
             .first()
             .map(|stream| {
                 format!(
-                    "{} • {} Hz • {} ch",
+                    "{} | {} Hz | {} ch",
                     stream.codec, stream.sample_rate, stream.channels
                 )
             })
@@ -776,7 +786,7 @@ impl App {
                 self.tokens.ui.text_primary.to_iced()
             ),
             ElidedText::new(
-                format!("{info} • {:.3} s", src.len as f64 / 1e6),
+                format!("{info} | {:.3} s", src.len as f64 / 1e6),
                 style::FONT_HUD * scale,
                 fonts::GEIST_MONO,
                 self.tokens.ui.text_secondary.to_iced()
@@ -825,7 +835,7 @@ impl App {
             "Relink Missing".to_owned()
         };
         let header_buttons: Element<'a, Message> = row![
-            self.owned_compact_button("+ Bin".to_owned(), false, Message::CreateBin),
+            add_button(&self.tokens, "Bin", Message::CreateBin),
             self.owned_compact_button(relink_label, missing_count > 0, Message::RelinkMissingMedia),
         ]
         .spacing(3.0 * s)
@@ -856,7 +866,7 @@ impl App {
                 row![
                     input,
                     self.compact_button("OK", true, Message::CommitBinRename),
-                    self.compact_button("×", false, Message::CancelBinRename),
+                    self.compact_icon(Icon::X, false, Message::CancelBinRename),
                 ]
                 .spacing(3.0 * s)
                 .align_y(Alignment::Center),
