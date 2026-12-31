@@ -142,6 +142,35 @@ fn rotate_grad(g: vec2<f32>, q: i32) -> vec2<f32> {
     return g;
 }
 
+fn cubic_weights(t: f32) -> vec4<f32> {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    return 0.5 * vec4<f32>(-t + 2.0*t2 - t3, 2.0 - 5.0*t2 + 3.0*t3,
+                           t + 4.0*t2 - 3.0*t3, t3 - t2);
+}
+
+// Each signed tap stays within the displayed crop, including rotated and mirrored layers.
+fn catmull_rom(uv: vec2<f32>, dims: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> vec4<f32> {
+    let p = uv * dims - 0.5;
+    let base = vec2<i32>(floor(p)) - 1;
+    let lo = vec2<i32>(floor(min(a, b) * dims));
+    let hi = vec2<i32>(floor(max(a, b) * dims));
+    let wx = cubic_weights(fract(p.x));
+    let wy = cubic_weights(fract(p.y));
+    var total = vec4<f32>(0.0);
+    for (var y = 0; y < 4; y++) {
+        var line = vec4<f32>(0.0);
+        for (var x = 0; x < 4; x++) {
+            let at = clamp(base + vec2<i32>(x, y), lo, hi);
+            line += textureLoad(layer_tex, at, 0) * wx[x];
+        }
+        total += line * wy[y];
+    }
+    let alpha = clamp(total.a, 0.0, 1.0);
+    if (alpha <= 0.0) { return vec4<f32>(0.0); }
+    return vec4<f32>(max(total.rgb, vec3<f32>(0.0)), alpha);
+}
+
 fn sample_layer(
     layer: LayerUniforms,
     display_uv: vec2<f32>,
@@ -166,6 +195,11 @@ fn sample_layer(
     let uv = rotate_display_uv(clamped_uv, layer.row5.w);
     let grad_x = rotate_grad(d_uv_dx, q);
     let grad_y = rotate_grad(d_uv_dy, q);
+    let footprint = max(length(grad_x * tex_dims), length(grad_y * tex_dims));
+    if (footprint < 0.99999) {
+        return catmull_rom(uv, tex_dims, rotate_display_uv(lo, layer.row5.w),
+                           rotate_display_uv(hi, layer.row5.w));
+    }
     return textureSampleGrad(layer_tex, layer_sampler, uv, grad_x, grad_y);
 }
 

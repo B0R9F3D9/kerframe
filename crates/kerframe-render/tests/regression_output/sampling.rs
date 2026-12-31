@@ -517,3 +517,42 @@ fn nv12_chroma_is_left_sited_for_horizontal_gradient() {
         );
     }
 }
+
+#[test]
+fn cubic_upscale_matches_step_response_and_ignores_transparent_rgb()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (gpu, compositor) = setup();
+    let mut project = Project::new(canvas(32, 32));
+    project.assets.insert(
+        AssetId::from("src"),
+        media_asset("src", AssetKind::Image, 16, 16, 0),
+    );
+    project.timeline.tracks = vec![track(
+        "v",
+        TrackKind::Video,
+        vec![media_clip("clip", "src", 0, 1_000_000)],
+    )];
+    let pixels = (0..256)
+        .flat_map(|i| {
+            if i % 16 < 8 {
+                [255, 0, 0, 0]
+            } else {
+                [0, 255, 0, 255]
+            }
+        })
+        .collect();
+    let mut provider = MockProvider::new().with(
+        "src",
+        VideoFrame::rgba8(16, 16, pixels, ColorMetadata::default(), 0),
+    );
+
+    let frame =
+        compositor.render_rgba8(&gpu.device, &gpu.queue, &project, 0, &mut provider, 32, 32)?;
+
+    // At t = 1/4 the unit step has value (t + 3t² - 2t³) / 2 = 13/64.
+    for (x, alpha) in [(14, 0), (15, 52), (16, 203), (17, 255)] {
+        let green = if alpha > 0 { 255 } else { 0 };
+        assert_pixel_close(&frame, 32, x, 16, [0, green, 0, alpha], 2, "cubic alpha");
+    }
+    Ok(())
+}
