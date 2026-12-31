@@ -99,14 +99,22 @@ impl Compositor {
         compatible_window: Option<W>,
         shell: Shell,
     ) -> Result<Self, Error> {
-        let instance = wgpu::util::new_instance_with_webgpu_detection(
-            &wgpu::InstanceDescriptor {
-                backends: settings.backends,
-                flags: if cfg!(feature = "strict-assertions") {
+        let hooks = crate::hooks::current_hooks();
+        let flags = hooks
+            .dx12_flags
+            .filter(|_| settings.backends.contains(wgpu::Backends::DX12))
+            .unwrap_or_else(|| {
+                if cfg!(feature = "strict-assertions") {
                     wgpu::InstanceFlags::debugging()
                 } else {
                     wgpu::InstanceFlags::empty()
-                },
+                }
+                .with_env()
+            });
+        let instance = wgpu::util::new_instance_with_webgpu_detection(
+            &wgpu::InstanceDescriptor {
+                backends: settings.backends,
+                flags,
                 ..Default::default()
             },
         )
@@ -128,7 +136,6 @@ impl Compositor {
         let compatible_surface = compatible_window
             .and_then(|window| instance.create_surface(window).ok());
 
-        let hooks = crate::hooks::current_hooks();
         let adapter = request_adapter_with_policy(
             &instance,
             compatible_surface.as_ref(),
@@ -351,6 +358,12 @@ pub fn present(
     background_color: Color,
     on_pre_present: impl FnOnce(),
 ) -> Result<(), compositor::SurfaceError> {
+    let lost = crate::hooks::device_loss_hook();
+    let device_lost = || lost.as_ref().is_some_and(|check| check());
+    if device_lost() {
+        return Ok(());
+    }
+
     match surface.get_current_texture() {
         Ok(frame) => {
             let view = &frame
@@ -364,8 +377,14 @@ pub fn present(
                 viewport,
             );
 
-            // Present the frame
             on_pre_present();
+            if device_lost() {
+                // wgpu 27 also panics in SurfaceTexture::drop on a lost device.
+                // Keep this last frame until process exit during recovery.
+                std::mem::forget(frame);
+                return Ok(());
+            }
+
             frame.present();
             crate::hooks::notify_post_present();
 
@@ -481,6 +500,9 @@ impl graphics::Compositor for Compositor {
         width: u32,
         height: u32,
     ) {
+        if crate::hooks::device_loss_hook().is_some_and(|check| check()) {
+            return;
+        }
         surface.configure(
             &self.engine.device,
             &wgpu::SurfaceConfiguration {

@@ -410,10 +410,12 @@ impl App {
     }
 
     pub(super) fn rerun_codec_probes(&mut self) -> Task<Message> {
+        if self.hud.probing {
+            return Task::none();
+        }
+
+        self.hud.probing = true;
         if let Some(state) = self.settings_modal.as_mut() {
-            if state.probes_running {
-                return Task::none();
-            }
             state.probes_running = true;
             state.probes_status = Some("Checking encoders…".to_owned());
         }

@@ -55,6 +55,10 @@ pub struct CompositorHooks {
     pub window_bound: Option<WindowHook>,
     /// Instance backends used when WGPU_BACKEND is unset.
     pub default_backends: Option<wgpu::Backends>,
+    /// Flags for any instance that initializes the process-wide D3D12 runtime.
+    pub dx12_flags: Option<wgpu::InstanceFlags>,
+    /// A lost device cannot present or discard acquired frames.
+    pub is_device_lost: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// Separate instance to try if the default backend fails.
     pub fallback_backend: Option<wgpu::Backends>,
     /// Notify waiters only after all initialization attempts fail.
@@ -133,6 +137,13 @@ pub fn current_hooks() -> CompositorHooks {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     state.hooks.clone()
+}
+
+pub(crate) fn device_loss_hook() -> Option<Arc<dyn Fn() -> bool + Send + Sync>> {
+    let state = hook_state()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    state.hooks.is_device_lost.clone()
 }
 
 /// Invokes the installed post-present hook, if any.

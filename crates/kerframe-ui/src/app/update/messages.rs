@@ -363,8 +363,8 @@ impl App {
             Message::TransportStatus => Task::none(),
             Message::PreviewInitialized => {
                 self.install_preview_result();
-                if !self.hud.probed && self.preview.is_some() {
-                    self.hud.probed = true;
+                if !self.hud.probing && self.encoders.is_empty() && self.preview.is_some() {
+                    self.hud.probing = true;
                     codec_probes_task(self.hud.jobs.clone(), false, self.codec_probe_identity())
                 } else {
                     Task::none()

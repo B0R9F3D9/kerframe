@@ -54,6 +54,8 @@ impl App {
                     | Message::DeviceLost(_)
                     | Message::DismissToast(_)
                     | Message::ToastHover(..)
+                    | Message::Settings(SettingsMessage::CodecProbesFinished(_))
+                    | Message::TelemetryTick
                     | Message::PreviewInitialized
                     | Message::PlaybackInitialized
                     | Message::TransportEvent(_)

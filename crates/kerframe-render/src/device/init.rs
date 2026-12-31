@@ -46,6 +46,14 @@ pub struct RenderDevice {
 }
 
 impl RenderDevice {
+    /// Flags shared by window and offscreen instances that can initialize DX12.
+    #[must_use]
+    pub fn dx12_instance_flags() -> wgpu::InstanceFlags {
+        // Enabling the process-wide debug layer invalidates existing D3D12 devices.
+        wgpu::InstanceFlags::default().with_env()
+            - (wgpu::InstanceFlags::VALIDATION | wgpu::InstanceFlags::GPU_BASED_VALIDATION)
+    }
+
     /// Whether the device was lost since creation.
     #[must_use]
     pub fn is_lost(&self) -> bool {
@@ -105,10 +113,7 @@ impl RenderDevice {
                 name,
             } => {
                 let backends = wgpu::Backends::from_env().unwrap_or_else(preferred_backends);
-                let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-                    backends,
-                    ..wgpu::InstanceDescriptor::default()
-                });
+                let instance = headless_instance(backends);
                 let selected = instance
                     .enumerate_adapters(backends)
                     .into_iter()
@@ -140,10 +145,7 @@ impl RenderDevice {
         let backends = wgpu::Backends::from_env().unwrap_or_else(preferred_backends);
         let force_software = force_software_override
             .unwrap_or_else(|| env_flag_enabled("KERFRAME_FORCE_SOFTWARE_ADAPTER"));
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends,
-            ..wgpu::InstanceDescriptor::default()
-        });
+        let instance = headless_instance(backends);
 
         let mut last_error = String::new();
         let attempts = adapter_attempts(force_software);
@@ -560,11 +562,25 @@ fn parse_env_flag(value: Option<&str>) -> bool {
     })
 }
 
+fn headless_instance(backends: wgpu::Backends) -> wgpu::Instance {
+    let flags = if backends.contains(wgpu::Backends::DX12) {
+        RenderDevice::dx12_instance_flags()
+    } else {
+        wgpu::InstanceFlags::default().with_env()
+    };
+
+    wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        backends,
+        flags,
+        ..Default::default()
+    })
+}
+
 fn preferred_backends() -> wgpu::Backends {
     if cfg!(target_os = "macos") {
         wgpu::Backends::METAL
     } else if cfg!(target_os = "windows") {
-        wgpu::Backends::DX12 | wgpu::Backends::VULKAN
+        wgpu::Backends::DX12
     } else {
         wgpu::Backends::VULKAN | wgpu::Backends::GL
     }
@@ -575,12 +591,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dx12_instances_never_enable_process_wide_validation() {
+        let flags = RenderDevice::dx12_instance_flags();
+
+        assert!(!flags.intersects(
+            wgpu::InstanceFlags::VALIDATION | wgpu::InstanceFlags::GPU_BASED_VALIDATION
+        ));
+    }
+
+    #[test]
     fn preferred_backends_matches_host_platform() {
         let backends = preferred_backends();
         if cfg!(target_os = "macos") {
             assert!(backends.contains(wgpu::Backends::METAL));
         } else if cfg!(target_os = "windows") {
-            assert!(backends.contains(wgpu::Backends::DX12));
+            assert_eq!(backends, wgpu::Backends::DX12);
         } else {
             assert!(backends.contains(wgpu::Backends::VULKAN));
         }
@@ -601,10 +626,7 @@ mod tests {
     fn hal_device_creation_requests_supported_features_and_routes_device_lost()
     -> Result<(), Box<dyn std::error::Error>> {
         let backends = preferred_backends();
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends,
-            ..wgpu::InstanceDescriptor::default()
-        });
+        let instance = headless_instance(backends);
         let Ok(adapter) =
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
@@ -677,10 +699,7 @@ mod tests {
     fn export_device_without_handler_does_not_call_ui_recovery()
     -> Result<(), Box<dyn std::error::Error>> {
         let backends = preferred_backends();
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends,
-            ..wgpu::InstanceDescriptor::default()
-        });
+        let instance = headless_instance(backends);
         let Ok(adapter) =
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
@@ -788,10 +807,7 @@ mod tests {
     fn explicit_shutdown_suppresses_destroyed_callback_but_not_live_loss()
     -> Result<(), Box<dyn std::error::Error>> {
         let backends = preferred_backends();
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends,
-            ..wgpu::InstanceDescriptor::default()
-        });
+        let instance = headless_instance(backends);
         let Ok(adapter) =
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
@@ -833,10 +849,7 @@ mod tests {
     fn open_device_via_hal_validates_features_and_limits_before_opening()
     -> Result<(), Box<dyn std::error::Error>> {
         let backends = preferred_backends();
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends,
-            ..wgpu::InstanceDescriptor::default()
-        });
+        let instance = headless_instance(backends);
         let Ok(adapter) =
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,

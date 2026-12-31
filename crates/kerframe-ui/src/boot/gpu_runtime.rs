@@ -282,6 +282,7 @@ pub fn install_gpu_hooks(
     );
     let error_slot = Arc::clone(&slot);
     let first = std::sync::atomic::AtomicBool::new(true);
+    let loss_slot = Arc::clone(&slot);
     let window_slot = Arc::clone(&slot);
     let post_present: iced_wgpu::PostPresentHook = Arc::new(move || {
         if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
@@ -304,6 +305,10 @@ pub fn install_gpu_hooks(
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(window);
             }
+        })),
+        dx12_flags: Some(kerframe_render::RenderDevice::dx12_instance_flags()),
+        is_device_lost: Some(Arc::new(move || {
+            loss_slot.current().is_some_and(|gpu| gpu.is_lost())
         })),
         default_backends: Some(editor_backends()),
         fallback_backend: cfg!(target_os = "windows").then_some(wgpu::Backends::VULKAN),
@@ -470,6 +475,8 @@ mod tests {
         let _gpu_guard = crate::test_support::gpu_test_guard();
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends,
+            #[cfg(windows)]
+            flags: kerframe_render::RenderDevice::dx12_instance_flags(),
             ..wgpu::InstanceDescriptor::default()
         });
         let Ok(adapter) =
@@ -489,6 +496,11 @@ mod tests {
             &monitor,
         );
         let hooks = iced_wgpu::hooks::current_hooks();
+        let lost = hooks.is_device_lost.ok_or("device loss hook installed")?;
+        assert_eq!(
+            hooks.dx12_flags,
+            Some(kerframe_render::RenderDevice::dx12_instance_flags())
+        );
         let factory = hooks.device_factory.ok_or("factory hook installed")?;
         let post_present = hooks.post_present.ok_or("post-present hook installed")?;
         let ui_limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
@@ -506,10 +518,17 @@ mod tests {
         assert_eq!(context.presented_epoch(), 0);
         post_present();
         assert_eq!(context.presented_epoch(), 1);
+        assert!(!lost());
+
+        device.destroy();
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+
+        assert!(lost());
         drop(guard);
         let cleared = iced_wgpu::hooks::current_hooks();
         assert!(cleared.device_factory.is_none());
         assert!(cleared.post_present.is_none());
+        assert!(cleared.is_device_lost.is_none());
         Ok(())
     }
 }

@@ -552,6 +552,7 @@ impl App {
             }
             SettingsMessage::RerunCodecProbes => self.rerun_codec_probes(),
             SettingsMessage::CodecProbesFinished(result) => {
+                self.hud.probing = false;
                 if let Some(state) = self.settings_modal.as_mut() {
                     state.probes_running = false;
                     match &result {
@@ -740,10 +741,10 @@ impl App {
         state.diagnostics_banner = Some(banner);
         state.audio_loading = true;
         state.cache_loading = true;
-        let start_probe = probe || !self.hud.probed;
-        self.hud.probed = true;
+        let start_probe = !self.hud.probing && (probe || self.encoders.is_empty());
+        self.hud.probing |= start_probe;
         state.codec_probes = self.encoders.to_vec();
-        state.probes_running = start_probe || self.encoders.is_empty();
+        state.probes_running = self.hud.probing;
 
         let cache_task = refresh_cache_usage_task(self.hud.jobs.clone(), &self.settings);
         let identity = self.codec_probe_identity();

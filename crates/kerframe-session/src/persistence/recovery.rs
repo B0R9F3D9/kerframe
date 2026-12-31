@@ -764,11 +764,10 @@ fn recovered_autosaves_root(session_dir: &Path) -> PathBuf {
 }
 
 fn refresh_recovered_assets(project: &mut Project, meta: &RecoveryMeta) {
-    let Some(project_path) = meta.original_project_path.as_deref() else {
-        return;
-    };
-    let project_dir = project_path
-        .parent()
+    let project_dir = meta
+        .original_project_path
+        .as_deref()
+        .and_then(Path::parent)
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     refresh_asset_statuses(project, project_dir);
