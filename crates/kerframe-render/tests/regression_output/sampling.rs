@@ -1,11 +1,12 @@
 use crate::common::{
     MockProvider, assert_pixel_close, canvas, clip_mut, linear_premul, linear_rgb_to_nv12_codes,
     linear_to_srgb8, max_channel_diff, media_asset, media_clip, pixel_rgba, project_with_tracks,
-    setup, solid_rgba, srgb8_to_linear, track,
+    setup, solid_gray, solid_rgba, srgb8_to_linear, track,
 };
 use kerframe_core::frames::VideoFrame;
 use kerframe_core::{
-    Animated, AssetId, AssetKind, ColorMetadata, Crop, LayerParams, Project, Rgba, TrackKind, Vec2,
+    Animated, AssetId, AssetKind, ColorMetadata, Crop, LayerParams, PixelFormat, Project, Rgba,
+    TrackKind, Vec2,
 };
 use kerframe_render::{Compositor, RenderDevice};
 use std::sync::Arc;
@@ -553,6 +554,49 @@ fn cubic_upscale_matches_step_response_and_ignores_transparent_rgb()
     for (x, alpha) in [(14, 0), (15, 52), (16, 203), (17, 255)] {
         let green = if alpha > 0 { 255 } else { 0 };
         assert_pixel_close(&frame, 32, x, 16, [0, green, 0, alpha], 2, "cubic alpha");
+    }
+    Ok(())
+}
+
+#[test]
+fn adjacent_covers_match_unculled_composite_at_integer_and_fractional_seams()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (gpu, compositor) = setup();
+    let render = |start, uncertain| {
+        let mut project = Project::new(canvas(64, 64));
+        let mut provider = MockProvider::new();
+        for (id, value) in [("base", 255), ("left", 32), ("right", 96)] {
+            let mut asset = media_asset(id, AssetKind::Video, 64, 64, 1_000_000);
+            let meta = &mut Arc::make_mut(&mut asset).metadata;
+            meta.pixel_format = PixelFormat::Gray;
+            // Keep identical decoded pixels while disabling the opacity proof for the reference.
+            meta.has_alpha = uncertain;
+            project.assets.insert(asset.id.clone(), asset);
+            let mut clip = media_clip(id, id, 0, 1_000_000);
+            match id {
+                "left" => clip.crop.right = 0.5,
+                "right" => clip.crop.left = start,
+                _ => {}
+            }
+            project
+                .timeline
+                .tracks
+                .push(track(id, TrackKind::Video, vec![clip]));
+            provider = provider.with(id, solid_gray(64, 64, value));
+        }
+
+        let pixels =
+            compositor.render_rgba8(&gpu.device, &gpu.queue, &project, 0, &mut provider, 64, 64)?;
+        Ok::<_, kerframe_render::RenderError>((pixels, provider.calls.len()))
+    };
+
+    for (start, calls) in [(0.5, 2), (0.5 + 0.25 / 64.0, 3), (0.5 - 0.25 / 64.0, 2)] {
+        let (reference, all) = render(start, true)?;
+        let (culled, decoded) = render(start, false)?;
+
+        assert_eq!(all, 3);
+        assert_eq!(decoded, calls);
+        assert!(reference == culled, "output differs at seam {start}");
     }
     Ok(())
 }
