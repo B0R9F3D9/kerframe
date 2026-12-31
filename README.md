@@ -1,10 +1,15 @@
 # Kerframe
 
-[![CI](https://github.com/B0R9F3D9/kerframe/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/B0R9F3D9/kerframe/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/B0R9F3D9/kerframe)](https://github.com/B0R9F3D9/kerframe/releases/latest)
-[![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
-
 Kerframe is a native video editor (NLE) written in Rust: editing, audio, and GPU export. It works both as a desktop application and as an MCP server for an AI agent operating on the same project.
+
+<p align="center">
+  <a href="https://github.com/B0R9F3D9/kerframe/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/B0R9F3D9/kerframe/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"></a>
+  <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-1.100.1-CE422B?style=flat-square&logo=rust&logoColor=white" alt="Rust 1.100.1"></a>
+  <a href="https://wgpu.rs"><img src="https://img.shields.io/badge/wgpu-27.0.1-4862A3?style=flat-square" alt="wgpu 27.0.1"></a>
+  <a href="https://iced.rs"><img src="https://img.shields.io/badge/iced-0.14.0-3676AB?style=flat-square" alt="iced 0.14.0"></a>
+  <a href="https://ffmpeg.org"><img src="https://img.shields.io/badge/FFmpeg-8.0.1-007808?style=flat-square&logo=ffmpeg&logoColor=white" alt="FFmpeg 8.0.1"></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-green?style=flat-square" alt="License"></a>
+</p>
 
 ![Kerframe Editor](docs/screenshots/hero.webp)
 
