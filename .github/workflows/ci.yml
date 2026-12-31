@@ -60,8 +60,17 @@ jobs:
               - '!.github/workflows/advisories.yml'
               - '!scripts/lucide-font.py'
             package:
-              - 'scripts/**'
+              - 'scripts/ci/bundle.sh'
+              - 'scripts/ci/notices.sh'
+              - 'scripts/ci/licenses.hbs'
+              - 'scripts/ci/macos-ffmpeg.sh'
+              - 'scripts/setup-ffmpeg-linux.sh'
+              - 'scripts/setup-ffmpeg-win.ps1'
+              - 'scripts/ffmpeg8_rpath.rs'
+              - 'scripts/pkg-config-ffmpeg8.sh'
               - '.github/actions/setup-ffmpeg/**'
+              - '.github/workflows/ci.yml'
+              - '.github/workflows/release.yml'
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'crates/**/build.rs'
@@ -69,9 +78,6 @@ jobs:
               - 'assets/fonts/**'
               - 'vendor/**/LICENSE'
               - 'Makefile'
-              - '.config/**'
-              - '.github/workflows/ci.yml'
-              - '.github/workflows/release.yml'
 
   static-checks:
     needs: changes
@@ -88,19 +94,18 @@ jobs:
           curl -fsSL --retry 3 https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o "$RUNNER_TEMP/actionlint.tgz"
           echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tgz" | sha256sum -c -
           tar xzf "$RUNNER_TEMP/actionlint.tgz" -C "$RUNNER_TEMP" actionlint
-          if ! command -v shellcheck >/dev/null 2>&1 || ! /usr/bin/python3 -c "import yaml" 2>/dev/null; then
+          if ! command -v shellcheck >/dev/null 2>&1 || ! python3 -c "import yaml" 2>/dev/null; then
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends shellcheck python3-yaml
           fi
           "$RUNNER_TEMP/actionlint"
           shellcheck scripts/*.sh scripts/ci/*.sh
-          /usr/bin/python3 scripts/ci/check_actions.py
+          python3 scripts/ci/check_actions.py
       - name: Verify Rust toolchain
         run: rustc -Vv
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-targets: false
-          cache-directories: ~/.cargo/advisory-dbs
           save-if: ${{ github.ref == 'refs/heads/main' }}
           key: static
       - uses: taiki-e/install-action@2e53f2042a857e0917426871cbe3f2a9280eba17 # v2.91.14
@@ -131,16 +136,15 @@ jobs:
     env:
       WGPU_BACKEND: ${{ matrix.backend }}
       KERFRAME_FORCE_SOFTWARE_ADAPTER: ${{ matrix.software }}
+      CARGO_PROFILE_DEV_OPT_LEVEL: "0"
+      CARGO_PROFILE_DEV_SPLIT_DEBUGINFO: "off"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Exclude build paths from Windows Defender scanning
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE" -ErrorAction SilentlyContinue
-          Add-MpPreference -ExclusionPath "$env:USERPROFILE\.cargo" -ErrorAction SilentlyContinue
+      - name: Normalize vendor file timestamps
+        shell: bash
+        run: TZ=UTC find vendor -type f -exec touch -t 202601010000 {} +
       - uses: ./.github/actions/setup-ffmpeg
       - uses: taiki-e/install-action@2e53f2042a857e0917426871cbe3f2a9280eba17 # v2.91.14
         with:
@@ -151,11 +155,13 @@ jobs:
         with:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          key: ffmpeg-${{ env.FFMPEG_BUILD }}
+          key: ffmpeg-${{ env.FFMPEG_BUILD }}-${{ hashFiles('vendor/**') }}
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: Default and minimal feature checks
         if: runner.os == 'Linux'
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/check-target
         run: |
           cargo check --locked --workspace
           cargo check --locked --workspace --no-default-features
@@ -199,6 +205,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Normalize vendor file timestamps
+        shell: bash
+        run: TZ=UTC find vendor -type f -exec touch -t 202601010000 {} +
       - uses: ./.github/actions/setup-ffmpeg
         with:
           linker: none
@@ -214,7 +223,7 @@ jobs:
         with:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          key: msrv-${{ env.FFMPEG_BUILD }}
+          key: msrv-${{ env.FFMPEG_BUILD }}-${{ hashFiles('vendor/**') }}
       - run: cargo check --workspace --locked
 
   dist:
@@ -233,9 +242,9 @@ jobs:
           - { id: windows, os: windows-2025, label: Windows }
           - { id: macos, os: macos-15, label: macOS }
     env:
-      CARGO_PROFILE_DIST_OPT_LEVEL: "1"
+      CARGO_PROFILE_DIST_OPT_LEVEL: "0"
       CARGO_PROFILE_DIST_LTO: "false"
-      CARGO_PROFILE_DIST_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_DIST_CODEGEN_UNITS: "256"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -243,10 +252,12 @@ jobs:
       - uses: ./.github/actions/setup-ffmpeg
         with:
           linker: lld
+          vulkan: "false"
       - name: Verify Rust toolchain
         run: rustc -Vv
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          cache-targets: false
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
           key: dist-${{ env.FFMPEG_BUILD }}

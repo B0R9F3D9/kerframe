@@ -37,13 +37,18 @@ tokio.workspace = true
 rfd.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { workspace = true, features = ["metal"] }
 objc2.workspace = true
 objc2-app-kit.workspace = true
 objc2-quartz-core.workspace = true
 objc2-core-graphics.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+wgpu = { workspace = true, features = ["dx12", "vulkan", "gles"] }
 windows-sys.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wgpu = { workspace = true, features = ["vulkan", "gles"] }
 
 [dev-dependencies]
 pollster.workspace = true

@@ -60,10 +60,6 @@ tempfile = "3.27"
 # Render — wgpu version is locked to iced_wgpu 0.14 (wgpu ^27.0).
 wgpu = { version = "27.0", default-features = false, features = [
   "std",
-  "dx12",
-  "metal",
-  "gles",
-  "vulkan",
   "wgsl",
 ] }
 bytemuck = { version = "1.25", features = ["derive"] }

@@ -52,7 +52,7 @@ runs:
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/ffmpeg8
-        key: ffmpeg8-linux-${{ hashFiles('scripts/setup-ffmpeg-linux.sh') }}
+        key: ffmpeg8-linux-8.0.1-20260228 # keep in sync with scripts/setup-ffmpeg-linux.sh pins
 
     - name: Install FFmpeg 8 (Linux)
       if: runner.os == 'Linux' && steps.cache-ffmpeg-linux.outputs.cache-hit != 'true'
@@ -73,13 +73,28 @@ runs:
         } >> "$GITHUB_ENV"
 
     # --- Windows ---
+    - name: Exclude build paths from Windows Defender scanning
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $excluded = @(
+          $env:GITHUB_WORKSPACE,
+          "$env:USERPROFILE\.cargo",
+          "$env:USERPROFILE\.rustup",
+          "C:\deps\ffmpeg8",
+          $env:RUNNER_TEMP
+        )
+        foreach ($item in $excluded) {
+          Add-MpPreference -ExclusionPath $item -ErrorAction SilentlyContinue
+        }
+
     - name: Cache FFmpeg 8 (Windows)
       if: runner.os == 'Windows'
       id: cache-ffmpeg-win
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: C:\deps\ffmpeg8
-        key: ffmpeg8-win-${{ hashFiles('scripts/setup-ffmpeg-win.ps1') }}
+        key: ffmpeg8-win-8.0.1-20260228 # keep in sync with scripts/setup-ffmpeg-win.ps1 pins
 
     - name: Install FFmpeg 8 (Windows)
       if: runner.os == 'Windows' && steps.cache-ffmpeg-win.outputs.cache-hit != 'true'
@@ -125,27 +140,18 @@ runs:
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/ffmpeg8-lgpl
-        key: macos-lgpl-${{ runner.arch }}-${{ hashFiles('scripts/ci/macos-ffmpeg.sh') }}
+        key: macos-lgpl-${{ runner.arch }}-8.0.1-v2 # bump when scripts/ci/macos-ffmpeg.sh changes its recipe
 
     - name: Build macOS LGPL libraries
       if: runner.os == 'macOS' && steps.mac-lgpl.outputs.cache-hit != 'true'
       shell: bash
       run: bash scripts/ci/macos-ffmpeg.sh
 
-    - name: Verify macOS release codecs
+    - name: Export FFmpeg 8 env (macOS)
       if: runner.os == 'macOS'
       shell: bash
       run: |
         prefix="$HOME/ffmpeg8-lgpl"
-        "$prefix/bin/ffmpeg" -v error -y -f lavfi -i color=size=32x32 -frames:v 1 "$RUNNER_TEMP/test.png"
-        "$prefix/bin/ffmpeg" -v error -i "$RUNNER_TEMP/test.png" -f null -
-        "$prefix/bin/ffmpeg" -v error -y -f lavfi -i color=size=64x64 -frames:v 1 \
-            -c:v libopenh264 "$RUNNER_TEMP/test-libopenh264.mp4"
-        "$prefix/bin/ffmpeg" -hide_banner -decoders | grep -F libdav1d >/dev/null
-        "$prefix/bin/ffmpeg" -hide_banner -decoders | grep -F libvpx-vp9 >/dev/null
-        "$prefix/bin/ffmpeg" -hide_banner -encoders | grep -F libsvtav1 >/dev/null
-        "$prefix/bin/ffmpeg" -hide_banner -encoders | grep -F libopus >/dev/null
-        "$prefix/bin/ffmpeg" -hide_banner -encoders | grep -F h264_videotoolbox >/dev/null
         echo "$prefix/bin" >> "$GITHUB_PATH"
         echo "FFMPEG8_PREFIX=$prefix" >> "$GITHUB_ENV"
         echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig" >> "$GITHUB_ENV"

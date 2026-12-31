@@ -27,18 +27,33 @@ fetch() {
     printf '%s  %s\n' "$sha" "$work/$name" | shasum -a 256 -c -
 }
 
+pids=()
 fetch ffmpeg.tar.xz https://ffmpeg.org/releases/ffmpeg-8.0.1.tar.xz \
-    05ee0b03119b45c0bdb4df654b96802e909e0a752f72e4fe3794f487229e5a41
+    05ee0b03119b45c0bdb4df654b96802e909e0a752f72e4fe3794f487229e5a41 &
+pids+=("$!")
 fetch openh264.tar.gz https://github.com/cisco/openh264/archive/refs/tags/v2.6.0.tar.gz \
-    558544ad358283a7ab2930d69a9ceddf913f4a51ee9bf1bfb9e377322af81a69
+    558544ad358283a7ab2930d69a9ceddf913f4a51ee9bf1bfb9e377322af81a69 &
+pids+=("$!")
 fetch libvpx.tar.gz https://github.com/webmproject/libvpx/archive/refs/tags/v1.15.2.tar.gz \
-    26fcd3db88045dee380e581862a6ef106f49b74b6396ee95c2993a260b4636aa
+    26fcd3db88045dee380e581862a6ef106f49b74b6396ee95c2993a260b4636aa &
+pids+=("$!")
 fetch opus.tar.gz https://downloads.xiph.org/releases/opus/opus-1.5.2.tar.gz \
-    65c1d2f78b9f2fb20082c38cbe47c951ad5839345876e46941612ee87f9a7ce1
+    65c1d2f78b9f2fb20082c38cbe47c951ad5839345876e46941612ee87f9a7ce1 &
+pids+=("$!")
 fetch dav1d.tar.gz https://github.com/videolan/dav1d/archive/refs/tags/1.4.3.tar.gz \
-    88a023e58d955e0886faf49c72940e0e90914a948a8e60c1326ce3e09e7a6099
+    88a023e58d955e0886faf49c72940e0e90914a948a8e60c1326ce3e09e7a6099 &
+pids+=("$!")
 fetch svtav1.tar.gz https://github.com/AOMediaCodec/SVT-AV1/archive/refs/tags/v2.3.0.tar.gz \
-    cb5332146a5b407b79c254279053ebbe21c0cabe2141c469e45da1a9f0e6d924
+    cb5332146a5b407b79c254279053ebbe21c0cabe2141c469e45da1a9f0e6d924 &
+pids+=("$!")
+download_failed=0
+for pid in "${pids[@]}"; do
+    wait "$pid" || download_failed=1
+done
+if ((download_failed != 0)); then
+    echo "FFmpeg dependency download failed" >&2
+    exit 1
+fi
 
 echo "Building OpenH264..."
 tar xzf "$work/openh264.tar.gz" -C "$work"
@@ -103,3 +118,14 @@ PKG_CONFIG_LIBDIR="$deps/lib/pkgconfig" PKG_CONFIG_PATH="" \
 make -j "$jobs"
 make install
 cp COPYING.LGPLv2.1 "$prefix/LICENSE.txt"
+
+echo "Verifying FFmpeg codecs..."
+"$prefix/bin/ffmpeg" -v error -y -f lavfi -i color=size=32x32 -frames:v 1 "$work/test.png"
+"$prefix/bin/ffmpeg" -v error -i "$work/test.png" -f null -
+"$prefix/bin/ffmpeg" -v error -y -f lavfi -i color=size=64x64 -frames:v 1 \
+    -c:v libopenh264 "$work/test-libopenh264.mp4"
+"$prefix/bin/ffmpeg" -hide_banner -decoders | grep -F libdav1d >/dev/null
+"$prefix/bin/ffmpeg" -hide_banner -decoders | grep -F libvpx-vp9 >/dev/null
+"$prefix/bin/ffmpeg" -hide_banner -encoders | grep -F libsvtav1 >/dev/null
+"$prefix/bin/ffmpeg" -hide_banner -encoders | grep -F libopus >/dev/null
+"$prefix/bin/ffmpeg" -hide_banner -encoders | grep -F h264_videotoolbox >/dev/null
