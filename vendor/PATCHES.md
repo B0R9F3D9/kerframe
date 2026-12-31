@@ -1,6 +1,6 @@
-# Vendored Rust patches
+# Vendored patches
 
-The [workspace manifest](../Cargo.toml) selects these crates through `[patch.crates-io]`.
+The [workspace manifest](../Cargo.toml) selects the Rust crates through `[patch.crates-io]`.
 
 ## iced_wgpu 0.14.0
 
@@ -21,3 +21,11 @@ See [Media and render §2.1](../docs/MEDIA_AND_RENDER.md#21-pipeline-and-export-
 ## bindgen
 
 The [manifest](bindgen/Cargo.toml) and [re-export](bindgen/src/lib.rs) provide the version slot required by `rusty_ffmpeg` while using a generator that exposes FFmpeg structure fields with libclang 23. See [Architecture §5.2](../docs/ARCHITECTURE.md#52-rsmpeg-ffmpeg-and-licensing) for the version constraints.
+
+## SVT-AV1 2.3.0 on macOS
+
+The [macOS FFmpeg build](../scripts/ci/macos-ffmpeg.sh) applies the [reference buffer patch](svt-av1/macos-reference-semaphore.patch) before compiling the static encoder. The macOS FFmpeg cache key includes the patch.
+
+SVT can finish with reference slots still reserved. During encoder teardown, libdispatch raises `SIGTRAP` if a semaphore's count is below its creation value. The patch creates `ref_buffer_available_semaphore` at zero and posts one permit per slot before workers start. This preserves the full reference pool during encoding and allows disposal with outstanding reservations once workers have stopped.
+
+The [native export test](../crates/kerframe-session/tests/native_export.rs) exercises short vertical AV1 exports across rate controls and bit depths. The macOS build also checks that FFmpeg can close and decode short CBR and CRF outputs.

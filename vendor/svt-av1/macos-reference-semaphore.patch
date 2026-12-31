@@ -1,0 +1,12 @@
+--- a/Source/Lib/Globals/enc_handle.c
++++ b/Source/Lib/Globals/enc_handle.c
+@@ -1816,3 +1816,6 @@
+-    EB_CREATE_SEMAPHORE(scs->ref_buffer_available_semaphore,
+-        ref_pic_list_length,
+-        ref_pic_list_length);
++    // libdispatch requires the count at disposal to be at least the creation count.
++    // Reference slots can remain reserved after the last picture, so seed the
++    // available slots before starting workers with a disposal baseline of zero.
++    EB_CREATE_SEMAPHORE(scs->ref_buffer_available_semaphore, 0, ref_pic_list_length);
++    for (uint32_t slot = 0; slot < ref_pic_list_length; ++slot)
++        svt_post_semaphore(scs->ref_buffer_available_semaphore);

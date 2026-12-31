@@ -63,6 +63,7 @@ tar xzf "$work/dav1d.tar.gz" -C "$work"
 
 echo "Building SVT-AV1..."
 tar xzf "$work/svtav1.tar.gz" -C "$work"
+patch -d "$work/SVT-AV1-2.3.0" -p1 < vendor/svt-av1/macos-reference-semaphore.patch
 cmake -S "$work/SVT-AV1-2.3.0" -B "$work/svtav1-build" \
     -DCMAKE_INSTALL_PREFIX="$deps" -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_INSTALL_INCLUDEDIR=include \
     -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF -DBUILD_APPS=OFF \
@@ -122,6 +123,16 @@ make install
 cp COPYING.GPLv3 "$prefix/LICENSE.txt"
 
 echo "Verifying FFmpeg codecs..."
+for format in yuv420p yuv420p10le; do
+    if [[ "$format" == yuv420p ]]; then
+        rate=(-b:v 2M -svtav1-params rc=2:pred-struct=1)
+    else
+        rate=(-crf 30)
+    fi
+    "$prefix/bin/ffmpeg" -v error -f lavfi -i color=size=576x1024:rate=30 -frames:v 3 \
+        -c:v libsvtav1 -preset 8 -pix_fmt "$format" "${rate[@]}" "$work/$format.mp4"
+    "$prefix/bin/ffmpeg" -v error -xerror -i "$work/$format.mp4" -f null -
+done
 for encoder in libx264 libx265; do
     "$prefix/bin/ffmpeg" -v error -f lavfi -i color=size=64x64 -frames:v 1 \
         -c:v "$encoder" -pix_fmt yuv422p10le -preset ultrafast -f null -
