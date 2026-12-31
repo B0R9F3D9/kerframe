@@ -62,6 +62,7 @@
 
 mod frame_key;
 mod geometry;
+mod occlusion;
 mod options;
 mod prepare;
 mod preview;

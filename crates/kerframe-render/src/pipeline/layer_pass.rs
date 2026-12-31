@@ -567,7 +567,7 @@ pub(crate) fn layer_uniforms_buffer(
 
 /// Selects the minimal mip-chain length needed for the layer's actual minification factor.
 ///
-/// `levels = clamp(ceil(log2(max_downscale)) + 1, 1, full_chain)`, where `max_downscale` is the
+/// Above 2.5× minification, `levels = clamp(ceil(log2(max_downscale)) + 1, 1, full_chain)`, where `max_downscale` is the
 /// largest texture-texels-per-output-pixel ratio over both axes (after display rotation). For
 /// example 4K→960 (4x) needs only 3 levels (mips 0..2) instead of an 11-level chain to 1×1.
 pub(crate) fn required_mip_levels(layer: &PreparedLayer, frame: &VideoFrame) -> u32 {
@@ -582,8 +582,8 @@ pub(crate) fn required_mip_levels(layer: &PreparedLayer, frame: &VideoFrame) -> 
     };
     let quad_w = layer.geometry.quad_size[0].max(1.0e-6);
     let quad_h = layer.geometry.quad_size[1].max(1.0e-6);
-    let uv_w = layer.geometry.uv_size[0].max(1.0e-6);
-    let uv_h = layer.geometry.uv_size[1].max(1.0e-6);
+    let uv_w = layer.geometry.uv_size[0].abs().max(1.0e-6);
+    let uv_h = layer.geometry.uv_size[1].abs().max(1.0e-6);
     let scale = layer.local_to_output_scale.max(1.0e-6);
     let output_w = quad_w / uv_w * scale;
     let output_h = quad_h / uv_h * scale;
@@ -591,7 +591,7 @@ pub(crate) fn required_mip_levels(layer: &PreparedLayer, frame: &VideoFrame) -> 
         return 1;
     }
     let max_downscale = (tex_w / output_w).max(tex_h / output_h);
-    if !max_downscale.is_finite() || max_downscale <= 1.0 {
+    if !max_downscale.is_finite() || max_downscale <= 2.5 {
         return 1;
     }
     let needed = max_downscale.log2().ceil().max(0.0) as u32 + 1;
@@ -859,8 +859,10 @@ mod tests {
         // Displayed texture is 40x160, output layer is 40x160 -> exact 1:1, no mips.
         assert_eq!(required_mip_levels(&layer, &frame(160, 40)), 1);
         layer.geometry.quad_size = [10.0, 40.0];
-        // Output layer is 20x80 -> 2x minification on both axes: mips 0..1 = 2 levels.
-        assert_eq!(required_mip_levels(&layer, &frame(160, 40)), 2);
+        assert_eq!(required_mip_levels(&layer, &frame(160, 40)), 1);
+        layer.geometry.uv_size = [-0.5, -0.5];
+        assert_eq!(required_mip_levels(&layer, &frame(200, 50)), 1);
+        assert_eq!(required_mip_levels(&layer, &frame(201, 50)), 3);
     }
 
     fn full_canvas_layer() -> PreparedLayer {

@@ -3,8 +3,8 @@
 use std::time::{Duration, Instant};
 
 use kerframe_core::{
-    AssetKind, AssetStatus, BlendMode, Clip, Crop, EffectKind, Project, Rational, SampledTransform,
-    TimeUs, TrackKind,
+    AssetKind, AssetStatus, BlendMode, Clip, Crop, EffectKind, PixelFormat, Project, Rational,
+    SampledTransform, TimeUs, TrackKind,
 };
 
 use kerframe_core::frames::{FrameOffsets, FrameProvider, FrameRequest, VideoFrame};
@@ -16,6 +16,7 @@ use super::geometry::{
     LayerGeometry, compute_geometry_with_sar, displayed_source_dimensions,
     is_supported_input_format, rotation_quarters,
 };
+use super::occlusion::Rect;
 use super::options::{SampledColorGrade, SceneRenderOptions};
 use super::preview::{PreviewOverride, video_fade_factor_with_override};
 
@@ -116,6 +117,86 @@ pub fn prepare_scene_with_override(
         preview_override,
         SceneRenderOptions::default(),
     )
+}
+
+fn cull_covered_layers(
+    project: &Project,
+    output: [u32; 2],
+    visible: &mut Vec<VisibleLayer<'_>>,
+    requests: &mut Vec<FrameRequest<'_>>,
+) {
+    if requests.len() < 2
+        || project
+            .timeline
+            .tracks
+            .iter()
+            .any(|t| !t.transitions.is_empty())
+    {
+        return;
+    }
+
+    let mut covers = Vec::new();
+    let mut keep = vec![true; visible.len()];
+    let mut decode = vec![true; requests.len()];
+    let mut request = requests.len();
+    for (index, layer) in visible.iter().enumerate().rev() {
+        if layer.source_time.is_none() {
+            covers.clear();
+            continue;
+        }
+        request -= 1;
+        let clip = layer.clip;
+        let params = clip.layer_params.sample(layer.local_time);
+        if layer.sampled.blend_mode != BlendMode::Normal
+            || clip.mask.is_some()
+            || clip.effects.iter().any(|fx| fx.enabled)
+            || params.corner_radius != 0.0
+            || params.border_width != 0.0
+        {
+            covers.clear();
+            continue;
+        }
+        let meta = &requests[request].asset.metadata;
+        if meta.width == 0 || meta.height == 0 || layer.sampled.rotation != 0.0 {
+            continue;
+        }
+        let (w, h) =
+            displayed_source_dimensions(meta.width, meta.height, meta.rotation_deg, meta.sar);
+        let Some(rect) = compute_geometry_with_sar(
+            project.canvas.width as f32,
+            project.canvas.height as f32,
+            w,
+            h,
+            Rational::new(1, 1),
+            &layer.sampled,
+            &layer.crop,
+        )
+        .and_then(|quad| Rect::from_quad(quad, output)) else {
+            continue;
+        };
+
+        if rect.covered_by(&covers) {
+            keep[index] = false;
+            decode[request] = false;
+        } else if layer.opacity == 1.0
+            && !meta.has_alpha
+            && matches!(
+                meta.pixel_format,
+                PixelFormat::Nv12
+                    | PixelFormat::Yuv420p
+                    | PixelFormat::P010
+                    | PixelFormat::Yuv420p10le
+                    | PixelFormat::Gray
+            )
+        {
+            covers.push(rect.opaque());
+        }
+    }
+
+    let mut keep = keep.into_iter();
+    visible.retain(|_| keep.next().unwrap_or(true));
+    let mut decode = decode.into_iter();
+    requests.retain(|_| decode.next().unwrap_or(true));
 }
 
 /// Prepares visible layers with both a transient preview override and scene render options
@@ -272,7 +353,8 @@ pub fn prepare_scene_with_override_and_options(
     options: SceneRenderOptions,
 ) -> PreparedScene {
     let placements = collect_placements(project, preview_override);
-    let (visible, requests) = collect_visible_layers(project, time_us, &placements);
+    let (mut visible, mut requests) = collect_visible_layers(project, time_us, &placements);
+    cull_covered_layers(project, [output_w, output_h], &mut visible, &mut requests);
     let logical_w = if project.canvas.width > 0 {
         project.canvas.width
     } else {
