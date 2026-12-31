@@ -1,196 +1,196 @@
-# Kerframe — Дорожная карта
+# Kerframe — Roadmap
 
-Живой чеклист: задача отмечается `[x]` после проверки и прохождения DoD; фаза закрывается, когда отмечены все её задачи и DoD. Профильные контракты — в [`ARCHITECTURE.md`](ARCHITECTURE.md), [`CORE_SCHEMA.md`](CORE_SCHEMA.md), [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md), [`DESIGN_SYSTEM.md`](DESIGN_SYSTEM.md), [`MCP_SPEC.md`](MCP_SPEC.md).
+Living checklist: a task is marked `[x]` after verification and passing DoD; a phase closes when all its tasks and DoD are checked off. Detailed contracts live in [`ARCHITECTURE.md`](ARCHITECTURE.md), [`CORE_SCHEMA.md`](CORE_SCHEMA.md), [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md), [`DESIGN_SYSTEM.md`](DESIGN_SYSTEM.md), [`MCP_SPEC.md`](MCP_SPEC.md).
 
-**Текущий статус:** Фазы 1 и 2, мини-шаг 1.5 и задачи `3.1`–`3.12`, `5.1`–`5.3` завершены. Открыты проверка бюджета кадра относительно `refresh_hz`, Фаза 4, расширенный MCP (5.4–5.5) и Фаза 6.
+**Current status:** Phases 1 and 2, mini-step 1.5 and tasks `3.1`–`3.12`, `5.1`–`5.3` are complete. Open: frame budget check against `refresh_hz`, Phase 4, extended MCP (5.4–5.5) and Phase 6.
 
-## Правила и гейты
+## Rules and gates
 
-- Порядок: 1 → 1.5 → 2 → 3 → Live MCP 5.1–5.3 → 4 → 5 (5.4–5.5) → 6.
-- Гейты после каждой задачи:
+- Order: 1 → 1.5 → 2 → 3 → Live MCP 5.1–5.3 → 4 → 5 (5.4–5.5) → 6.
+- Gates after each task:
   ```bash
   cargo fmt --all -- --check
   cargo clippy --workspace --all-targets -- -D warnings
   cargo test --workspace
   ```
-- Матрица тестов по подсистемам — в [`CORE_SCHEMA.md`](CORE_SCHEMA.md) 6, [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) 2.4 и [`DESIGN_SYSTEM.md`](DESIGN_SYSTEM.md) 2.2.
+- Test matrix by subsystem — in [`CORE_SCHEMA.md`](CORE_SCHEMA.md) 6, [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) 2.4 and [`DESIGN_SYSTEM.md`](DESIGN_SYSTEM.md) 2.2.
 
-## Фаза 1: Фундамент и headless-рендер (завершена)
+## Phase 1: Foundation and headless rendering (completed)
 
-- [x] **1.1.** Cargo Workspace, сборка `rsmpeg` (FFmpeg 8.x, dynamic linking) под Windows/Linux/macOS, скрипты `scripts/setup-ffmpeg-*` — `ARCHITECTURE.md` 5.2.
-- [x] **1.2.** `kerframe-core`: модель, `Transaction`, `Undo/Redo`, `.kerframe.json`, unit-тесты — `CORE_SCHEMA.md` 1–6.
-- [x] **1.3.** `kerframe-media`: probe, декодер CPU+HW, аудио в `f32` PCM, LRU-кэш, `.peaks`.
-- [x] **1.4.** `kerframe-render`: headless `wgpu`-композитор, WGSL-конвертация, Layer Uber-Shader, общие DTO.
-- [x] **1.5.** Видео-экспорт через pipe в `ffmpeg` CLI и автодетект энкодеров.
-
-### DoD
-
-- [x] CLI `render`/`probe`/`encoders` рендерит валидный MP4 с двумя дорожками, альфой, кропом и трансформом; тайминги стадий пишутся в лог.
-- [x] `render_frame(project, time_us)` детерминирован; golden-frame и core-тесты зелёные; единая версия `wgpu`, цветовой/альфа-пайплайн, чётные размеры вывода.
-
-## Мини-шаг 1.5: Подготовка к Фазе 2 (завершён)
-
-- [x] **1.5.1.** Контракт `VideoFrame`/`FramePayload`/`FrameRequest`/`FrameSet`/`FrameProvider`, `OwnedAvFrame` без копирования и `ByteBufferPool` для перепаковки — `MEDIA_AND_RENDER.md` 1.1.
-- [x] **1.5.2.** CI на software-адаптерах DX12/Vulkan и Metal: Tier 1 `texture_storage_2d`, Tier 3 `array<u32>` readback, atomic fallback — `MEDIA_AND_RENDER.md` 2.4.
-- [x] **1.5.3.** Расширенный `ExportConfig`: `range`, аудиокодек/битрейт, LUFS, `encoder_options`, `use_render_cache`, пресеты, проверка `EncoderInfo.capabilities` — `CORE_SCHEMA.md` 3.7.
-- [x] **1.5.4.** Диагностика: ротация логов, стартовый баннер, panic hook и recovery-дамп, `kerframe doctor`, Diagnostic Bundle, режим `--internal-*`.
-- [x] **1.5.5.** `kerframe bench`: синтетический прогон 1080p/4K по стадиям, p50/p95/p99 и FPS — `MEDIA_AND_RENDER.md` 2.4.
-- [x] **1.5.6.** Output-конвейер: Tier 1 и Tier 3, atomic fallback, `PendingReadback::finish_with`, staging-кольцо `K = 3` — `MEDIA_AND_RENDER.md` 2.1–2.2.
-- [x] **1.5.7.** Синхронизация `kerframe-core` с контрактами: абсолютные границы времени, snapshot-Undo с лимитом 200, CoW клипов, `AssetKind::Lut`, `ColorGrade` — `CORE_SCHEMA.md` 2–4.
-- [x] **1.5.8.** Бинарный `.peaks` v1 с 72-байтным заголовком, mipmap-пирамидой и атомарной записью — `MEDIA_AND_RENDER.md` 1.3.
+- [x] **1.1.** Cargo Workspace, building `rsmpeg` (FFmpeg 8.x, dynamic linking) on Windows/Linux/macOS, `scripts/setup-ffmpeg-*` scripts — `ARCHITECTURE.md` 5.2.
+- [x] **1.2.** `kerframe-core`: model, `Transaction`, `Undo/Redo`, `.kerframe.json`, unit tests — `CORE_SCHEMA.md` 1–6.
+- [x] **1.3.** `kerframe-media`: probe, CPU+HW decoder, audio to `f32` PCM, LRU cache, `.peaks`.
+- [x] **1.4.** `kerframe-render`: headless `wgpu` compositor, WGSL conversion, Layer Uber-Shader, shared DTOs.
+- [x] **1.5.** Video export via pipe to `ffmpeg` CLI and encoder autodetection.
 
 ### DoD
 
-- [x] `VideoFrame`-контракт без вложенных `Arc`; `OwnedAvFrame` без копирования плоскостей; `ByteBufferPool` без аллокаций на перепаковке/fallback.
-- [x] CI на software-адаптерах зелёный; Tier 1, Tier 3 и atomic fallback подтверждены на трёх бэкендах.
-- [x] `ExportConfig` содержит `range`, аудио, LUFS, `encoder_options`, `use_render_cache`, пресеты; проверка capabilities и unit-тесты проходят.
-- [x] Логи, баннер, `kerframe doctor`, crash-recovery и `kerframe bench` с p50/p95/p99 работают.
-- [x] Форматы вывода, обе ветки, `cs_yuv420p` и `PendingReadback::finish_with` подтверждены тестами.
-- [x] Core использует абсолютные границы без накопления, snapshot-Undo (200 шагов), CoW клипов, `AssetKind::Lut`; `.peaks` читается и пишется атомарно.
+- [x] `render`/`probe`/`encoders` CLI renders valid MP4 with two tracks, alpha, crop and transform; stage timings are logged.
+- [x] `render_frame(project, time_us)` is deterministic; golden-frame and core tests are green; single `wgpu` version, color/alpha pipeline, even output dimensions.
 
-## Фаза 2: Аудио-движок, `rsmpeg`-экспорт и VFR (завершена)
+## Mini-step 1.5: Preparation for Phase 2 (completed)
 
-- [x] **2.1.** `kerframe-audio`: planar `f32` PCM, `rubato`/varispeed, микшер, `cpal` + `rtrb`, inline `Seqlock<ClockState>`, J/K/L shuttle/reverse, reconnect с backoff; L3 Audio Conform Cache (`i16`/`f32`, чанки по 10 с, bitmap, lazy-генерация), `AudioParams.channel_mode` — `MEDIA_AND_RENDER.md` 3, 5.4.
-- [x] **2.2.** Micro-fades 5–20 мс и `Audio Crossfade` — `MEDIA_AND_RENDER.md` 3, `CORE_SCHEMA.md` 3.5.
-- [x] **2.3.** DSP-цепочка: EQ, компрессор, gate, limiter, volume envelopes, ducking-DAG, PDC и pre-roll, LUFS-метр, 2-pass нормализация — `MEDIA_AND_RENDER.md` 3.
-- [x] **2.4.** `rsmpeg`-only медиа-слой: probe без CLI, self-spawn автодетект энкодеров/декодеров, `encoder_cache.json`, `EncoderInfo.capabilities`, FFI-валидация — `MEDIA_AND_RENDER.md` 1.2.
-- [x] **2.5.** `MediaEncoder` и 3-стадийный экспорт `Decode → GPU Composite → Encode + Mux`, `AudioSampleSource`, Pass 1 параллельно видео, readback в пул `AVFrame`, staging-кольцо, пресеты энкодеров — `MEDIA_AND_RENDER.md` 2.1.
-- [x] **2.6.** VFR/PTS-маппинг и `FramePtsIndex`: `moov`-парсинг для MP4/MOV, ленивый индекс для fragmented/MKV/TS, `.ptsidx`, правило последнего кадра `pts_us <= target_pts_us + 2 µs` — `MEDIA_AND_RENDER.md` 1.1, `CORE_SCHEMA.md` 2.2.
-- [x] **2.7.** Хотфикс FFmpeg-опций и `faststart`: `moov_size`, `movflags=+faststart` как fallback, проверка остатка `AVDictionary` — `MEDIA_AND_RENDER.md` 1.2, 2.1.
-- [x] **2.8.** Синхронизация `kerframe-core` с `ClipContent`, `TimeRemap`, `Project.compounds`, `Track.transitions`, `Mask`, поканальным `ColorGrade`, `ExportConfig.smart_cut`, `ExportStatus.smart_cut` — `CORE_SCHEMA.md` 3.1–3.5.
-- [x] **2.9.** Расширенный `ExportConfig` (контейнер, геометрия/FPS, `encoder_id`, `rate_control`, advanced-поля), `EncoderInfo.capabilities`, пресеты и `settings.json.hardware` — `CORE_SCHEMA.md` 3.7.1–3.7.2.
+- [x] **1.5.1.** `VideoFrame`/`FramePayload`/`FrameRequest`/`FrameSet`/`FrameProvider` contract, zero-copy `OwnedAvFrame` and `ByteBufferPool` for repacking — `MEDIA_AND_RENDER.md` 1.1.
+- [x] **1.5.2.** CI on DX12/Vulkan and Metal software adapters: Tier 1 `texture_storage_2d`, Tier 3 `array<u32>` readback, atomic fallback — `MEDIA_AND_RENDER.md` 2.4.
+- [x] **1.5.3.** Extended `ExportConfig`: `range`, audio codec/bitrate, LUFS, `encoder_options`, `use_render_cache`, presets, `EncoderInfo.capabilities` validation — `CORE_SCHEMA.md` 3.7.
+- [x] **1.5.4.** Diagnostics: log rotation, startup banner, panic hook and recovery dump, `kerframe doctor`, Diagnostic Bundle, `--internal-*` mode.
+- [x] **1.5.5.** `kerframe bench`: synthetic 1080p/4K per-stage run, p50/p95/p99 and FPS — `MEDIA_AND_RENDER.md` 2.4.
+- [x] **1.5.6.** Output pipeline: Tier 1 and Tier 3, atomic fallback, `PendingReadback::finish_with`, staging ring `K = 3` — `MEDIA_AND_RENDER.md` 2.1–2.2.
+- [x] **1.5.7.** `kerframe-core` sync with contracts: absolute time boundaries, snapshot Undo with 200-step limit, clip CoW, `AssetKind::Lut`, `ColorGrade` — `CORE_SCHEMA.md` 2–4.
+- [x] **1.5.8.** Binary `.peaks` v1 with 72-byte header, mipmap pyramid and atomic write — `MEDIA_AND_RENDER.md` 1.3.
 
 ### DoD
 
-- [x] Аудио принимает planar `f32` PCM без FFI, поддерживает ресемплинг/varispeed, каналы, `cpal`/`rtrb`, `ClockSeqlock`, reconnect; `AudioStreamSession` читает Audio Conform через `pread`, fallback через ограниченный декодер, окно `[playhead - 1 с, playhead + 3 с)`, LRU ≤ 16.
-- [x] DSP-цепочка и ducking-DAG детерминированы, PDC/pre-roll/прогрев компенсируют задержки, LUFS-метр и 2-pass нормализация работают; Pass 1 параллелится по уровням ducking-DAG и не останавливает GPU.
-- [x] Probe, автодетект и экспорт работают без `ffmpeg`/`ffprobe` CLI; пробы асинхронны и кэшируются, краш драйвера возвращает причину; `kerframe-session::export` тестируется без `kerframe-cli`.
-- [x] Видео и аудио сводятся в контейнер через `MediaEncoder`; форматы, `faststart`, capabilities, `range`, readback без промежуточного `Vec<u8>` и `WaitForSubmissionIndex` работают; forward-coalescing и `FramePtsIndex` покрыты VFR-тестами.
+- [x] `VideoFrame` contract without nested `Arc`; `OwnedAvFrame` without copying planes; `ByteBufferPool` with no allocations on repack/fallback.
+- [x] CI on software adapters is green; Tier 1, Tier 3 and atomic fallback confirmed on three backends.
+- [x] `ExportConfig` contains `range`, audio, LUFS, `encoder_options`, `use_render_cache`, presets; capabilities validation and unit tests pass.
+- [x] Logs, banner, `kerframe doctor`, crash recovery and `kerframe bench` with p50/p95/p99 work.
+- [x] Output formats, both branches, `cs_yuv420p` and `PendingReadback::finish_with` are confirmed by tests.
+- [x] Core uses absolute boundaries without accumulation, snapshot Undo (200 steps), clip CoW, `AssetKind::Lut`; `.peaks` reads and writes atomically.
 
-## Фаза 3: GUI-редактор (`iced`, завершена кроме проверки бюджета кадра)
+## Phase 2: Audio engine, `rsmpeg` export and VFR (completed)
 
-- [x] **3.1.** `kerframe-ui/src/theme/` (`ThemeTokens`, встроенные темы, `iced_adapter`), `style/`, шрифты `Geist`/`Geist Mono`, `settings.json`, `lock_viewport_neutral`, `CAMetalLayer.colorspace = sRGB` на macOS — `DESIGN_SYSTEM.md` 1, 3, `ARCHITECTURE.md` 5.4.
-- [x] **3.2.** Плеер на `iced_wgpu`/`DeviceFactory`: единое устройство UI+превью, `PreviewRenderer` с 4-слотовым GPU-кольцом, lease/completion-контракт, `BackgroundPacer`, Dynamic Scrub Downscale, `DeviceLost` с recovery и перезапуском окна — `MEDIA_AND_RENDER.md` 2.1, `ARCHITECTURE.md` 5.1.
-- [x] **3.3.** Двухслойный `Canvas` таймлайна, GPU-`PeaksPrimitive`/`FilmstripPrimitive`, `ThumbnailAtlas` 2048×2048 с тайлами 160×90, `.tpack`, zero-message `RedrawRequested`, локальная обработка `CursorMoved` до `RedrawRequested`, зум, скраббинг, snapping, Razor/Split, темы — `DESIGN_SYSTEM.md` 2.2, `MEDIA_AND_RENDER.md` 5.5.
-- [x] **3.3b.** Эргономика таймлайна: Track Headers, Track Lock/Hide, Edge Trim, Work Area In/Out и Loop, Copy/Paste/Cut, `Alt+Drag`/`DuplicateClips`, `D`/`A`, линия громкости, бейджи, вертикальный стерео-метр — `CORE_SCHEMA.md` 3.4–3.5, `DESIGN_SYSTEM.md` 2.1.
-- [x] **3.4.** Мультивыделение, Copy/Paste Attributes, угловые ручки фейдов, Ripple Delete Gap, transient preview и коалесценция Undo — `DESIGN_SYSTEM.md` 2.1, `CORE_SCHEMA.md` 4.1–4.3.
-- [x] **3.4b.** Оболочка проекта: Top Menu/Project Bar, Welcome, `Unsaved`-гвард, `rfd`, OS drag-and-drop, `Match First Clip`, сплиттеры и `ui_layout.json`, Bins, `Relink Missing Media`, `Export Still Frame` — `DESIGN_SYSTEM.md` 2.1.
-- [x] **3.4c.** Левая панель `Explorer | Media | History`, Source Preview и `Source | Program`, `InsertClip`/`OverwriteClip`, Hover-Scrubbing — `DESIGN_SYSTEM.md` 2.1.
-- [x] **3.5.** Ripple Edit/Delete, Linked A/V, J/L-cut; команды в модели — `CORE_SCHEMA.md` 3.5, 4.1.
-- [x] **3.6.** Маркеры таймлайна и J/K/L shuttle `2×/4×/8×` — `CORE_SCHEMA.md` 3.4, `MEDIA_AND_RENDER.md` 3.
+- [x] **2.1.** `kerframe-audio`: planar `f32` PCM, `rubato`/varispeed, mixer, `cpal` + `rtrb`, inline `Seqlock<ClockState>`, J/K/L shuttle/reverse, reconnect with backoff; L3 Audio Conform Cache (`i16`/`f32`, 10 s chunks, bitmap, lazy generation), `AudioParams.channel_mode` — `MEDIA_AND_RENDER.md` 3, 5.4.
+- [x] **2.2.** Micro-fades 5–20 ms and `Audio Crossfade` — `MEDIA_AND_RENDER.md` 3, `CORE_SCHEMA.md` 3.5.
+- [x] **2.3.** DSP chain: EQ, compressor, gate, limiter, volume envelopes, ducking DAG, PDC and pre-roll, LUFS meter, 2-pass normalization — `MEDIA_AND_RENDER.md` 3.
+- [x] **2.4.** `rsmpeg`-only media layer: probe without CLI, self-spawn encoder/decoder autodetection, `encoder_cache.json`, `EncoderInfo.capabilities`, FFI validation — `MEDIA_AND_RENDER.md` 1.2.
+- [x] **2.5.** `MediaEncoder` and 3-stage export `Decode → GPU Composite → Encode + Mux`, `AudioSampleSource`, Pass 1 in parallel with video, readback into an `AVFrame` pool, staging ring, encoder presets — `MEDIA_AND_RENDER.md` 2.1.
+- [x] **2.6.** VFR/PTS mapping and `FramePtsIndex`: `moov` parsing for MP4/MOV, lazy index for fragmented/MKV/TS, `.ptsidx`, last-frame rule `pts_us <= target_pts_us + 2 µs` — `MEDIA_AND_RENDER.md` 1.1, `CORE_SCHEMA.md` 2.2.
+- [x] **2.7.** FFmpeg option hotfix and `faststart`: `moov_size`, `movflags=+faststart` as fallback, `AVDictionary` leftover validation — `MEDIA_AND_RENDER.md` 1.2, 2.1.
+- [x] **2.8.** `kerframe-core` sync with `ClipContent`, `TimeRemap`, `Project.compounds`, `Track.transitions`, `Mask`, per-channel `ColorGrade`, `ExportConfig.smart_cut`, `ExportStatus.smart_cut` — `CORE_SCHEMA.md` 3.1–3.5.
+- [x] **2.9.** Extended `ExportConfig` (container, geometry/FPS, `encoder_id`, `rate_control`, advanced fields), `EncoderInfo.capabilities`, presets and `settings.json.hardware` — `CORE_SCHEMA.md` 3.7.1–3.7.2.
+
+### DoD
+
+- [x] Audio accepts planar `f32` PCM without FFI, supports resampling/varispeed, channels, `cpal`/`rtrb`, `ClockSeqlock`, reconnect; `AudioStreamSession` reads Audio Conform via `pread`, falls back via a limited decoder, window `[playhead - 1 s, playhead + 3 s)`, LRU ≤ 16.
+- [x] DSP chain and ducking DAG are deterministic, PDC/pre-roll/warm-up compensate for latency, LUFS meter and 2-pass normalization work; Pass 1 parallelizes across ducking DAG levels and does not stall the GPU.
+- [x] Probe, autodetection and export work without `ffmpeg`/`ffprobe` CLI; probes are async and cached, a driver crash returns the reason; `kerframe-session::export` is tested without `kerframe-cli`.
+- [x] Video and audio are muxed into a container via `MediaEncoder`; formats, `faststart`, capabilities, `range`, readback without an intermediate `Vec<u8>` and `WaitForSubmissionIndex` work; forward coalescing and `FramePtsIndex` are covered by VFR tests.
+
+## Phase 3: GUI editor (`iced`, completed except for the frame budget check)
+
+- [x] **3.1.** `kerframe-ui/src/theme/` (`ThemeTokens`, built-in themes, `iced_adapter`), `style/`, `Geist`/`Geist Mono` fonts, `settings.json`, `lock_viewport_neutral`, `CAMetalLayer.colorspace = sRGB` on macOS — `DESIGN_SYSTEM.md` 1, 3, `ARCHITECTURE.md` 5.4.
+- [x] **3.2.** Player on `iced_wgpu`/`DeviceFactory`: single UI+preview device, `PreviewRenderer` with 4-slot GPU ring, lease/completion contract, `BackgroundPacer`, Dynamic Scrub Downscale, `DeviceLost` with recovery and window restart — `MEDIA_AND_RENDER.md` 2.1, `ARCHITECTURE.md` 5.1.
+- [x] **3.3.** Two-layer timeline `Canvas`, GPU `PeaksPrimitive`/`FilmstripPrimitive`, `ThumbnailAtlas` 2048×2048 with 160×90 tiles, `.tpack`, zero-message `RedrawRequested`, local `CursorMoved` handling until `RedrawRequested`, zoom, scrubbing, snapping, Razor/Split, themes — `DESIGN_SYSTEM.md` 2.2, `MEDIA_AND_RENDER.md` 5.5.
+- [x] **3.3b.** Timeline ergonomics: Track Headers, Track Lock/Hide, Edge Trim, Work Area In/Out and Loop, Copy/Paste/Cut, `Alt+Drag`/`DuplicateClips`, `D`/`A`, volume line, badges, vertical stereo meter — `CORE_SCHEMA.md` 3.4–3.5, `DESIGN_SYSTEM.md` 2.1.
+- [x] **3.4.** Multi-selection, Copy/Paste Attributes, corner fade handles, Ripple Delete Gap, transient preview and Undo coalescing — `DESIGN_SYSTEM.md` 2.1, `CORE_SCHEMA.md` 4.1–4.3.
+- [x] **3.4b.** Project shell: Top Menu/Project Bar, Welcome, `Unsaved` guard, `rfd`, OS drag-and-drop, `Match First Clip`, splitters and `ui_layout.json`, Bins, `Relink Missing Media`, `Export Still Frame` — `DESIGN_SYSTEM.md` 2.1.
+- [x] **3.4c.** Left panel `Explorer | Media | History`, Source Preview and `Source | Program`, `InsertClip`/`OverwriteClip`, Hover-Scrubbing — `DESIGN_SYSTEM.md` 2.1.
+- [x] **3.5.** Ripple Edit/Delete, Linked A/V, J/L-cut; commands in the model — `CORE_SCHEMA.md` 3.5, 4.1.
+- [x] **3.6.** Timeline markers and J/K/L shuttle `2×/4×/8×` — `CORE_SCHEMA.md` 3.4, `MEDIA_AND_RENDER.md` 3.
 - [x] **3.7.** On-canvas gizmos, `Contain | Cover`, `Safe Zones`, `Bypass All FX` — `DESIGN_SYSTEM.md` 2.1, `ARCHITECTURE.md` 5.3.
-- [x] **3.8.** Авто-раскладка многодорожечных записей на связанные аудиодорожки через `AudioParams.stream_index`.
-- [x] **3.9.** Асинхронный декод слоёв превью через `MediaScheduler`, `FrameCache`, Cut Lookahead, latest-wins, адаптивный seek, `PacketRing`, HW-лимиты и CPU-spillover — `MEDIA_AND_RENDER.md` 1.1, 2.1.
-- [x] **3.10.** Инспектор, окно `Settings`, HUD, телеметрия, Command Palette, раскладки `PremiereResolve`/`Vegas`, панель экспорта — `DESIGN_SYSTEM.md` 2.1, 4, `CORE_SCHEMA.md` 3.7.2, `MEDIA_AND_RENDER.md` 4.
-- [x] **3.10a–d.** Модальное окно `Settings` (11 вкладок), Command Palette, инспектор с drag-to-scrub, `TelemetryStore`/`TelemetrySnapshot`, `Telemetry Drawer` и `Background Jobs Popover`.
-- [x] **3.11.** Связь GUI с `ExportService`: `StartExport`/`CancelExport`, канал `ExportStatus`, расширенный `ExportConfig`, проверка capabilities, пресеты.
-- [x] **3.12.** Auto-save и crash recovery: атомарный дамп, журнал транзакций, `Recover`/`Discard` — `CORE_SCHEMA.md` 5, `DESIGN_SYSTEM.md` 4.
+- [x] **3.8.** Auto-layout of multi-track recordings onto linked audio tracks via `AudioParams.stream_index`.
+- [x] **3.9.** Async decode of preview layers via `MediaScheduler`, `FrameCache`, Cut Lookahead, latest-wins, adaptive seek, `PacketRing`, HW limits and CPU spillover — `MEDIA_AND_RENDER.md` 1.1, 2.1.
+- [x] **3.10.** Inspector, `Settings` window, HUD, telemetry, Command Palette, `PremiereResolve`/`Vegas` layouts, export panel — `DESIGN_SYSTEM.md` 2.1, 4, `CORE_SCHEMA.md` 3.7.2, `MEDIA_AND_RENDER.md` 4.
+- [x] **3.10a–d.** `Settings` modal (11 tabs), Command Palette, inspector with drag-to-scrub, `TelemetryStore`/`TelemetrySnapshot`, `Telemetry Drawer` and `Background Jobs Popover`.
+- [x] **3.11.** GUI integration with `ExportService`: `StartExport`/`CancelExport`, `ExportStatus` channel, extended `ExportConfig`, capabilities validation, presets.
+- [x] **3.12.** Auto-save and crash recovery: atomic dump, transaction log, `Recover`/`Discard` — `CORE_SCHEMA.md` 5, `DESIGN_SYSTEM.md` 4.
 
 ### Live MCP (5.1–5.3)
 
-- [x] **5.1.** `rmcp`-мост в фоне GUI-процесса: `McpHost`, каналы управляющего контура, Unix Socket/Named Pipe или loopback TCP с per-session Bearer-токеном и проверкой `Origin`/`Host`, статус в HUD — `MCP_SPEC.md` 1.
-- [x] **5.2.** Базовые инструменты Live MCP: состояние, правки, импорт, аудио, экспорт, рендер кадров и контакт-листов — `MCP_SPEC.md` 2.
-- [x] **5.3.** Визуальная индикация правок агента: `agent_highlight`, метки `[UI]`/`[MCP]`, статус MCP в HUD — `DESIGN_SYSTEM.md` 1.
+- [x] **5.1.** `rmcp` bridge in the background of the GUI process: `McpHost`, control-plane channels, Unix Socket/Named Pipe or loopback TCP with per-session Bearer token and `Origin`/`Host` validation, status in HUD — `MCP_SPEC.md` 1.
+- [x] **5.2.** Basic Live MCP tools: state, edits, import, audio, export, frame and contact-sheet rendering — `MCP_SPEC.md` 2.
+- [x] **5.3.** Visual indication of agent edits: `agent_highlight`, `[UI]`/`[MCP]` tags, MCP status in HUD — `DESIGN_SYSTEM.md` 1.
 
 #### DoD Live MCP
 
-- [x] Внешний MCP-клиент управляет открытым редактором без рассинхрона UI; транспорт использует Unix Socket/Named Pipe или loopback TCP только с per-session Bearer-токеном и проверкой `Origin`/`Host`.
-- [x] Любое действие агента откатывается одним `Ctrl+Z` или `undo`; невалидная транзакция не меняет проект; `BusyInteractiveEdit` защищает активный drag; `cancel_export`/`undo` возвращают структурированные ошибки на неизвестный `job_id`/пустой `Undo`.
-- [x] `render_frame`/`render_frames_batch`/`render_contact_sheet` совпадают с превью/экспортом; лимиты `render_*` соблюдаются и покрыты тестами; `kerframe-mcp` зависит только от `kerframe-core` (+ `McpHost`).
+- [x] An external MCP client controls the open editor without UI desync; transport uses Unix Socket/Named Pipe or loopback TCP only with a per-session Bearer token and `Origin`/`Host` validation.
+- [x] Any agent action is undone with a single `Ctrl+Z` or `undo`; an invalid transaction does not change the project; `BusyInteractiveEdit` protects an active drag; `cancel_export`/`undo` return structured errors for an unknown `job_id`/empty `Undo`.
+- [x] `render_frame`/`render_frames_batch`/`render_contact_sheet` match preview/export; `render_*` limits are enforced and covered by tests; `kerframe-mcp` depends only on `kerframe-core` (+ `McpHost`).
 
 ### DoD
 
-- [x] Полный сценарий в GUI: импорт, мультивыделение, Copy/Paste Attributes, фейды, Track Lock/Hide, Ripple Delete Gap, ripple/linked/J-L-cut, gizmos, Fill/Cover, маркеры, J/K/L, LUFS-метр, экспорт через `ExportService` с расширенным `ExportConfig`, `hardware` в `settings.json`.
-- [x] Оболочка и панели v1.0: Project Bar, Welcome, `Unsaved`-гвард, `rfd`, drag-and-drop, `Match First Clip`, сплиттеры и `ui_layout.json`, вкладки `Explorer | Media | History`, `Source | Program`, Track Headers, Edge Trim, Work Area/Loop, clipboard и `OverwriteClip`, `Alt+Drag`, `D`, `A`, линия громкости, бейджи, стерео-метр, контекстные меню, `Export Still Frame`, Safe Zones, `Bypass All FX`, `Relink Missing Media`, `Settings` (11 вкладок), `Telemetry Drawer`/`Background Jobs Popover`.
-- [x] Скраббинг и склейки 4K H.265/AV1 проходят без ошибок декода; `App::update` не получает `Tick`; клипы отсекаются `partition_point`; вейвформы `.peaks` и `ThumbnailAtlas` рисуются GPU-примитивами; единое устройство UI+превью через `DeviceFactory`; слоты GPU-кольца возвращаются по completion-хуку; `DeviceLost` перезапускает окно с recovery-дампом; sRGB `CAMetalLayer` на macOS; `PresentMode::Fifo` и 0 FPS в простое; `CursorMoved` коалесцируется до `RedrawRequested` с коммитом одной транзакцией на `MouseUp`; текстовые счётчики HUD обновляются 2–4 раза в секунду.
-- [ ] Бюджет кадра `Preview + UI` проверяется относительно `refresh_hz` (`1_000_000 / refresh_hz`, `Preview 1/2` + Dynamic Scrub Downscale) через `kerframe bench`.
-- [x] `lock_viewport_neutral` соблюдается, смена темы сбрасывает кэш `Canvas`, высота дорожек не попадает в `Undo/Redo`, auto-save восстанавливает проект.
-- [x] Раскладки клавиш (`PremiereResolve`/`Vegas` + `keymap_overrides`) переключаются; визуальных хардкодов вне `ThemeTokens` нет.
+- [x] Full GUI scenario: import, multi-selection, Copy/Paste Attributes, fades, Track Lock/Hide, Ripple Delete Gap, ripple/linked/J-L-cut, gizmos, Fill/Cover, markers, J/K/L, LUFS meter, export via `ExportService` with extended `ExportConfig`, `hardware` in `settings.json`.
+- [x] v1.0 shell and panels: Project Bar, Welcome, `Unsaved` guard, `rfd`, drag-and-drop, `Match First Clip`, splitters and `ui_layout.json`, `Explorer | Media | History` tabs, `Source | Program`, Track Headers, Edge Trim, Work Area/Loop, clipboard and `OverwriteClip`, `Alt+Drag`, `D`, `A`, volume line, badges, stereo meter, context menus, `Export Still Frame`, Safe Zones, `Bypass All FX`, `Relink Missing Media`, `Settings` (11 tabs), `Telemetry Drawer`/`Background Jobs Popover`.
+- [x] Scrubbing and cuts of 4K H.265/AV1 complete without decode errors; `App::update` receives no `Tick`; clips are culled with `partition_point`; `.peaks` waveforms and `ThumbnailAtlas` are drawn with GPU primitives; single UI+preview device via `DeviceFactory`; GPU ring slots are returned through the completion hook; `DeviceLost` restarts the window with a recovery dump; sRGB `CAMetalLayer` on macOS; `PresentMode::Fifo` and 0 FPS when idle; `CursorMoved` coalesces until `RedrawRequested` with one transaction committed on `MouseUp`; HUD text counters update 2–4 times per second.
+- [ ] The `Preview + UI` frame budget is checked against `refresh_hz` (`1_000_000 / refresh_hz`, `Preview 1/2` + Dynamic Scrub Downscale) via `kerframe bench`.
+- [x] `lock_viewport_neutral` is honored, theme change resets the `Canvas` cache, track height does not enter `Undo/Redo`, auto-save restores the project.
+- [x] Key layouts (`PremiereResolve`/`Vegas` + `keymap_overrides`) switch; there are no visual hardcodes outside `ThemeTokens`.
 
-## Фаза 4: Эффекты, цвет и оптимизация рендера
+## Phase 4: Effects, color and render optimization
 
-- [ ] **4.0.** Минимальный `RenderDag` и `Transient Texture Pool`: `SourceFrame`/`PreFx`/`LayerComposite`/`SpatialFx`/`Transition`/`Adjustment` в `Composite(BaseVideoStack, OverlayStack)`, `FramePtsIndex` до декодера, occlusion culling, `Vec<RenderPassOp>`, bucket 64/128 px, `logical_dims`/`active_extent`/`scissor_rect`/`uv_clamp_min`/`uv_clamp_max`, `crop_origin`, `AVCHROMA_LOC`; golden-frame эквивалентность raster/fast path и правило дробных FPS — `MEDIA_AND_RENDER.md` 2.2, `CORE_SCHEMA.md` 2.2.
-- [ ] **4.1.** Вертикальный срез zero-copy на macOS и GPU-инфраструктура: `VideoToolbox → IOSurface → Metal`, `CVMetalTextureCacheFlush`, Tier 1/2 на изолированном `GpuContext`, минимальные RAII-лизы HW-сессий, direct YUV sampling, `StagingUploadPool`, `kerframe bench` (`--synthetic`/`--input --pipelined`), `ExternalSurface` и HAL interop — `MEDIA_AND_RENDER.md` 1.1, 2.1–2.4, `ARCHITECTURE.md` 5.1/5.8.
-- [ ] **4.2.** 1-слойный YUV→YUV fast path: passthrough GPU-копия и ветка `Color Grade/LUT` на WGSL, автоматическая применимость, fallback на растровый пайплайн, golden-frame и bench — `MEDIA_AND_RENDER.md` 2.1–2.2.
-- [ ] **4.3.** Редактор кейфреймов (кривые easing) для трансформаций, громкости и эффектов/аудио, локальный drag без `Message` на движение мыши, SDF AA — `CORE_SCHEMA.md` 3.6, `DESIGN_SYSTEM.md` 2.2.
-- [ ] **4.4.** Post-FX и общие модули WGSL: `.cube` LUT, Pre-Transform FX (`ChromaKey`, `ColorGrade`), Post-Transform Spatial FX (`DualKawaseBlur`, `DropShadow`), маски слоя/эффекта, скругления/рамки — `MEDIA_AND_RENDER.md` 2.2, `CORE_SCHEMA.md` 3.5.
-- [ ] **4.4b.** Effects & Generators Browser, 3-way Color Wheels, базовые эффекты и аудио v1.0: вкладка `Effects`, стек эффектов, `Lift/Gamma/Gain`, `Transform.flip_x/flip_y`, `ClipContent::Generator`, spatial FX `Sharpen`/`Vignette`/`Mosaic`, `AudioEffect::Eq`, `DetachAudio`, `Normalize Clip Peak`, `AudioParams.enabled`, `EffectPreset` — `DESIGN_SYSTEM.md` 2.1, `CORE_SCHEMA.md` 3.5/3.7.3/3.8, `MEDIA_AND_RENDER.md` 2.2/3.
-- [ ] **4.5.** HDR→SDR tone mapping (Reinhard/BT.2390/ACES), `BT.2020`/`Display P3` → `BT.709`, политика NCLC-тегов, безопасная sRGB OETF, golden-frame тесты PQ/HLG — `MEDIA_AND_RENDER.md` 2.2, `ARCHITECTURE.md` 5.4.
-- [ ] **4.6.** GPU-скопы `RGB Histogram`/`Waveform` (compute по `work_texture`) — `MEDIA_AND_RENDER.md` 2.2, `DESIGN_SYSTEM.md` 2.1.
-- [ ] **4.7.** Маски `Rect`/`Ellipse` с `Feather`/`Invert`, комбинирование с эффектами, оверлей в плеере — `CORE_SCHEMA.md` 3.5, `MEDIA_AND_RENDER.md` 2.2.
-- [ ] **4.8.** Переходы `Cross-dissolve`/`Dip to Black`/`Slide/Wipe`, валидация хэндлов, `overlap_before_start + overlap_after_end <= clip.duration`, каскад `ProjectEngine`, аудио-кроссфейд — `CORE_SCHEMA.md` 3.4.
-- [ ] **4.9.** Adjustment Layers: `ClipContent::Adjustment` применяет эффекты/цветокоррекцию к нижележащим дорожкам, команды и Undo; рендер compound-клипов — v1.1.
-- [ ] **4.10.** `TimeRemap` в объёме `Constant { speed, reverse } | FreezeFrame { source_time_us }` и pitch-preserved stretch (`Constant` 0.125–8× без reverse) — `MEDIA_AND_RENDER.md` 3, `CORE_SCHEMA.md` 3.5.
-- [ ] **4.11.** Импорт `.srt`/`.ass`/JSON и рендер субтитров/текста: `cosmic-text` + `tiny-skia`, tight bounding box, `raster_scale`, `active_word`, шрифты титров — `CORE_SCHEMA.md` 3.5, `MEDIA_AND_RENDER.md` 2.2.
-- [ ] **4.12.** Фоновые All-Intra прокси по `auto_proxy_policy` и Fast Lossless remux через `rsmpeg` с прогрессом/отменой, привязкой к `AssetId`/fingerprint — `MEDIA_AND_RENDER.md` 1.4.
-- [ ] **4.13.** Встроенные и пользовательские JSON-темы, переключение без перезапуска, `lock_viewport_neutral` — `DESIGN_SYSTEM.md` 3.
-- [ ] **4.14.** Transform Motion Blur: `shutter_angle_deg`, субкадры `clamp(ceil(shutter_angle_deg / 22.5), 2, 16)`, накопление `Rgba16Float`, один декод исходника — `CORE_SCHEMA.md` 3.8, `MEDIA_AND_RENDER.md` 2.2.
-- [ ] **4.15.** Фильтрация скейла по `quality_tier`, `scale_ratio` и `resample_quality`: Lanczos3 при `scale_ratio <= 2.5`, mip-цепочка выше порога, Catmull-Rom upscale, golden-frame тесты — `MEDIA_AND_RENDER.md` 2.2.
-
-### DoD
-
-- [ ] Проект с эффектами, масками, переходами, adjustment-слоями, `TimeRemap` (`Constant`/`FreezeFrame`), pitch-preserved stretch, импортированными вставками и субтитрами собирается и редактируется через All-Intra прокси; Fast Lossless remux проходит тест `AV_EF_EXPLODE`/DTS/граничных кадров; Compound Clips, `SpeedCurve` и Smart Cut — v1.1 (4.16–4.18).
-- [ ] Effects/Color/Audio v1.0 (4.4b): Effects-браузер и стек, 3-way Color Wheels, `Transform.flip_x/flip_y`, `Generator`, `Sharpen`/`Vignette`/`Mosaic`, `AudioEffect::Eq`, `DetachAudio`, `EffectPreset`, `Normalize Clip Peak` детерминированы и покрыты golden-frame/аудио-тестами.
-- [ ] HDR PQ/HLG и Display P3→BT.709 тонмапятся без пересвета; NCLC-теги выхода совпадают с превью по тону; LUT/цветокор и GPU-скопы детерминированы; VFR/PTS и дробные FPS зелёные.
-- [ ] Вертикальный срез zero-copy подтверждает HAL-контракт; direct YUV sampling и 1-слойный YUV→YUV fast path дают измеримое снижение трафика VRAM без изменения результата; `kerframe bench` фиксирует p50/p95/p99; логические размеры/`uv_clamp_min`/`uv_clamp_max`/`AVCHROMA_LOC` подтверждены golden-frame тестами.
-- [ ] Темы переключаются без перезапуска, битые темы отклоняются; ограничение `Rgba16Float` до `65000.0` защищает HDR PQ + `Exposure +10` от `Inf/NaN`; golden-frame тесты покрывают новые проходы/форматы/эквивалентность.
-- [ ] `RenderDag` разрешает `FramePtsIndex` до декодера, компилируется в `RenderPassOp` с интервалами жизни; `Transient Texture Pool` переиспользует буферы при анимированном AABB и соблюдает `logical_dims`/`uv_clamp_min`/`uv_clamp_max`; `PipelineCache` сокращает холодный старт после перезапуска.
-- [ ] Tight-bbox текст/субтитры не создают полнокадровых 4K-текстур; Motion Blur детерминирован и не декодирует исходник повторно; при `scale_ratio <= 2.5` mipgen не запускается; 1-слойный fast path и raster эквивалентны; после 2-pass Lanczos3 alpha ограничивается в `[0, 1]`, RGB `>= 0` до premultiplied blending.
-
-## Фаза 5: Расширенный Live MCP (5.4–5.5)
-
-- [ ] **5.4.** Расширить MCP-схему под все типизированные команды/свойства `CORE_SCHEMA.md` (маркеры, ripple/связи, `RippleDeleteGap`, Copy/Paste Attributes, переходы, маски, speed ramp/reverse/freeze, pitch-preserved stretch, аудио-цепочка/ducking, adjustment/compound, `range` In/Out, команды v1.0, 5-полосный `Eq`, `Sharpen`/`Vignette`/`Mosaic`, `ClipContent::Generator`), добавить `list_effects`, `export_still_frame`, `set_work_area`, `get_telemetry`; мутирующие инструменты проверяют активный `PreviewOverride` и возвращают `BusyInteractiveEdit { revision }`, `set_work_area` соблюдает `expected_revision` — `MCP_SPEC.md` 2.
-- [ ] **5.5.** Приёмочный сценарий `MCP_SPEC.md` 4: `list_effects` → импорт → `detect_silences` → `set_work_area`/`apply_edits` → `render_frames_batch`/`render_contact_sheet` → `export_still_frame` → ручная правка → `get_telemetry` → `Ctrl+Z`/`undo` → экспорт с In/Out и `cancel_export`.
+- [ ] **4.0.** Minimal `RenderDag` and `Transient Texture Pool`: `SourceFrame`/`PreFx`/`LayerComposite`/`SpatialFx`/`Transition`/`Adjustment` in `Composite(BaseVideoStack, OverlayStack)`, `FramePtsIndex` before the decoder, occlusion culling, `Vec<RenderPassOp>`, 64/128 px buckets, `logical_dims`/`active_extent`/`scissor_rect`/`uv_clamp_min`/`uv_clamp_max`, `crop_origin`, `AVCHROMA_LOC`; golden-frame equivalence of the raster/fast path and the fractional FPS rule — `MEDIA_AND_RENDER.md` 2.2, `CORE_SCHEMA.md` 2.2.
+- [ ] **4.1.** Vertical zero-copy slice on macOS and GPU infrastructure: `VideoToolbox → IOSurface → Metal`, `CVMetalTextureCacheFlush`, Tier 1/2 on an isolated `GpuContext`, minimal RAII releases of HW sessions, direct YUV sampling, `StagingUploadPool`, `kerframe bench` (`--synthetic`/`--input --pipelined`), `ExternalSurface` and HAL interop — `MEDIA_AND_RENDER.md` 1.1, 2.1–2.4, `ARCHITECTURE.md` 5.1/5.8.
+- [ ] **4.2.** 1-layer YUV→YUV fast path: passthrough GPU copy and `Color Grade/LUT` branch in WGSL, automatic applicability, fallback to the raster pipeline, golden-frame and bench — `MEDIA_AND_RENDER.md` 2.1–2.2.
+- [ ] **4.3.** Keyframe editor (easing curves) for transforms, volume and effects/audio, local drag without `Message` per mouse movement, SDF AA — `CORE_SCHEMA.md` 3.6, `DESIGN_SYSTEM.md` 2.2.
+- [ ] **4.4.** Post-FX and shared WGSL modules: `.cube` LUT, Pre-Transform FX (`ChromaKey`, `ColorGrade`), Post-Transform Spatial FX (`DualKawaseBlur`, `DropShadow`), layer/effect masks, rounded corners/borders — `MEDIA_AND_RENDER.md` 2.2, `CORE_SCHEMA.md` 3.5.
+- [ ] **4.4b.** Effects & Generators Browser, 3-way Color Wheels, base effects and audio v1.0: `Effects` tab, effect stack, `Lift/Gamma/Gain`, `Transform.flip_x/flip_y`, `ClipContent::Generator`, spatial FX `Sharpen`/`Vignette`/`Mosaic`, `AudioEffect::Eq`, `DetachAudio`, `Normalize Clip Peak`, `AudioParams.enabled`, `EffectPreset` — `DESIGN_SYSTEM.md` 2.1, `CORE_SCHEMA.md` 3.5/3.7.3/3.8, `MEDIA_AND_RENDER.md` 2.2/3.
+- [ ] **4.5.** HDR→SDR tone mapping (Reinhard/BT.2390/ACES), `BT.2020`/`Display P3` → `BT.709`, NCLC tag policy, safe sRGB OETF, golden-frame tests for PQ/HLG — `MEDIA_AND_RENDER.md` 2.2, `ARCHITECTURE.md` 5.4.
+- [ ] **4.6.** GPU scopes `RGB Histogram`/`Waveform` (compute over `work_texture`) — `MEDIA_AND_RENDER.md` 2.2, `DESIGN_SYSTEM.md` 2.1.
+- [ ] **4.7.** `Rect`/`Ellipse` masks with `Feather`/`Invert`, combination with effects, player overlay — `CORE_SCHEMA.md` 3.5, `MEDIA_AND_RENDER.md` 2.2.
+- [ ] **4.8.** Transitions `Cross-dissolve`/`Dip to Black`/`Slide/Wipe`, handle validation, `overlap_before_start + overlap_after_end <= clip.duration`, `ProjectEngine` cascade, audio crossfade — `CORE_SCHEMA.md` 3.4.
+- [ ] **4.9.** Adjustment Layers: `ClipContent::Adjustment` applies effects/color grading to underlying tracks, commands and Undo; compound clip rendering — v1.1.
+- [ ] **4.10.** `TimeRemap` limited to `Constant { speed, reverse } | FreezeFrame { source_time_us }` and pitch-preserved stretch (`Constant` 0.125–8× without reverse) — `MEDIA_AND_RENDER.md` 3, `CORE_SCHEMA.md` 3.5.
+- [ ] **4.11.** `.srt`/`.ass`/JSON import and subtitle/text rendering: `cosmic-text` + `tiny-skia`, tight bounding box, `raster_scale`, `active_word`, title fonts — `CORE_SCHEMA.md` 3.5, `MEDIA_AND_RENDER.md` 2.2.
+- [ ] **4.12.** Background All-Intra proxies per `auto_proxy_policy` and Fast Lossless remux via `rsmpeg` with progress/cancel, bound to `AssetId`/fingerprint — `MEDIA_AND_RENDER.md` 1.4.
+- [ ] **4.13.** Built-in and user JSON themes, switching without restart, `lock_viewport_neutral` — `DESIGN_SYSTEM.md` 3.
+- [ ] **4.14.** Transform Motion Blur: `shutter_angle_deg`, subframes `clamp(ceil(shutter_angle_deg / 22.5), 2, 16)`, `Rgba16Float` accumulation, single source decode — `CORE_SCHEMA.md` 3.8, `MEDIA_AND_RENDER.md` 2.2.
+- [ ] **4.15.** Scale filtering by `quality_tier`, `scale_ratio` and `resample_quality`: Lanczos3 at `scale_ratio <= 2.5`, mip chain above the threshold, Catmull-Rom upscale, golden-frame tests — `MEDIA_AND_RENDER.md` 2.2.
 
 ### DoD
 
-- [ ] Внешний MCP-клиент управляет открытым редактором без рассинхрона UI; базовый контур 5.1–5.3 и расширенная схема 5.4 работают на одном `McpHost`.
-- [ ] Любое действие агента откатывается одним `Ctrl+Z` или `undo`; невалидная транзакция не меняет проект; `BusyInteractiveEdit` защищает активный drag; `render_frame`/`render_frames_batch`/`render_contact_sheet` совпадают с превью/экспортом.
-- [ ] Все инструменты возвращают структурированные ошибки и не блокируют UI/audio; `kerframe-mcp` зависит только от `kerframe-core` (+ `McpHost`); лимиты `render_*` соблюдаются; `list_effects`, `export_still_frame`, `set_work_area`, `get_telemetry` покрыты тестами и совпадают с контрактами `MEDIA_AND_RENDER.md`/`CORE_SCHEMA.md`.
+- [ ] A project with effects, masks, transitions, adjustment layers, `TimeRemap` (`Constant`/`FreezeFrame`), pitch-preserved stretch, imported inserts and subtitles is assembled and edited via All-Intra proxies; Fast Lossless remux passes the `AV_EF_EXPLODE`/DTS/boundary-frame test; Compound Clips, `SpeedCurve` and Smart Cut — v1.1 (4.16–4.18).
+- [ ] Effects/Color/Audio v1.0 (4.4b): Effects browser and stack, 3-way Color Wheels, `Transform.flip_x/flip_y`, `Generator`, `Sharpen`/`Vignette`/`Mosaic`, `AudioEffect::Eq`, `DetachAudio`, `EffectPreset`, `Normalize Clip Peak` are deterministic and covered by golden-frame/audio tests.
+- [ ] HDR PQ/HLG and Display P3→BT.709 tone-map without highlight clipping; output NCLC tags match preview in tone; LUT/color grade and GPU scopes are deterministic; VFR/PTS and fractional FPS are green.
+- [ ] The vertical zero-copy slice confirms the HAL contract; direct YUV sampling and the 1-layer YUV→YUV fast path yield measurable VRAM traffic reduction without changing the result; `kerframe bench` records p50/p95/p99; logical dimensions/`uv_clamp_min`/`uv_clamp_max`/`AVCHROMA_LOC` are confirmed by golden-frame tests.
+- [ ] Themes switch without restart, broken themes are rejected; clamping `Rgba16Float` to `65000.0` protects HDR PQ + `Exposure +10` from `Inf/NaN`; golden-frame tests cover new passes/formats/equivalence.
+- [ ] `RenderDag` resolves `FramePtsIndex` before the decoder and compiles into `RenderPassOp` with lifetimes; `Transient Texture Pool` reuses buffers with an animated AABB and honors `logical_dims`/`uv_clamp_min`/`uv_clamp_max`; `PipelineCache` reduces cold start after restart.
+- [ ] Tight-bbox text/subtitles do not create full-frame 4K textures; Motion Blur is deterministic and does not decode the source again; mipgen does not run at `scale_ratio <= 2.5`; the 1-layer fast path and raster are equivalent; after 2-pass Lanczos3, alpha is clamped to `[0, 1]`, RGB `>= 0` before premultiplied blending.
 
-## Фаза 6: Zero-Copy, headless MCP и базовая иерархия кэшей (v1.0)
+## Phase 5: Extended Live MCP (5.4–5.5)
 
-- [ ] **6.1.** Headless-режим `kerframe-cli` для MCP без GUI: собственный `ProjectEngine` + `McpHost`, те же инструменты и `Transaction` — `MCP_SPEC.md` 1.
-- [ ] **6.2.** Token overrides из `settings.json` и hot-reload пользовательских тем (`notify`): пользовательские UI/mono-шрифты, базовые размеры и `ui_scale`, кэширование путей выбранного семейства, фоновый скан системных шрифтов после первого кадра, опциональный `load_font_file` в `vendor/iced_graphics` и явный glyph fallback — `DESIGN_SYSTEM.md` 1/3, `MEDIA_AND_RENDER.md` 2.1.
-- [ ] **6.3.** Zero-copy вход на всех платформах: `FramePayload::Gpu(ExternalSurface)` через `wgpu::hal` interop на UI-`GpuContext`; владелец нативного ресурса удерживается до завершения GPU-работы, decode fence для UI-превью ожидается в фоновом потоке декодера; пути macOS/Windows/Linux и RAM-fallback с причиной — `MEDIA_AND_RENDER.md` 1.1/2.3.
-- [ ] **6.4.** Zero-copy выход на всех платформах на изолированном `GpuContext`: Tier 1/Tier 2, `MediaEncoder` без readback/pipe, Windows только `wgpu DX12` (нативный `AV_PIX_FMT_D3D12`, один Shared NT Handle на финальное кольцо `NV12`/`P010` либо pinned staging), Linux `VkInstance`/timeline semaphores, macOS `realtime=0` и `MTLSharedEvent` — `MEDIA_AND_RENDER.md` 2.3.
-- [ ] **6.5.** VRAM prefetch ring-buffer 8–16 кадров, slab-пул поверхностей, GOP-кэш в `preview_scale` через `copy_texture_to_texture` с возвратом `AVFrame`, обратный GOP-burst, `VramBudget` (DPB + телеметрия ОС раз в секунду, сжатие L1 при дефиците; на UMA единый пул 35–45% RAM), Cut-Point Cache; при старте экспорта брокер освобождает HW-сессии превью — `MEDIA_AND_RENDER.md` 2.3/5.1–5.2.
-- [ ] **6.6.** Shader fusion в компиляторе `RenderDag`: объединение попиксельных эффектов (Grade+LUT+Chroma Key+маски) в один WGSL-проход через build-time склейку модулей и `override`-константы, только активные ветки; отдельные проходы для Kawase/тени — `MEDIA_AND_RENDER.md` 2.2.
-- [ ] **6.7.** Базовая иерархия L1/L2/L3: бюджеты L1/L2 (проценты и диапазоны, UMA-пул), `ResourceBroker` с RAII-лизами `HwDecodeLease`/`HwEncodeLease`/`IoBudget`, `VramBudget`, закрытие HW-сессий превью при экспорте, L3 с раздельными квотами Audio Conform/Proxies/Thumbnails и фоновым прогревом с pacing — `MEDIA_AND_RENDER.md` 5.
-- [ ] **6.8.** CI/CD: релизные сборки/бандлы Windows/Linux/macOS, прогон `kerframe-render` на DX12/Vulkan/Metal, актуальные `README.md` и документация тем, `THIRD_PARTY_LICENSES`.
+- [ ] **5.4.** Extend the MCP schema to all typed commands/properties in `CORE_SCHEMA.md` (markers, ripple/links, `RippleDeleteGap`, Copy/Paste Attributes, transitions, masks, speed ramp/reverse/freeze, pitch-preserved stretch, audio chain/ducking, adjustment/compound, `range` In/Out, v1.0 commands, 5-band `Eq`, `Sharpen`/`Vignette`/`Mosaic`, `ClipContent::Generator`), add `list_effects`, `export_still_frame`, `set_work_area`, `get_telemetry`; mutating tools check the active `PreviewOverride` and return `BusyInteractiveEdit { revision }`, `set_work_area` honors `expected_revision` — `MCP_SPEC.md` 2.
+- [ ] **5.5.** `MCP_SPEC.md` 4 acceptance scenario: `list_effects` → import → `detect_silences` → `set_work_area`/`apply_edits` → `render_frames_batch`/`render_contact_sheet` → `export_still_frame` → manual edit → `get_telemetry` → `Ctrl+Z`/`undo` → export with In/Out and `cancel_export`.
+
+### DoD
+
+- [ ] An external MCP client controls the open editor without UI desync; the 5.1–5.3 base and the 5.4 extended schema work on one `McpHost`.
+- [ ] Any agent action is undone with a single `Ctrl+Z` or `undo`; an invalid transaction does not change the project; `BusyInteractiveEdit` protects an active drag; `render_frame`/`render_frames_batch`/`render_contact_sheet` match preview/export.
+- [ ] All tools return structured errors and do not block UI/audio; `kerframe-mcp` depends only on `kerframe-core` (+ `McpHost`); `render_*` limits are enforced; `list_effects`, `export_still_frame`, `set_work_area`, `get_telemetry` are covered by tests and match the `MEDIA_AND_RENDER.md`/`CORE_SCHEMA.md` contracts.
+
+## Phase 6: Zero-Copy, headless MCP and base cache hierarchy (v1.0)
+
+- [ ] **6.1.** `kerframe-cli` headless mode for MCP without a GUI: own `ProjectEngine` + `McpHost`, same tools and `Transaction` — `MCP_SPEC.md` 1.
+- [ ] **6.2.** Token overrides from `settings.json` and hot-reload of user themes (`notify`): user UI/mono fonts, base sizes and `ui_scale`, caching of selected family paths, background system font scan after the first frame, optional `load_font_file` in `vendor/iced_graphics` and explicit glyph fallback — `DESIGN_SYSTEM.md` 1/3, `MEDIA_AND_RENDER.md` 2.1.
+- [ ] **6.3.** Zero-copy input on all platforms: `FramePayload::Gpu(ExternalSurface)` via `wgpu::hal` interop on the UI `GpuContext`; the native resource owner is retained until GPU work completes, the decode fence for UI preview is awaited on the decoder background thread; macOS/Windows/Linux paths and RAM fallback with reason — `MEDIA_AND_RENDER.md` 1.1/2.3.
+- [ ] **6.4.** Zero-copy output on all platforms on an isolated `GpuContext`: Tier 1/Tier 2, `MediaEncoder` without readback/pipe, Windows only `wgpu DX12` (native `AV_PIX_FMT_D3D12`, one Shared NT Handle for the final ring `NV12`/`P010` or pinned staging), Linux `VkInstance`/timeline semaphores, macOS `realtime=0` and `MTLSharedEvent` — `MEDIA_AND_RENDER.md` 2.3.
+- [ ] **6.5.** VRAM prefetch ring-buffer of 8–16 frames, slab surface pool, GOP cache at `preview_scale` via `copy_texture_to_texture` with `AVFrame` return, reverse GOP burst, `VramBudget` (DPB + OS telemetry once per second, L1 compression under shortage; on UMA a single pool of 35–45% RAM), Cut-Point Cache; at export start the broker releases preview HW sessions — `MEDIA_AND_RENDER.md` 2.3/5.1–5.2.
+- [ ] **6.6.** Shader fusion in the `RenderDag` compiler: merge per-pixel effects (Grade+LUT+Chroma Key+masks) into one WGSL pass via build-time module concatenation and `override` constants, active branches only; separate passes for Kawase/shadow — `MEDIA_AND_RENDER.md` 2.2.
+- [ ] **6.7.** Base L1/L2/L3 hierarchy: L1/L2 budgets (percentages and ranges, UMA pool), `ResourceBroker` with RAII leases `HwDecodeLease`/`HwEncodeLease`/`IoBudget`, `VramBudget`, closing preview HW sessions on export, L3 with separate Audio Conform/Proxies/Thumbnails quotas and paced background warm-up — `MEDIA_AND_RENDER.md` 5.
+- [ ] **6.8.** CI/CD: release builds/bundles for Windows/Linux/macOS, `kerframe-render` runs on DX12/Vulkan/Metal, up-to-date `README.md` and theme documentation, `THIRD_PARTY_LICENSES`.
 
 ### DoD (v1.0)
 
-- [ ] Headless MCP работает без GUI на тех же контрактах, что Live MCP; token overrides/hot-reload соблюдают `lock_viewport_neutral`, битые пользовательские файлы отклоняются.
-- [ ] На поддерживаемых GPU активен zero-copy: UI-превью на едином устройстве через `DeviceFactory`, экспорт на изолированном `GpuContext`, Windows только `wgpu DX12`; поверхности удерживаются до `WaitForSubmissionIndex`/`on_submitted_work_done`; нативные fences/барьеры, Tier 1/2 и RAM-fallback покрыты тестами; `ResourceBroker` координирует HW-сессии, `VramBudget`, `IoBudget` и закрывает сессии превью при старте экспорта; prefetch/GOP, Cut-Point Cache и 1-слойный fast path дают измеримый прирост на бенчмарках.
-- [ ] L1/L2/L3 соблюдают бюджеты и квоты; на UMA L1+L2 — единый пул; фоновый прогрев с pacing не конкурирует с UI/playback/scrub/экспортом; `ExportConfig.use_render_cache = false` по умолчанию; квоты Audio Conform/Proxies/Thumbnails раздельные; Audio Conform переиспользуется между превью и экспортом.
-- [ ] CI/CD собирает и тестирует все платформы (включая software-адаптеры DX12/Vulkan и Metal); релизный бандл — MIT + LGPL FFmpeg (shared, без `libx264`/`libx265`) с `THIRD_PARTY_LICENSES`; все гейты и golden-frame тесты зелёные.
+- [ ] Headless MCP works without a GUI on the same contracts as Live MCP; token overrides/hot-reload honor `lock_viewport_neutral`, broken user files are rejected.
+- [ ] Zero-copy is active on supported GPUs: UI preview on a single device via `DeviceFactory`, export on an isolated `GpuContext`, Windows only `wgpu DX12`; surfaces are retained until `WaitForSubmissionIndex`/`on_submitted_work_done`; native fences/barriers, Tier 1/2 and RAM fallback are covered by tests; `ResourceBroker` coordinates HW sessions, `VramBudget`, `IoBudget` and closes preview sessions at export start; prefetch/GOP, Cut-Point Cache and the 1-layer fast path give measurable benchmark gains.
+- [ ] L1/L2/L3 honor budgets and quotas; on UMA L1+L2 are a single pool; paced background warm-up does not compete with UI/playback/scrub/export; `ExportConfig.use_render_cache = false` by default; Audio Conform/Proxies/Thumbnails quotas are separate; Audio Conform is reused between preview and export.
+- [ ] CI/CD builds and tests all platforms (including DX12/Vulkan software adapters and Metal); release bundle — MIT + LGPL FFmpeg (shared, without `libx264`/`libx265`) with `THIRD_PARTY_LICENSES`; all gates and golden-frame tests are green.
 
-## v1.1 / После v1.0
+## v1.1 / Post-v1.0
 
-v1.1 включает функциональные задачи без bench-условия и performance-задачи, которые включаются после подтверждения `kerframe bench` на целевом железе (1080p/4K, p50/p95/p99 по стадиям), что соответствующая стадия — измеренное узкое место.
+v1.1 includes functional tasks without a bench condition and performance tasks that are enabled after `kerframe bench` on target hardware (1080p/4K, p50/p95/p99 per stage) confirms that the corresponding stage is a measured bottleneck.
 
-### Функциональные задачи
+### Functional tasks
 
-- [ ] **4.16.** Compound Clips: исполнение `ClipContent::Compound { compound_id }` — вложенные `Project.compounds` с DAG без циклов, глубиной ≤ 8 и запретом сокращения вложенного `Timeline` ниже `source_end` внешнего клипа; на `Video` рендер визуальных дорожек без звука, на `Audio` микширование аудиодорожек; раскрытие в `RenderDag` — `CORE_SCHEMA.md` 3.5.
-- [ ] **4.17.** SpeedCurve: исполнение `TimeRemap::SpeedCurve { curve, reverse }` — кусочно-линейная скорость, строго возрастающие узлы, квадратичный интеграл и обратная функция через `sqrt`, `O(log K)`, вставка узла при `SplitClip`, правила `TrimClip` — `CORE_SCHEMA.md` 3.5, 4.1.
-- [ ] **4.18.** Smart Cut: контракт и критерии приёмки — `MEDIA_AND_RENDER.md` §7.
-- [ ] **4.19.** Advanced Color & FX: `RGB/Luma Curves`, `HSL Secondary`, `Film Grain / Noise`, `Glow / Bloom`, `Directional/Radial Blur`, `Outline/Stroke`, `Camera Shake`, анимированные шаблоны титров, `Split-Screen Before/After`; контракты эффектов, AABB padding, golden-frame эквивалентность и детерминизм фиксируются в профильных документах до реализации — `MEDIA_AND_RENDER.md` 2.2, `DESIGN_SYSTEM.md` 2.2, `CORE_SCHEMA.md` 3.5/3.8.
-- [ ] **4.20.** Расширенные инструменты монтажа: `Roll / Slip / Slide`, `Timeline Minimap`, `Audio Track Mixer`, `Export Queue`, `Consolidate / Collect`, `Workspace Presets`, цветные метки клипов, GUI-запуск `kerframe bench` — `DESIGN_SYSTEM.md` 2.1/4, `CORE_SCHEMA.md` 3.5/4.1, `MEDIA_AND_RENDER.md` 2.1/3.
+- [ ] **4.16.** Compound Clips: execution of `ClipContent::Compound { compound_id }` — nested `Project.compounds` with a cycle-free DAG, depth ≤ 8 and prohibition of shortening a nested `Timeline` below the outer clip's `source_end`; on `Video`, render visual tracks without sound, on `Audio`, mix audio tracks; expansion in `RenderDag` — `CORE_SCHEMA.md` 3.5.
+- [ ] **4.17.** SpeedCurve: execution of `TimeRemap::SpeedCurve { curve, reverse }` — piecewise-linear speed, strictly increasing nodes, quadratic integral and inverse via `sqrt`, `O(log K)`, node insertion on `SplitClip`, `TrimClip` rules — `CORE_SCHEMA.md` 3.5, 4.1.
+- [ ] **4.18.** Smart Cut: contract and acceptance criteria — `MEDIA_AND_RENDER.md` §7.
+- [ ] **4.19.** Advanced Color & FX: `RGB/Luma Curves`, `HSL Secondary`, `Film Grain / Noise`, `Glow / Bloom`, `Directional/Radial Blur`, `Outline/Stroke`, `Camera Shake`, animated title templates, `Split-Screen Before/After`; effect contracts, AABB padding, golden-frame equivalence and determinism are fixed in the profile documents before implementation — `MEDIA_AND_RENDER.md` 2.2, `DESIGN_SYSTEM.md` 2.2, `CORE_SCHEMA.md` 3.5/3.8.
+- [ ] **4.20.** Advanced editing tools: `Roll / Slip / Slide`, `Timeline Minimap`, `Audio Track Mixer`, `Export Queue`, `Consolidate / Collect`, `Workspace Presets`, clip color labels, GUI launch of `kerframe bench` — `DESIGN_SYSTEM.md` 2.1/4, `CORE_SCHEMA.md` 3.5/4.1, `MEDIA_AND_RENDER.md` 2.1/3.
 
-### Performance-задачи (после подтверждения `kerframe bench`)
+### Performance tasks (after `kerframe bench` confirmation)
 
-- [ ] **4.21.** Tile-based fused композитор — контракт и условие входа по `kerframe bench` в `MEDIA_AND_RENDER.md` §7.
-- [ ] **6.9.** Parallel Segment Export — контракт и условие входа в `MEDIA_AND_RENDER.md` §7.
-- [ ] **6.10.** L3 Render Cache и `IdleRenderCache` — контракт в `MEDIA_AND_RENDER.md` §7.
-- [ ] **6.11.** Clean feed на второй монитор и открепляемые панели — исследование после v1.0.
+- [ ] **4.21.** Tile-based fused compositor — contract and entry condition via `kerframe bench` in `MEDIA_AND_RENDER.md` §7.
+- [ ] **6.9.** Parallel Segment Export — contract and entry condition in `MEDIA_AND_RENDER.md` §7.
+- [ ] **6.10.** L3 Render Cache and `IdleRenderCache` — contract in `MEDIA_AND_RENDER.md` §7.
+- [ ] **6.11.** Clean feed to a second monitor and detachable panels — research after v1.0.
 
 ### DoD (v1.1)
 
-- [ ] Функциональные задачи 4.16–4.20 выполнены без bench-гейта и подтверждены тестами: Compound Clips раскрываются в `RenderDag`; `SpeedCurve` проходит интегралы/обратную функцию/`SplitClip`/`TrimClip`; Smart Cut проходит `AV_EF_EXPLODE`-тест и все fallback-условия; Advanced Color & FX и расширенные инструменты монтажа имеют зафиксированные контракты, golden-frame/UI/очередь-тесты и не ломают детерминизм/инварианты v1.0.
-- [ ] Каждая performance-задача (4.21, 6.9, 6.10) включена только по цифрам `kerframe bench` на целевом железе (1080p/4K, p50/p95/p99 по стадиям); путь v1.0 (растеризация + 1-слойный fast path, мастеринг без Render Cache, All-Intra прокси) остаётся эталоном и не деградирует; golden-frame тесты подтверждают эквивалентность tile-fused и растрового пути.
+- [ ] Functional tasks 4.16–4.20 are completed without a bench gate and confirmed by tests: Compound Clips expand in `RenderDag`; `SpeedCurve` passes integrals/inverse/`SplitClip`/`TrimClip`; Smart Cut passes the `AV_EF_EXPLODE` test and all fallback conditions; Advanced Color & FX and advanced editing tools have fixed contracts, golden-frame/UI/queue tests and do not break v1.0 determinism/invariants.
+- [ ] Each performance task (4.21, 6.9, 6.10) is enabled only based on `kerframe bench` numbers on target hardware (1080p/4K, p50/p95/p99 per stage); the v1.0 path (rasterization + 1-layer fast path, mastering without Render Cache, All-Intra proxies) remains the reference and does not regress; golden-frame tests confirm tile-fused and raster path equivalence.
 
-## Связанные документы
+## Related documents
 
 - [`ARCHITECTURE.md`](ARCHITECTURE.md)
 - [`CORE_SCHEMA.md`](CORE_SCHEMA.md)

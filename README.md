@@ -1,62 +1,77 @@
 # Kerframe
 
-Kerframe — видеоредактор (NLE) на Rust: монтаж, звук и экспорт на GPU. Работает как десктопный редактор и как MCP-сервер для ИИ-агента на том же проекте.
+Kerframe is a native video editor (NLE) written in Rust: editing, audio, and GPU export. It works both as a desktop application and as an MCP server for an AI agent operating on the same project.
 
-## Ключевые возможности
+![Kerframe Editor](docs/screenshots/hero.webp)
 
-- **Монтаж:** многодорожечный таймлайн, ripple/linked/J-L-cut, мультивыделение, фейды, маркеры и J/K/L.
-- **Инструменты:** Copy/Paste Attributes, Track Lock/Hide, удаление пустот, ручки фейдов, контекстные меню.
-- **Цвет и композитинг:** слои с трансформацией, кропом и альфа-смешиванием, преобразование цвета по метаданным потока.
-- **Звук:** микшер, EQ, компрессор, gate, limiter, ducking, живой LUFS-метр и 2-pass нормализация.
-- **Экспорт:** H.264/HEVC/AV1/ProRes/DNxHR, 8/10-bit, встроенные пресеты, диапазон In/Out и главы.
-- **MCP:** агент читает проект, импортирует и монтирует клипы, рендерит кадры и запускает экспорт; откат одним `Ctrl+Z`.
-- **Интерфейс:** таймлайн с вейвформами и миниатюрами, инспектор, HUD, встроенные темы и пользовательские JSON-темы.
-- **Производительность:** GPU-композитинг, Audio Conform-кэш для скраббинга, кэши превью, прокси и `.peaks`.
-- **Диагностика:** телеметрия в HUD, логи, `kerframe doctor` и диагностический архив.
+## Key Features
 
-## В планах
+- **Editing:** multi-track timeline, ripple/linked/J-L-cut editing, multi-selection, Copy/Paste Attributes, fades, Track Lock/Hide, markers, gap removal, and J/K/L shuttle.
+- **Color and compositing:** layers with transform, crop, and alpha blending; color conversion driven by stream metadata.
+- **Audio:** mixer, EQ, compressor, gate, limiter, ducking, live LUFS meter, and 2-pass normalization.
+- **Export:** H.264/HEVC/AV1/ProRes/DNxHR, 8/10-bit output, built-in presets, In/Out range, and chapters.
+- **MCP:** the agent can inspect the project, import and edit clips, render frames and contact sheets, and start exports. Use `Ctrl+Z` to undo an agent edit.
+- **Interface:** timeline with GPU waveforms and thumbnails, inspector, HUD, built-in themes, and user JSON themes.
+- **Performance & diagnostics:** GPU compositing, Audio Conform cache, preview/proxy/`.peaks` caches, HUD telemetry, logs, `kerframe doctor`, and a diagnostic bundle.
 
-Расширенные эффекты и цветокоррекция, маски, переходы, слои композитинга, редактор кейфреймов, управление скоростью и zero-copy. Подробности — в [дорожной карте](docs/ROADMAP.md).
+## Highlights
 
-## Как работает
+![Kerframe Features Overview](docs/screenshots/features.webp)
 
-- `kerframe-core` хранит модель проекта, команды, транзакции и `Undo/Redo`; UI и MCP меняют проект через `ProjectEngine::apply`.
-- `kerframe_render::Compositor` собирает кадр на `wgpu`; превью, экспорт и MCP-рендер используют общие шейдеры и цветовой пайплайн.
-- `kerframe-media` отвечает за FFmpeg через `rsmpeg`, `kerframe-audio` — за PCM/DSP и `cpal`, `kerframe-session` — за загрузку, воспроизведение и экспорт.
-- Экспорт идёт конвейером `Decode → GPU Composite → Encode + Mux` на отдельном GPU-контексте.
+### Built-in & Custom Themes
 
-## Платформы
+![Kerframe Themes](docs/screenshots/themes.webp)
 
-Windows, macOS и Linux на `x86_64` и `arm64` с аппаратным GPU (дискретным или интегрированным/UMA). Для совместимости и CI доступны software-адаптеры `WARP`/`llvmpipe`.
+## Planned
 
-## Быстрый старт
+Additional effects and color grading, masks, transitions, compositing layers, a keyframe editor, speed control, and zero-copy paths. See the [roadmap](docs/ROADMAP.md) for details.
 
-Нужны Rust (Edition 2024, stable), FFmpeg 8.x shared libraries и dev-заголовки. FFmpeg 9.x не поддерживается.
+## How It Works
+
+- The workspace has nine crates with an acyclic dependency graph enforced by `make check-dag`; `kerframe-core` owns the project model, typed commands, and `Undo/Redo`, and all edits go through `ProjectEngine::apply`.
+- `kerframe_render::Compositor` renders frames on `wgpu`; preview, export, and MCP frame rendering share the same shaders and color pipeline. `kerframe-media` wraps FFmpeg through `rsmpeg`, `kerframe-audio` handles PCM/DSP and `cpal`, and `kerframe-session` orchestrates loading, playback, and export.
+- Export runs as `Decode → GPU Composite → Encode + Mux` on an isolated GPU context. Cross-platform CI validates rendering on `WARP` (DX12), `llvmpipe` (Vulkan), and Metal.
+
+## Platforms
+
+Windows, macOS, and Linux on `x86_64` and `arm64` with a hardware GPU (discrete or integrated/UMA). Software fallbacks `WARP`/`llvmpipe` are available for compatibility and CI.
+
+## Quick Start
+
+Requirements: Rust (Edition 2024, stable), FFmpeg 8.x shared libraries, and development headers. FFmpeg 9.x is not supported.
 
 ```bash
-# Linux: ставит локальный FFmpeg 8 в ~/.local/share/kerframe/ffmpeg8
+# Linux: installs a local FFmpeg 8 into ~/.local/share/kerframe/ffmpeg8
 ./scripts/setup-ffmpeg-linux.sh
 # macOS: brew install ffmpeg@8; Windows: .\scripts\setup-ffmpeg-win.ps1
+
+# Launch the GUI editor (or use: make editor-release)
+cargo run --release -p kerframe-cli -- editor
+
+# CLI tools
 cargo run -p kerframe-cli -- encoders
 cargo run -p kerframe-cli -- probe clip.mp4
-cargo run -p kerframe-cli -- render project.kerframe.json out.mp4 --encoder libopenh264
+cargo run --release -p kerframe-cli -- render project.kerframe.json out.mp4 --encoder libopenh264
 ```
 
-## Документация
+## Documentation
 
-| Документ                                               | Содержание                                                    |
-| :----------------------------------------------------- | :------------------------------------------------------------ |
-| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)         | Границы системы, потоки, владение, координаты, цвет, лицензия |
-| [`docs/CORE_SCHEMA.md`](docs/CORE_SCHEMA.md)           | Модель данных, `.kerframe.json`, команды, транзакции          |
-| [`docs/MEDIA_AND_RENDER.md`](docs/MEDIA_AND_RENDER.md) | Декодер, шейдеры, экспорт, аудио, диагностика                 |
-| [`docs/DESIGN_SYSTEM.md`](docs/DESIGN_SYSTEM.md)       | Темы, раскладка UI, HUD и окно экспорта                       |
-| [`docs/MCP_SPEC.md`](docs/MCP_SPEC.md)                 | MCP-транспорт, `McpHost` и инструменты                        |
-| [`docs/ROADMAP.md`](docs/ROADMAP.md)                   | Фазы, чеклисты и Definition of Done                           |
+| Document | Contents |
+| :--- | :--- |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | System boundaries, data flow, ownership, coordinates, color, license |
+| [`docs/CORE_SCHEMA.md`](docs/CORE_SCHEMA.md) | Data model, `.kerframe.json`, commands, transactions |
+| [`docs/MEDIA_AND_RENDER.md`](docs/MEDIA_AND_RENDER.md) | Decoder, shaders, export, audio, diagnostics |
+| [`docs/DESIGN_SYSTEM.md`](docs/DESIGN_SYSTEM.md) | Themes, UI layout, HUD, and export window |
+| [`docs/MCP_SPEC.md`](docs/MCP_SPEC.md) | MCP transport, `McpHost`, and tools |
+| [`docs/ROADMAP.md`](docs/ROADMAP.md) | Phases, checklists, and Definition of Done |
+| [`CHANGELOG.md`](CHANGELOG.md) | Notable changes and release history |
 
-## Лицензия
+## License
 
-Код и документация — **MIT** (`LICENSE`). Официальные сборки используют LGPL-версию FFmpeg с динамической линковкой (без `libx264`/`libx265`). Подробности — в [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) 5.2.
+Source code and documentation are **MIT** (`LICENSE`). Official builds use dynamically linked LGPL FFmpeg (without `libx264`/`libx265`). See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) 5.2 for details.
 
-Уведомление `jpeg-encoder` (IJG)
+Screenshots include cropped and composited frames from [Sintel](https://durian.blender.org/about/), © 2010 Blender Foundation, licensed under [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).
+
+`jpeg-encoder` notice (IJG)
 
 > This software is based in part on the work of the Independent JPEG Group.

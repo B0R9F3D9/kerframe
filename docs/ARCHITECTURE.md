@@ -1,67 +1,67 @@
-# Kerframe — Архитектура и технические контракты
+# Kerframe — Architecture and Technical Contracts
 
-Границы системы, потоки, владение, координаты, цвет и лицензия. Детали модели — в [`CORE_SCHEMA.md`](CORE_SCHEMA.md), медиа и рендера — в [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md), UI — в [`DESIGN_SYSTEM.md`](DESIGN_SYSTEM.md), MCP — в [`MCP_SPEC.md`](MCP_SPEC.md).
+System boundaries, flows, ownership, coordinates, color, and licensing. Model details are in [`CORE_SCHEMA.md`](CORE_SCHEMA.md), media and rendering in [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md), UI in [`DESIGN_SYSTEM.md`](DESIGN_SYSTEM.md), MCP in [`MCP_SPEC.md`](MCP_SPEC.md).
 
-## 1. Продукт и границы
+## 1. Product and Boundaries
 
-**Kerframe** — кроссплатформенный десктопный NLE на Rust для повседневного монтажа (видео для веба, геймплей, короткие ролики), спроектированный для человека (GUI) и ИИ-агента (MCP) на едином таймлайне.
+**Kerframe** is a cross-platform desktop NLE in Rust for everyday editing (web video, gameplay, short clips), designed for a human (GUI) and an AI agent (MCP) on a single timeline.
 
-### Принципы
+### Principles
 
-1. **Единое пространство человек + агент:** все правки из UI и MCP проходят через `ProjectEngine::apply(Transaction)` с общей историей `Undo/Redo`.
-2. **Один процесс = один проект:** несколько проектов открываются независимыми экземплярами `kerframe`.
-3. **Единый пайплайн рендера:** превью, экспорт и MCP-рендер (`render_frame`/`render_frames_batch`/`render_contact_sheet`) используют один GPU-композитор и общие шейдеры.
-4. **Прозрачность:** пользователь видит GPU-бэкенд, декодер, энкодер, VRAM-кэш, тайминги стадий и ETA.
-5. **Нативный Rust UI и движок:** `iced` + `wgpu` + `rsmpeg` + `cpal`.
-6. **Темы и клавиатура:** JSON-темы (встроенные, включая `Shadcn Zinc`, и пользовательские), Command Palette (`DESIGN_SYSTEM.md` 2.1) и горячие клавиши.
+1. **One space for human + agent:** all edits from the UI and MCP go through `ProjectEngine::apply(Transaction)` with a shared `Undo/Redo` history.
+2. **One process = one project:** multiple projects are opened by independent `kerframe` instances.
+3. **Single render pipeline:** preview, export, and MCP rendering (`render_frame`/`render_frames_batch`/`render_contact_sheet`) use one GPU compositor and shared shaders.
+4. **Transparency:** the user sees the GPU backend, decoder, encoder, VRAM cache, stage timings, and ETA.
+5. **Native Rust UI and engine:** `iced` + `wgpu` + `rsmpeg` + `cpal`.
+6. **Themes and keyboard:** JSON themes (built-in, including `Shadcn Zinc`, and custom), Command Palette (`DESIGN_SYSTEM.md` 2.1), and hotkeys.
 
 ### Non-Goals
 
-- Захват экрана, вебкамеры или системного звука.
-- Встроенные ML/ASR/OCR/TTS: импортируются только `.srt`/`.ass`/JSON.
-- Встроенный 3D-движок: 3D-рендеры импортируются как видео с альфой или PNG-секвенции.
-- Мультипроектность в одном окне.
+- Screen, webcam, or system audio capture.
+- Built-in ML/ASR/OCR/TTS: only `.srt`/`.ass`/JSON import.
+- Built-in 3D engine: 3D renders are imported as video with alpha or PNG sequences.
+- Multiple projects in one window.
 
-## 2. Платформы и железо
+## 2. Platforms and Hardware
 
-- **Направление:** потребительские ПК и ноутбуки на `x86_64` и `arm64` с аппаратным GPU (дискретным или интегрированным/UMA) под Windows, macOS и Linux. Выбор графического API описан в разделе [«GPU-бэкенды редактора»](#gpu-бэкенды-редактора).
-- **Fallback:** software-адаптеры `wgpu` (`WARP` на Windows, `llvmpipe` на Linux) и software-кодеки LGPL-сборки (`libopenh264`/`libsvtav1`) для совместимости и CI.
-- **Целевые форматы:** 8/10-bit H.264, HEVC, AV1, ProRes/DNxHR; многодорожечные записи и VFR-клипы.
+- **Target:** consumer PCs and laptops on `x86_64` and `arm64` with a hardware GPU (discrete or integrated/UMA) on Windows, macOS, and Linux. Graphics API selection is described in ["Editor GPU Backends"](#editor-gpu-backends).
+- **Fallback:** `wgpu` software adapters (`WARP` on Windows, `llvmpipe` on Linux) and software codecs from the LGPL build (`libopenh264`/`libsvtav1`) for compatibility and CI.
+- **Target formats:** 8/10-bit H.264, HEVC, AV1, ProRes/DNxHR; multitrack recordings and VFR clips.
 
-## 3. Технологический стек
+## 3. Technology Stack
 
-| Слой           | Технологии                                                                             | Роль                                                                                                                              |
-| :------------- | :------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------- |
-| Язык           | Rust (Edition 2024, stable)                                                            | Вся кодовая база                                                                                                                  |
-| GUI            | `iced` 0.14+ (локальный патч `vendor/iced_wgpu`), двухслойный `Canvas`                 | Интерфейс, таймлайн, `shader::Primitive` плеера с `wgpu::TextureView` без копий, GPU-примитивы вейвформ/filmstrip                 |
-| GPU            | `wgpu` 27 + WGSL (`crates/kerframe-{render,design,ui}/shaders/*.wgsl`, `include_str!`) | Композитинг, конвертация цвета, эффекты, текст, превью и экспорт                                                                  |
-| Медиа          | `rsmpeg` (FFmpeg 8.x C API)                                                            | Декод, probe, HW-декод, аудио → `f32` PCM, `.peaks`, энкодер/муксер, прокси, remux; весь FFI/`unsafe` — в `kerframe-media`        |
-| Аудио          | `rubato`, `signalsmith-stretch`/WSOLA, `cpal`, `rtrb`                                  | DSP-микшер `f32`, ресемплинг/varispeed, pitch-preserved stretch, живой LUFS-метр и 2-pass нормализация, ducking, lock-free вывод  |
-| Текст          | `cosmic-text` + `tiny-skia`                                                            | Растеризация субтитров/плашек в `wgpu::Texture`                                                                                   |
-| Данные         | `serde`, `serde_json`                                                                  | `.kerframe.json`, команды, темы, настройки                                                                                        |
-| Диалоги файлов | `rfd` (асинхронный API)                                                                | Нативные диалоги `Open`/`Save As`/`Relink Missing Media`/`l3_cache_dir`/`Export Still Frame`/путь экспорта; не блокируют UI-поток |
-| MCP            | `rmcp`                                                                                 | Локальный сервер и async trait `McpHost`                                                                                          |
-| Асинхронность  | `tokio`, `rayon`, OS-треды                                                             | Фоновые задачи, IPC/MCP, декод, DSP, экспорт                                                                                      |
-| Диагностика    | `tracing`, `tracing-appender`, `directories`                                           | Ротация логов по сессиям, стартовый баннер, `kerframe doctor`, crash-recovery                                                     |
-| Аллокатор      | `mimalloc` (в `kerframe-cli`)                                                          | Снижение фрагментации и page-fault на 4K-потоках                                                                                  |
+| Layer | Technologies | Responsibility |
+| :--- | :--- | :--- |
+| Language | Rust (Edition 2024, stable) | Entire codebase |
+| GUI | `iced` 0.14+ (local patch `vendor/iced_wgpu`), two-layer `Canvas` | Interface, timeline, player `shader::Primitive` with `wgpu::TextureView` without copies, GPU waveform/filmstrip primitives |
+| GPU | `wgpu` 27 + WGSL (`crates/kerframe-{render,design,ui}/shaders/*.wgsl`, `include_str!`) | Compositing, color conversion, effects, text, preview, and export |
+| Media | `rsmpeg` (FFmpeg 8.x C API) | Decode, probe, HW decode, audio → `f32` PCM, `.peaks`, encoder/muxer, proxies, remux; all FFI/`unsafe` in `kerframe-media` |
+| Audio | `rubato`, `signalsmith-stretch`/WSOLA, `cpal`, `rtrb` | `f32` DSP mixer, resampling/varispeed, pitch-preserved stretch, live LUFS meter and 2-pass normalization, ducking, lock-free output |
+| Text | `cosmic-text` + `tiny-skia` | Rasterization of subtitles/overlays into `wgpu::Texture` |
+| Data | `serde`, `serde_json` | `.kerframe.json`, commands, themes, settings |
+| File dialogs | `rfd` (async API) | Native `Open`/`Save As`/`Relink Missing Media`/`l3_cache_dir`/`Export Still Frame`/export path dialogs; do not block the UI thread |
+| MCP | `rmcp` | Local server and async trait `McpHost` |
+| Async | `tokio`, `rayon`, OS threads | Background tasks, IPC/MCP, decode, DSP, export |
+| Diagnostics | `tracing`, `tracing-appender`, `directories` | Per-session log rotation, startup banner, `kerframe doctor`, crash recovery |
+| Allocator | `mimalloc` (in `kerframe-cli`) | Reduced fragmentation and page faults on 4K streams |
 
-### GPU-бэкенды редактора
+### Editor GPU Backends
 
-Для окна и превью редактор по умолчанию создаёт `wgpu::Instance` с одним бэкендом: Vulkan на Linux работает без инициализации EGL, DX12 на Windows — без загрузки Vulkan-слоёв.
+For the window and preview, the editor creates `wgpu::Instance` with a single backend by default: Vulkan on Linux works without EGL initialization; DX12 on Windows works without loading Vulkan layers.
 
-| Платформа             | Основной бэкенд | При ошибке инициализации                                                                                                                                                                |
-| :-------------------- | :-------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| macOS                 | Metal           | Редактор сообщает об ошибке без повторной попытки.                                                                                                                                      |
-| Windows               | DX12            | Редактор создаёт отдельный `wgpu::Instance` с Vulkan и заново выбирает совместимый с окном адаптер.                                                                                     |
-| Linux (Wayland и X11) | Vulkan          | Редактор пишет диагностику в лог. Для ручной проверки OpenGL ES доступен запуск `WGPU_BACKEND=gl make editor`. На NVIDIA под Wayland освобождение EGL при выходе может вызвать SIGSEGV. |
+| Platform | Primary backend | On initialization failure |
+| :--- | :--- | :--- |
+| macOS | Metal | The editor reports the error without retrying. |
+| Windows | DX12 | The editor creates a separate `wgpu::Instance` with Vulkan and selects a window-compatible adapter again. |
+| Linux (Wayland and X11) | Vulkan | The editor writes diagnostics to the log. For manual testing, OpenGL ES is available via `WGPU_BACKEND=gl make editor`. On NVIDIA under Wayland, releasing EGL on exit can cause SIGSEGV. |
 
-Переменная `WGPU_BACKEND` задаёт список бэкендов вместо платформенных настроек и отключает автоматическую повторную попытку. Если выбран программный адаптер (`wgpu::DeviceType::Cpu`), редактор пишет в лог предупреждение `WARN` с именем адаптера и бэкендом.
+The `WGPU_BACKEND` variable sets the backend list instead of platform settings and disables automatic retry. If a software adapter is selected (`wgpu::DeviceType::Cpu`), the editor logs a `WARN` message with the adapter name and backend.
 
-## 4. Workspace DAG и проводка крейтов
+## 4. Workspace DAG and Crate Wiring
 
-Граф крейтов ацикличен; нарушение зависимостей запрещено.
+The crate graph is acyclic; dependency violations are forbidden.
 
-### 4.1 Структура
+### 4.1 Structure
 
 ```text
 kerframe/
@@ -70,127 +70,127 @@ kerframe/
 ├── LICENSE                  # MIT
 ├── README.md
 ├── assets/
-│   ├── fonts/               # Встроенные шрифты (DESIGN_SYSTEM.md §1)
-│   └── themes/              # Встроенные JSON-темы
+│   ├── fonts/               # Built-in fonts (DESIGN_SYSTEM.md §1)
+│   └── themes/              # Built-in JSON themes
 ├── scripts/
-│   ├── check-ui.awk             # границы модулей kerframe-ui
-│   ├── ffmpeg8_rpath.rs         # общий build.rs-хелпер link-search/rpath для Linux-таргета
-│   ├── pkg-config-ffmpeg8.sh    # маршрутизация pkg-config на локальный FFmpeg 8.x (Linux/macOS)
-│   ├── setup-ffmpeg-linux.sh    # pinned LGPL shared FFmpeg 8.x для Linux x64
-│   └── setup-ffmpeg-win.ps1     # pinned LGPL shared FFmpeg 8.x для Windows x64
+│   ├── check-ui.awk             # kerframe-ui module boundaries
+│   ├── ffmpeg8_rpath.rs         # shared build.rs link-search/rpath helper for the Linux target
+│   ├── pkg-config-ffmpeg8.sh    # route pkg-config to local FFmpeg 8.x (Linux/macOS)
+│   ├── setup-ffmpeg-linux.sh    # pinned LGPL shared FFmpeg 8.x for Linux x64
+│   └── setup-ffmpeg-win.ps1     # pinned LGPL shared FFmpeg 8.x for Windows x64
 ├── vendor/
-│   ├── iced_graphics/           # локальный патч шрифтовой БД cosmic_text
-│   ├── iced_wgpu/               # локальный патч DeviceFactory и выбора адаптера
-│   └── bindgen/                 # shim bindgen 0.73.2 для rusty_ffmpeg 0.16.7 (слот 0.71.x)
+│   ├── iced_graphics/           # local patch of the cosmic_text font database
+│   ├── iced_wgpu/               # local patch of DeviceFactory and adapter selection
+│   └── bindgen/                 # bindgen 0.73.2 shim for rusty_ffmpeg 0.16.7 (0.71.x slot)
 ├── docs/
 └── crates/
-    ├── kerframe-core/       # Project, таймлайн, Transaction, Undo/Redo, pure JSON, runtime DTOs
-    ├── kerframe-media/      # rsmpeg: декод/probe/энкодер/муксер, HW, кэш, .peaks, прокси
-    ├── kerframe-render/     # wgpu-композитор, шейдеры, текст, GPU primitive outputs
-    ├── kerframe-audio/      # f32 DSP-микшер, rubato, cpal playback, offline-микс
-    ├── kerframe-session/    # persistence/recovery, автосохранение, импорт, превью, still-frame, экспорт, каналы управления
-    ├── kerframe-design/     # темы, стили, шрифты, общие виджеты и их WGSL
-    ├── kerframe-ui/         # Iced GUI, панели, диалоги, App, WGSL плеера и таймлайна
-    ├── kerframe-mcp/        # rmcp-сервер + async trait McpHost
-    └── kerframe-cli/        # бинарник kerframe, запуск редактора, CLI и реализация McpHost
+    ├── kerframe-core/       # Project, timeline, Transaction, Undo/Redo, pure JSON, runtime DTOs
+    ├── kerframe-media/      # rsmpeg: decode/probe/encoder/muxer, HW, cache, .peaks, proxies
+    ├── kerframe-render/     # wgpu compositor, shaders, text, GPU primitive outputs
+    ├── kerframe-audio/      # f32 DSP mixer, rubato, cpal playback, offline mix
+    ├── kerframe-session/    # persistence/recovery, autosave, import, preview, still-frame, export, control channels
+    ├── kerframe-design/     # themes, styles, fonts, shared widgets and their WGSL
+    ├── kerframe-ui/         # Iced GUI, panes, dialogs, App, player and timeline WGSL
+    ├── kerframe-mcp/        # rmcp server + async trait McpHost
+    └── kerframe-cli/        # kerframe binary, editor launch, CLI and McpHost implementation
 ```
 
-### 4.2 Матрица зависимостей
+### 4.2 Dependency Matrix
 
-Стрелка обозначает прямую зависимость внутри workspace. `make check-dag` сверяет состав workspace и проверяет дерево обычных зависимостей с `--all-features`.
+An arrow denotes a direct dependency within the workspace. `make check-dag` verifies the workspace membership and checks the normal dependency tree with `--all-features`.
 
-- `kerframe-core` → нет внутренних зависимостей (0 GPU / FFmpeg / Iced / MCP); модель, транзакции, JSON-сериализация и сериализуемые DTO без файлового I/O.
+- `kerframe-core` → no internal dependencies (0 GPU / FFmpeg / Iced / MCP); model, transactions, JSON serialization, and serializable DTOs without file I/O.
 - `kerframe-media` → `kerframe-core`.
 - `kerframe-audio` → `kerframe-core`.
-- `kerframe-render` → `kerframe-core` (без `kerframe-media`/FFmpeg).
-- `kerframe-mcp` → только `kerframe-core` (+ `rmcp`/`tokio`/`serde`; без GPU, FFmpeg, Iced, audio, UI).
+- `kerframe-render` → `kerframe-core` (no `kerframe-media`/FFmpeg).
+- `kerframe-mcp` → `kerframe-core` only (+ `rmcp`/`tokio`/`serde`; no GPU, FFmpeg, Iced, audio, UI).
 - `kerframe-session` → `kerframe-core`, `kerframe-media`, `kerframe-audio`, `kerframe-render`.
-- `kerframe-design` → нет внутренних зависимостей.
-- `kerframe-ui` → `kerframe-core`, `kerframe-render`, `kerframe-session`, `kerframe-design` (прямые `kerframe-media`/`kerframe-audio` запрещены).
+- `kerframe-design` → no internal dependencies.
+- `kerframe-ui` → `kerframe-core`, `kerframe-render`, `kerframe-session`, `kerframe-design` (direct `kerframe-media`/`kerframe-audio` dependencies are forbidden).
 - `kerframe-cli` → `kerframe-core`, `kerframe-media`, `kerframe-audio`, `kerframe-render`, `kerframe-session`, `kerframe-ui`, `kerframe-mcp`.
 
-### 4.3 Правила границ
+### 4.3 Boundary Rules
 
-- `kerframe-core` — чистые данные, валидация, транзакции, сериализуемые DTO и FFI-независимый контракт кадров (`FrameMeta`/`VideoFrame`/`FramePayload`/`FrameProvider` с `FrameError`); файловый I/O, persistence и recovery живут в `kerframe-session`. `ProjectEngine::apply` I/O не выполняет.
-- Весь FFI для `rsmpeg`/FFmpeg и `MediaError` изолированы в `kerframe-media`. `kerframe-render` получает `VideoFrame`/`FramePayload` из `kerframe-core`; `kerframe-audio` получает готовые `f32` PCM-блоки.
-- `kerframe-render` и `kerframe-audio` не зависят друг от друга: в превью их связывают `ProjectSnapshot` и `playhead_us`, в экспорте — `AudioSampleSource`-адаптер.
-- `kerframe-session` предоставляет сервисы без GUI. В дереве зависимостей запрещены `iced*`, `kerframe-design`, `kerframe-ui`, `kerframe-mcp`, `rmcp`, `rfd`, `clap` и `anyhow`.
-- `kerframe-design` поставляет общие виджеты, стили и темы без зависимостей от `kerframe-*`. CLI получает дизайн-систему через UI.
-- `kerframe-ui` не зависит от `kerframe-cli`, `kerframe-mcp` и `rmcp`. Внутренние уровни и правила импорта описаны в [AGENTS.md](../AGENTS.md).
-- Единственный бинарник — `kerframe` в `kerframe-cli`; библиотечные крейты не содержат `main`.
+- `kerframe-core` — pure data, validation, transactions, serializable DTOs, and the FFI-independent frame contract (`FrameMeta`/`VideoFrame`/`FramePayload`/`FrameProvider` with `FrameError`); file I/O, persistence, and recovery live in `kerframe-session`. `ProjectEngine::apply` performs no I/O.
+- All FFI for `rsmpeg`/FFmpeg and `MediaError` are isolated in `kerframe-media`. `kerframe-render` receives `VideoFrame`/`FramePayload` from `kerframe-core`; `kerframe-audio` receives ready `f32` PCM blocks.
+- `kerframe-render` and `kerframe-audio` do not depend on each other: in preview they are connected by `ProjectSnapshot` and `playhead_us`, in export by the `AudioSampleSource` adapter.
+- `kerframe-session` provides services without a GUI. The dependency tree forbids `iced*`, `kerframe-design`, `kerframe-ui`, `kerframe-mcp`, `rmcp`, `rfd`, `clap`, and `anyhow`.
+- `kerframe-design` supplies shared widgets, styles, and themes without dependencies on `kerframe-*`. The CLI receives the design system through the UI.
+- `kerframe-ui` does not depend on `kerframe-cli`, `kerframe-mcp`, or `rmcp`. Internal layers and import rules are described in [AGENTS.md](../AGENTS.md).
+- The only binary is `kerframe` in `kerframe-cli`; library crates contain no `main`.
 
-### 4.4 `McpHost` и оркестрация экспорта
+### 4.4 `McpHost` and Export Orchestration
 
-- **Общие DTO (`kerframe-core`):** `ExportConfig`, `ExportPreset`, `ExportCommand`, `ExportStatus`, `EncoderInfo` (модуль `export`), `AudioPeaks` и контракт кадров (`FrameMeta`/`VideoFrame`/`FramePayload`/`FrameProvider`/`FrameError`, модуль `frames`), `AppSettings`/`HardwareSettings` (модуль `settings`), `TelemetryStore`/`TelemetrySnapshot` (модуль `telemetry`). Поля — в [`CORE_SCHEMA.md`](CORE_SCHEMA.md) 3.7.
-- **MCP:** в режиме редактора `kerframe-cli` запускает `kerframe_mcp::start_server` в фоновой задаче Tokio. `GuiMcpHost` реализует `McpHost` и передаёт запросы через `kerframe_session::control::Bridge` в управляющий контур UI. Он владеет `ProjectEngine` и применяет транзакции с `EditSource::Agent`. Контракт headless-режима и каналов описан в [MCP_SPEC.md](MCP_SPEC.md) §1.
-- **Экспорт:** `kerframe-session::export` определяет `AudioSampleSource` (блоки `f32` PCM в частоте/канальности проекта) и владеет развязанным 3-стадийным циклом `Decode → GPU Composite → Encode + Mux` (`kerframe_session::export::native`), который вызывает `MediaEncoder` из `kerframe-media` и `Compositor` из `kerframe-render`, после чего сводит видео/PCM в контейнер. `kerframe_session::ExportService` создаёт адаптер над offline-микшером `kerframe-audio`, собирает зависимости, запускает/отменяет задачу и прокидывает `ExportStatus` в UI и MCP.
-- **GUI-экспорт:** `kerframe-cli` создаёт `ExportService` и передаёт редактору `kerframe_session::ExportBridge`. UI публикует `ExportProjectSnapshot`, отправляет `ExportCommand` по каналу `mpsc` и получает события `ExportStatus`.
+- **Shared DTOs (`kerframe-core`):** `ExportConfig`, `ExportPreset`, `ExportCommand`, `ExportStatus`, `EncoderInfo` (module `export`), `AudioPeaks`, and the frame contract (`FrameMeta`/`VideoFrame`/`FramePayload`/`FrameProvider`/`FrameError`, module `frames`), `AppSettings`/`HardwareSettings` (module `settings`), `TelemetryStore`/`TelemetrySnapshot` (module `telemetry`). Fields are in [`CORE_SCHEMA.md`](CORE_SCHEMA.md) 3.7.
+- **MCP:** in editor mode, `kerframe-cli` starts `kerframe_mcp::start_server` in a Tokio background task. `GuiMcpHost` implements `McpHost` and routes requests through `kerframe_session::control::Bridge` to the UI control loop. It owns `ProjectEngine` and applies transactions with `EditSource::Agent`. The headless mode and channel contract is described in [MCP_SPEC.md](MCP_SPEC.md) §1.
+- **Export:** `kerframe-session::export` defines `AudioSampleSource` (`f32` PCM blocks at the project sample rate/channel count) and owns the decoupled 3-stage loop `Decode → GPU Composite → Encode + Mux` (`kerframe_session::export::native`), which calls `MediaEncoder` from `kerframe-media` and `Compositor` from `kerframe-render`, then muxes video/PCM into the container. `kerframe_session::ExportService` creates an adapter over the `kerframe-audio` offline mixer, assembles dependencies, starts/cancels the task, and propagates `ExportStatus` to the UI and MCP.
+- **GUI export:** `kerframe-cli` creates `ExportService` and passes `kerframe_session::ExportBridge` to the editor. The UI publishes `ExportProjectSnapshot`, sends `ExportCommand` over an `mpsc` channel, and receives `ExportStatus` events.
 
-## 5. Технические контракты
+## 5. Technical Contracts
 
-### 5.1 `wgpu`, `iced_wgpu` и GPU-контекст рендера
+### 5.1 `wgpu`, `iced_wgpu`, and the GPU Render Context
 
-- **Версия и GPU-контекст:** версия `wgpu` из `[workspace.dependencies]` совпадает с `iced_wgpu`. В GUI локальный патч `vendor/iced_wgpu` (`iced_wgpu 0.14`, pinned к `wgpu 27`) после создания окна выбирает surface-совместимый `Adapter` по `settings.json.hardware.gpu_adapter` (`DESIGN_SYSTEM.md` 3) и вызывает `DeviceFactory` из `kerframe-render`, создающую единые `wgpu::Device`/`Queue`. Локальный патч `vendor/iced_graphics` держит шрифтовую БД `cosmic_text` без сканирования системных шрифтов на старте (загрузка в фоновом потоке). UI, `Compositor`, `PreviewRenderer` и MCP-рендер работают на одном устройстве и очереди; кадр превью передаётся в `PlayerPrimitive` как `wgpu::TextureView` без копий. Отдельный изолированный `GpuContext` создаётся на время фонового экспорта; headless CLI/MCP и golden-frame тесты используют один контекст. Политика выбора адаптера, лимиты и HAL-контракты — [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) 2.1/2.3.
-- **Превью:** `PreviewRenderer`-воркер владеет `Compositor`, кэшами и 4-слотовым GPU-кольцом; в playback рендерит к `next_vsync_us`, `Primitive::prepare()` забирает готовый кадр и ставит latest-wins `PreviewRequest` в паузе/скраббинге; `BackgroundPacer` ограничивает фоновые GPU-задачи. Детали — [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) 2.1.
-- **Экспорт и `render_*`:** фоновый экспорт идёт на изолированном `GpuContext`, создаваемом на время задачи. `render_frame`/`render_frames_batch`/`render_contact_sheet` работают на UI-контексте (в headless — на единственном контексте) в `quality_tier = HighQuality`, координируются с экспортом через `ResourceBroker` и обслуживаются с per-frame yield; каждый фоновый рендер (`render_*`, `export_still_frame`) использует отдельный `Compositor` с собственными `work_texture` и staging-пулом. Ограничения `max_width`/`tile_width` и лимиты `times_us` — [`MCP_SPEC.md`](MCP_SPEC.md) 2.
-- **GPU-ресурсы и zero-copy:** `FramePayload::Gpu(ExternalSurface)` в `kerframe-core` несёт FFI-free дескриптор `{ format, width, height, handle_id: u64 }`; нативный ресурс (`OwnedAvFrame`, fence/semaphore/shared event) удерживается в `kerframe-media`/`kerframe-render` до `PollType::WaitForSubmissionIndex`/`on_submitted_work_done`. Для UI-превью decode fence ожидается в фоновом потоке декодера до публикации `ExternalSurface`; на изолированном экспортном контексте допустим GPU-side wait. Платформенные пути, HAL-требования и пересоздание HW-сессии VideoToolbox — [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) 2.3.
-- **Пайплайн и ресурсы:** `Compositor` собирает `RenderDag` (`SourceFrame`/`PreFx`/`LayerComposite`/`SpatialFx`/`Transition`/`Adjustment`) в `Composite(BaseVideoStack, OverlayStack)`, разрешает `FramePtsIndex` до декодера, выполняет occlusion culling и компилирует `Vec<RenderPassOp>` с `Transient Texture Pool`; простой непрозрачный кадр может идти через 1-слойный `YUV → YUV` fast path. `ResourceBroker` — конкретная потокобезопасная структура в `kerframe-core`: координирует HW-сессии декода/энкода, `VramBudget` (DPB + телеметрия ОС), `IoBudget` и закрывает HW-сессии превью при старте экспорта. Бюджеты L1/L2/L3, UMA-пул и формат кэшей — [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) 5.
-- **Единый рендер и ошибки:** превью, экспорт и MCP-рендер используют общий `Compositor` и шейдеры и совпадают в пределах golden-frame допусков. На Windows экспорт идёт только через `wgpu DX12`: нативный `AV_PIX_FMT_D3D12` либо один Shared NT Handle на финальном кольце 3–4 `NV12`/`P010`-текстур (промежуточные `Rgba16Float` остаются в DX12 с DCC), иначе pinned staging; macOS/Linux — Tier 1/2 (`MEDIA_AND_RENDER.md` 2.3). При `DeviceLost` на UI-контексте GPU callback сохраняет событие и будит подписчиков; однократный handler пишет recovery-дамп и запускает контролируемый перезапуск окна без restart-loop; потеря экспортного `GpuContext` затрагивает только текущую задачу. Детали — [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) 2.1.
+- **Version and GPU context:** the `wgpu` version from `[workspace.dependencies]` matches `iced_wgpu`. In the GUI, the local patch `vendor/iced_wgpu` (`iced_wgpu 0.14`, pinned to `wgpu 27`), after window creation, selects a surface-compatible `Adapter` using `settings.json.hardware.gpu_adapter` (`DESIGN_SYSTEM.md` 3) and invokes the `DeviceFactory` from `kerframe-render`, which creates unified `wgpu::Device`/`Queue`. The local patch `vendor/iced_graphics` keeps the `cosmic_text` font database without scanning system fonts at startup (loading in a background thread). The UI, `Compositor`, `PreviewRenderer`, and MCP rendering run on one device and queue; the preview frame is passed to `PlayerPrimitive` as a `wgpu::TextureView` without copies. A separate isolated `GpuContext` is created for the duration of background export; headless CLI/MCP and golden-frame tests use a single context. Adapter selection policy, limits, and HAL contracts are in [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) 2.1/2.3.
+- **Preview:** the `PreviewRenderer` worker owns the `Compositor`, caches, and a 4-slot GPU ring; during playback it renders to `next_vsync_us`, `Primitive::prepare()` takes the ready frame and issues a latest-wins `PreviewRequest` while paused/scrubbing; `BackgroundPacer` throttles background GPU tasks. Details are in [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) 2.1.
+- **Export and `render_*`:** background export runs on an isolated `GpuContext` created for the duration of the task. `render_frame`/`render_frames_batch`/`render_contact_sheet` run on the UI context (in headless, on the single context) with `quality_tier = HighQuality`, coordinate with export via `ResourceBroker`, and are serviced with a per-frame yield; each background render (`render_*`, `export_still_frame`) uses a separate `Compositor` with its own `work_texture` and staging pool. Constraints on `max_width`/`tile_width` and `times_us` limits are in [`MCP_SPEC.md`](MCP_SPEC.md) 2.
+- **GPU resources and zero-copy:** `FramePayload::Gpu(ExternalSurface)` in `kerframe-core` carries an FFI-free descriptor `{ format, width, height, handle_id: u64 }`; the native resource (`OwnedAvFrame`, fence/semaphore/shared event) is retained in `kerframe-media`/`kerframe-render` until `PollType::WaitForSubmissionIndex`/`on_submitted_work_done`. For UI preview, the decode fence is awaited in the decoder's background thread before publishing `ExternalSurface`; on the isolated export context, a GPU-side wait is allowed. Platform paths, HAL requirements, and VideoToolbox HW session recreation are in [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) 2.3.
+- **Pipeline and resources:** `Compositor` builds a `RenderDag` (`SourceFrame`/`PreFx`/`LayerComposite`/`SpatialFx`/`Transition`/`Adjustment`) into `Composite(BaseVideoStack, OverlayStack)`, resolves `FramePtsIndex` before the decoder, performs occlusion culling, and compiles `Vec<RenderPassOp>` with a `Transient Texture Pool`; a simple opaque frame can take the 1-layer `YUV → YUV` fast path. `ResourceBroker` is a concrete thread-safe structure in `kerframe-core`: it coordinates decode/encode HW sessions, `VramBudget` (DPB + OS telemetry), and `IoBudget`, and closes preview HW sessions when export starts. L1/L2/L3 budgets, the UMA pool, and cache formats are in [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) 5.
+- **Unified rendering and errors:** preview, export, and MCP rendering use the shared `Compositor` and shaders and match within golden-frame tolerances. On Windows, export runs only through `wgpu DX12`: native `AV_PIX_FMT_D3D12` or a single Shared NT Handle on the final ring of 3–4 `NV12`/`P010` textures (intermediate `Rgba16Float` stay in DX12 with DCC), otherwise pinned staging; macOS/Linux — Tier 1/2 (`MEDIA_AND_RENDER.md` 2.3). On `DeviceLost` in the UI context, the GPU callback saves the event and wakes subscribers; a one-shot handler writes a recovery dump and triggers a controlled window restart without a restart loop; loss of the export `GpuContext` affects only the current task. Details are in [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) 2.1.
 
-### 5.2 `rsmpeg`, FFmpeg и лицензирование
+### 5.2 `rsmpeg`, FFmpeg, and Licensing
 
-- **Медиа-бэкенд:** `rsmpeg 0.18` / FFmpeg 8.x (`rusty_ffmpeg 0.16.7+ffmpeg.8`, FFmpeg 9.x не линкуется). Probe, автодетект энкодеров, декод, энкодер/муксер, прокси и Fast Lossless remux выполняются через API FFmpeg; `ffmpeg`/`ffprobe` CLI не являются зависимостью релиза.
-- **Биндинги:** `rusty_ffmpeg 0.16.7+ffmpeg.8` требует `bindgen ^0.71`, но `bindgen 0.71` с `libclang 23` генерирует непрозрачные FFmpeg-структуры (`AVFormatContext`, `AVBitStreamFilter`); в `[patch.crates-io]` подключён `vendor/bindgen` (версия `0.71.1`, реэкспорт `bindgen 0.73.2`), поэтому биндинги генерируются из заголовков установленного FFmpeg на каждой ОС. Нужны `libclang`/`clang` для bindgen и заголовки/библиотеки FFmpeg 8.x.
-- **Линковка:** динамическая к локальному FFmpeg 8.x через `pkg-config` на Linux/macOS; `.cargo/config.toml` направляет `pkg-config` через `scripts/pkg-config-ffmpeg8.sh` на `FFMPEG8_PREFIX`, `~/.local/share/kerframe/ffmpeg8`, `/opt/ffmpeg8` или Homebrew `ffmpeg@8`. `scripts/setup-ffmpeg-linux.sh` ставит pinned LGPL shared FFmpeg 8.x в `~/.local/share/kerframe/ffmpeg8`, проверяет SHA-256/артефакты и переписывает `prefix=` в `.pc`; `scripts/setup-ffmpeg-win.ps1` делает то же для Windows x64 и настраивает `FFMPEG_LIBS_DIR`, `FFMPEG_INCLUDE_DIR`, `FFMPEG_LINK_MODE=dynamic`. `Makefile` экспортирует `PKG_CONFIG_PATH`/`PATH` и на Linux `LD_LIBRARY_PATH`. На Linux сборочные скрипты `kerframe-media`, `kerframe-session`, `kerframe-ui` и `kerframe-cli` подключают `scripts/ffmpeg8_rpath.rs` и добавляют `rustc-link-search=native=<libdir>` и dev-`rpath` на `libdir` FFmpeg 8 (при `KERFRAME_RELEASE_BUILD=1` — `$ORIGIN/lib`), чтобы `-L /usr/lib` от других pkg-config зависимостей не выбирал системный FFmpeg 9. Нужны `pkg-config` и заголовки/библиотеки FFmpeg 8.x.
-- **Опции энкодера:** CLI принимает пары `--ffmpeg-arg -имя --ffmpeg-arg значение` и `--encoder-option имя=значение`. При совпадении ключей после удаления ведущего дефиса и суффикса `:v` приоритет имеет `--encoder-option`. Дополнительные параметры передаются через `ExportConfig.encoder_options: BTreeMap<String, String>` в `AVDictionary` (`av_opt_set` при открытии кодека/контейнера). Остаток нераспознанных ключей после `avcodec_open2`/`avformat_write_header` логируется как `WARN`, а для внутренних опций `MediaEncoder` отклоняется тестом.
-- **Лицензия:** исходный код и документация — MIT (`LICENSE`). Официальные бинарные релизы используют LGPL-сборку FFmpeg с динамической линковкой (HW-энкодеры NVENC/AMF/QSV/VideoToolbox/VAAPI и software `libopenh264`/`libsvtav1`); `libx264`/`libx265` в них отсутствуют. GPLv3-сборка FFmpeg допустима только локально при соблюдении GPLv3 для этой сборки.
-- **Безопасность FFI:** размеры кадра ограничиваются (`max_pixels = 16384 * 16384`), проверяются `linesize`/указатели, повреждённый кадр (`AV_FRAME_FLAG_CORRUPT`) логируется; `AV_EF_EXPLODE` в продакшн-декодерах не используется, один `AVCodecContext` не разделяется между потоками; опасные пробы HW-кодеков/энкодеров и импорт битых файлов выполняются в self-spawn процессе `kerframe --internal-*` (детали — [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) 1.2 и 4).
+- **Media backend:** `rsmpeg 0.18` / FFmpeg 8.x (`rusty_ffmpeg 0.16.7+ffmpeg.8`, FFmpeg 9.x is not linked). Probe, encoder autodetection, decode, encoder/muxer, proxies, and Fast Lossless remux are performed through the FFmpeg API; the `ffmpeg`/`ffprobe` CLIs are not release dependencies.
+- **Bindings:** `rusty_ffmpeg 0.16.7+ffmpeg.8` requires `bindgen ^0.71`, but `bindgen 0.71` with `libclang 23` generates opaque FFmpeg structures (`AVFormatContext`, `AVBitStreamFilter`); `[patch.crates-io]` includes `vendor/bindgen` (version `0.71.1`, re-exporting `bindgen 0.73.2`), so bindings are generated from the headers of the installed FFmpeg on each OS. Requires `libclang`/`clang` for bindgen and FFmpeg 8.x headers/libraries.
+- **Linking:** dynamic against local FFmpeg 8.x via `pkg-config` on Linux/macOS; `.cargo/config.toml` routes `pkg-config` through `scripts/pkg-config-ffmpeg8.sh` to `FFMPEG8_PREFIX`, `~/.local/share/kerframe/ffmpeg8`, `/opt/ffmpeg8`, or Homebrew `ffmpeg@8`. `scripts/setup-ffmpeg-linux.sh` installs pinned LGPL shared FFmpeg 8.x into `~/.local/share/kerframe/ffmpeg8`, verifies SHA-256/artifacts, and rewrites `prefix=` in `.pc`; `scripts/setup-ffmpeg-win.ps1` does the same for Windows x64 and configures `FFMPEG_LIBS_DIR`, `FFMPEG_INCLUDE_DIR`, `FFMPEG_LINK_MODE=dynamic`. The `Makefile` exports `PKG_CONFIG_PATH`/`PATH` and, on Linux, `LD_LIBRARY_PATH`. On Linux, the build scripts of `kerframe-media`, `kerframe-session`, `kerframe-ui`, and `kerframe-cli` include `scripts/ffmpeg8_rpath.rs` and add `rustc-link-search=native=<libdir>` and dev `rpath` to the FFmpeg 8 `libdir` (with `KERFRAME_RELEASE_BUILD=1` — `$ORIGIN/lib`), so `-L /usr/lib` from other pkg-config dependencies does not select system FFmpeg 9. Requires `pkg-config` and FFmpeg 8.x headers/libraries.
+- **Encoder options:** the CLI accepts pairs `--ffmpeg-arg -name --ffmpeg-arg value` and `--encoder-option name=value`. When keys collide after stripping the leading hyphen and the `:v` suffix, `--encoder-option` takes precedence. Additional parameters are passed via `ExportConfig.encoder_options: BTreeMap<String, String>` into `AVDictionary` (`av_opt_set` when opening the codec/container). Remaining unrecognized keys after `avcodec_open2`/`avformat_write_header` are logged as `WARN`, and for internal `MediaEncoder` options are rejected by a test.
+- **License:** source code and documentation are MIT (`LICENSE`). Official binary releases use the LGPL FFmpeg build with dynamic linking (HW encoders NVENC/AMF/QSV/VideoToolbox/VAAPI and software `libopenh264`/`libsvtav1`); `libx264`/`libx265` are absent from them. A GPLv3 FFmpeg build is permitted locally only with GPLv3 compliance for that build.
+- **FFI safety:** frame dimensions are bounded (`max_pixels = 16384 * 16384`), `linesize`/pointers are validated, and a corrupted frame (`AV_FRAME_FLAG_CORRUPT`) is logged; `AV_EF_EXPLODE` is not used in production decoders, a single `AVCodecContext` is not shared between threads; risky HW codec/encoder probes and import of corrupted files are performed in a self-spawned `kerframe --internal-*` process (details in [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) 1.2 and 4).
 
-### 5.3 Система координат и масштабирование
+### 5.3 Coordinate System and Scaling
 
-- **База:** нормализованные координаты относительно центра холста: `(0, 0)` — центр, `(-1, -1)` — левый верхний угол видимого холста, `(+1, +1)` — правый нижний, `+x` вправо, `+y` вниз. `position` не ограничивается и может выходить за `[-1; 1]`.
-- **Якорь (`anchor`):** доли `[0.0; 1.0]` локальных границ слоя; по умолчанию `(0.5, 0.5)`.
-- **Кроп (`crop`):** доли `[0.0; 1.0]` для сторон нетрансформированного логического слоя; сумма противоположных сторон `< 1.0`.
-- **Масштаб и посадка:** `scale = 1.0` — 100%; `fit: Contain` (по умолчанию, вписывание без искажения с полями) или `Cover` (заполнение холста без искажения с обрезкой краёв). Логический размер слоя определяется геометрией исходника и холста и не зависит от разрешения прокси/превью.
-- Рендерер пересчитывает нормализованные величины в пиксели конкретного фреймбуфера; смена превью, прокси, холста (`16:9 → 9:16`) не переписывает координаты, кропы и кейфреймы.
+- **Base:** normalized coordinates relative to the canvas center: `(0, 0)` is the center, `(-1, -1)` is the top-left corner of the visible canvas, `(+1, +1)` is the bottom-right, `+x` points right, `+y` down. `position` is unbounded and may extend beyond `[-1; 1]`.
+- **Anchor (`anchor`):** fractions `[0.0; 1.0]` of the layer's local bounds; default `(0.5, 0.5)`.
+- **Crop (`crop`):** fractions `[0.0; 1.0]` for the sides of the untransformed logical layer; the sum of opposite sides `< 1.0`.
+- **Scale and fit:** `scale = 1.0` is 100%; `fit: Contain` (default, fit without distortion with letterboxing) or `Cover` (fill the canvas without distortion while cropping edges). The logical size of a layer is determined by the source and canvas geometry and does not depend on the proxy/preview resolution.
+- The renderer converts normalized values to the pixels of a specific framebuffer; changing preview, proxy, or canvas (`16:9 → 9:16`) does not rewrite coordinates, crops, or keyframes.
 
-### 5.4 Цвет и альфа
+### 5.4 Color and Alpha
 
-- **Рабочее пространство композитора:** `Rgba16Float`, linear light, premultiplied alpha. 1-слойный YUV→YUV fast path ([`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) 2.2) обходит `work_texture`/`Rgba16Float` для простого непрозрачного кадра и даёт эквивалентный результат в golden-frame тестах. Ограничение линейных значений и замена `Inf`/`NaN` — [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) 2.2.
-- **Грейд и `.cube` LUT:** `Exposure` и `White Balance` (`temperature`/`tint`) считаются в linear light. `Contrast`, `Saturation`, `Lift`/`Gamma`/`Gain` и 3D LUT — display-referred операции: `linear → working-gamma (sRGB/BT.709 или PQ/HLG) → apply → linear`; порядок `Exposure → White Balance → Contrast → LGG → Saturation → LUT`, contrast вокруг pivot `0.5`, LGG `pow(max(in * gain + lift, 0), 1 / gamma)`. `.cube` применяется в своём domain, `DOMAIN_MIN`/`DOMAIN_MAX` ограничиваются; отсутствующий LUT даёт identity. Полупрозрачный слой проходит `unpremultiply → цепочка → re-premultiply`; `ChromaKey` переводит unpremultiplied цвет через sRGB OETF в BT.709 `Y'CbCr`. Детали — [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) 2.2.
-- **Вход и выход:** матрица по метаданным (`BT.709` HD, `BT.601` SD, `BT.2020`, `Display P3` → `BT.709`), диапазон `Limited`/`Full`, transfer (sRGB EOTF, PQ EOTF, BT.2100 HLG inverse OETF + OOTF); `P010` — `sample << 6` без CPU-нормализации; хрома со смещением `AVFrame.chroma_location`; `logical_dims`/`crop_origin`/`uv_clamp_min`/`uv_clamp_max` передаются явно. Выход — display-referred sRGB OETF, BT.709 `Y'CbCr`, Limited range и NCLC-теги для совпадения тона с системным проигрывателем macOS (`sRGB 1-13-1`, QuickTime-вариант `1-1-1` только с компенсацией gamma shift). Детали форматов, Tier 1/2/3 и IGN-дизеринга — [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) 2.1–2.2.
-- **Альфа и macOS Display P3:** композит для YUV сводится в непрозрачный кадр, `RGBA8` экспорт возвращает straight alpha с порогом `a > 1/512`; превью-слот `Rgba8UnormSrgb` хранит sRGB-кодированный линейный premultiplied RGB. На macOS дисплеи работают в P3; `CAMetalLayer` окна превью явно использует `sRGB`, иначе цвета выглядят перенасыщенными относительно экспорта. Настройка выполняется хуком `surface_ready` в `iced_wgpu` до первого кадра и повторяется через `iced::window::run`.
+- **Compositor working space:** `Rgba16Float`, linear light, premultiplied alpha. The 1-layer YUV→YUV fast path ([`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) 2.2) bypasses `work_texture`/`Rgba16Float` for a simple opaque frame and yields an equivalent result in golden-frame tests. Linear value clamping and `Inf`/`NaN` replacement are in [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) 2.2.
+- **Grade and `.cube` LUT:** `Exposure` and `White Balance` (`temperature`/`tint`) are computed in linear light. `Contrast`, `Saturation`, `Lift`/`Gamma`/`Gain`, and 3D LUT are display-referred operations: `linear → working-gamma (sRGB/BT.709 or PQ/HLG) → apply → linear`; the order is `Exposure → White Balance → Contrast → LGG → Saturation → LUT`, contrast around pivot `0.5`, LGG `pow(max(in * gain + lift, 0), 1 / gamma)`. `.cube` is applied in its own domain, `DOMAIN_MIN`/`DOMAIN_MAX` are clamped; a missing LUT yields identity. A semi-transparent layer goes through `unpremultiply → chain → re-premultiply`; `ChromaKey` converts the unpremultiplied color through the sRGB OETF into BT.709 `Y'CbCr`. Details are in [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) 2.2.
+- **Input and output:** matrix from metadata (`BT.709` HD, `BT.601` SD, `BT.2020`, `Display P3` → `BT.709`), `Limited`/`Full` range, transfer (sRGB EOTF, PQ EOTF, BT.2100 HLG inverse OETF + OOTF); `P010` — `sample << 6` without CPU normalization; chroma with `AVFrame.chroma_location` offset; `logical_dims`/`crop_origin`/`uv_clamp_min`/`uv_clamp_max` are passed explicitly. Output — display-referred sRGB OETF, BT.709 `Y'CbCr`, Limited range, and NCLC tags to match tone with the macOS system player (`sRGB 1-13-1`, variant `1-1-1` only with gamma shift compensation). Format details, Tier 1/2/3, and IGN dithering are in [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) 2.1–2.2.
+- **Alpha and macOS Display P3:** YUV compositing resolves into an opaque frame, `RGBA8` export returns straight alpha with threshold `a > 1/512`; the preview slot `Rgba8UnormSrgb` stores sRGB-encoded linear premultiplied RGB. On macOS, displays run in P3; the preview window's `CAMetalLayer` explicitly uses `sRGB`, otherwise colors look oversaturated relative to export. The setting is applied by the `surface_ready` hook in `iced_wgpu` before the first frame and repeated via `iced::window::run`.
 
-### 5.5 Потоки, владение и A/V sync
+### 5.5 Threads, Ownership, and A/V Sync
 
-- **Владелец состояния:** `ProjectEngine` живёт в единственном управляющем контуре (`kerframe-ui` или headless `kerframe-cli`) и монопольно владеет `Project`, `Undo/Redo` и `revision`. После `apply` публикуется `Arc<ProjectSnapshot>` и `ProjectEvent`; подписчики работают только со снэпшотами. `Project` и `Undo/Redo` используют структурное разделение (`Arc<Track>`/`Arc<Asset>`/`Arc<Clip>`), лимит истории 200 шагов. Контракт — [`CORE_SCHEMA.md`](CORE_SCHEMA.md) 4.2–4.3.
-- **Декод и экспорт:** `VideoFrame { meta, payload }` содержит `FramePayload::Cpu(Arc<CpuPlanes>)`/`Gpu(ExternalSurface)`; видеослои превью декодирует `MediaScheduler`, аудио/миниатюры/прокси имеют отдельные очереди, лимиты координирует `ResourceBroker` (§5.1). Экспорт идёт на изолированном `GpuContext` 3-стадийным конвейером `Decode → GPU Composite → Encode + Mux`; детали стадий, LUFS Pass 1/2 и readback — [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) 1.1 и 2.1.
-- **Аудио и мастер-клок:** `kerframe-audio` наполняет lock-free `rtrb`; `cpal` callback только читает сэмплы и публикует inline `Seqlock<ClockState>` (`Copy`-структура в статической памяти, без `Arc`/аллокаций/мьютексов/syscalls/логирования). Публикация арбитрируется CAS-захватом write-guard; позиция интерполируется между колбэками по монотонным часам с вычетом задержки вывода. Поля `ClockState`, формула `playhead_us`, `DevicePlayback`, `ReconfigureAudio` и reconnect — [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) 3.
-- **Каналы:** `crossbeam-channel`/`flume` для медиа-воркеров, `rtrb` для аудио-callback, `tokio::sync::mpsc` для IPC/MCP и управления.
-- **Время и PTS:** потоки контейнера нормализуются к общей базе, PTS сводятся в микросекунды; выбор кадра для CFR/VFR — [`CORE_SCHEMA.md`](CORE_SCHEMA.md) 2.1–2.2. `FramePtsIndex` строится из `moov`-атома MP4/MOV или лениво из заголовков пакетов с кэшем `.ptsidx` (детали — [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) 1.1).
+- **State owner:** `ProjectEngine` lives in the single control loop (`kerframe-ui` or headless `kerframe-cli`) and exclusively owns `Project`, `Undo/Redo`, and `revision`. After `apply`, an `Arc<ProjectSnapshot>` and `ProjectEvent` are published; subscribers work only with snapshots. `Project` and `Undo/Redo` use structural sharing (`Arc<Track>`/`Arc<Asset>`/`Arc<Clip>`), history limit 200 steps. Contract — [`CORE_SCHEMA.md`](CORE_SCHEMA.md) 4.2–4.3.
+- **Decode and export:** `VideoFrame { meta, payload }` contains `FramePayload::Cpu(Arc<CpuPlanes>)`/`Gpu(ExternalSurface)`; preview video layers are decoded by `MediaScheduler`, audio/thumbnails/proxies have separate queues, limits are coordinated by `ResourceBroker` (§5.1). Export runs on an isolated `GpuContext` with the 3-stage pipeline `Decode → GPU Composite → Encode + Mux`; stage details, LUFS Pass 1/2, and readback are in [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) 1.1 and 2.1.
+- **Audio and master clock:** `kerframe-audio` fills lock-free `rtrb`; the `cpal` callback only reads samples and publishes an inline `Seqlock<ClockState>` (`Copy` struct in static memory, with no `Arc`/allocations/mutexes/syscalls/logging). Publication is arbitrated by a CAS-acquired write guard; the position is interpolated between callbacks using monotonic clocks minus output latency. `ClockState` fields, the `playhead_us` formula, `DevicePlayback`, `ReconfigureAudio`, and reconnect are in [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) 3.
+- **Channels:** `crossbeam-channel`/`flume` for media workers, `rtrb` for the audio callback, `tokio::sync::mpsc` for IPC/MCP and control.
+- **Time and PTS:** container streams are normalized to a common base, PTS are converted to microseconds; frame selection for CFR/VFR is in [`CORE_SCHEMA.md`](CORE_SCHEMA.md) 2.1–2.2. `FramePtsIndex` is built from the MP4/MOV `moov` atom or lazily from packet headers with a `.ptsidx` cache (details in [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) 1.1).
 
-### 5.6 Версионирование `.kerframe.json` и ассеты
+### 5.6 `.kerframe.json` Versioning and Assets
 
-- `"schema_version": 1` требуется для проекта и тем. Добавление необязательных полей в рамках `schema_version: 1` допустимо; ломающие изменения увеличивают версию. Неизвестные необязательные поля игнорируются.
-- Пути к ассетам: `relative_path` относительно каталога `.kerframe.json` + `fallback_absolute_path`. Отсутствующий файл даёт runtime-статус `MissingMedia` (не сериализуется), рендерится детерминированная заглушка, доступна команда `RelinkAsset`.
-- Некорректный JSON/версия дают явную ошибку загрузки без потери существующего состояния. Детали — [`CORE_SCHEMA.md`](CORE_SCHEMA.md).
+- `"schema_version": 1` is required for projects and themes. Adding optional fields within `schema_version: 1` is allowed; breaking changes bump the version. Unknown optional fields are ignored.
+- Asset paths: `relative_path` relative to the `.kerframe.json` directory + `fallback_absolute_path`. A missing file yields runtime status `MissingMedia` (not serialized), a deterministic placeholder is rendered, and the `RelinkAsset` command is available.
+- Invalid JSON/version yields an explicit load error without losing existing state. Details are in [`CORE_SCHEMA.md`](CORE_SCHEMA.md).
 
-### 5.7 Ошибки, диагностика, линты и тесты
+### 5.7 Errors, Diagnostics, Lints, and Tests
 
-- **Ошибки:** `thiserror` во всех библиотечных крейтах, включая `kerframe-session` и `kerframe-design`, `anyhow` только в `kerframe-cli`. Паники и `unwrap()`/`expect()` запрещены в парсинге, декодере, медиа-путях и пользовательских JSON/темах; ошибки возвращаются типизированными.
-- **Инварианты состояния:** UI-состояние сессии, временные preview-переопределения и производные кэши не входят в `Project`, `Undo/Redo` и `revision`.
-- **Логи и устойчивость:** настройка сессии, диагностика и восстановление описаны в [MEDIA_AND_RENDER.md, §4](MEDIA_AND_RENDER.md).
-- **Линты и гейты:** `clippy::all` как ошибки; `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.
-- **Тесты:** матрица тестов по подсистемам — [`CORE_SCHEMA.md`](CORE_SCHEMA.md) 6, [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) 2.4, [`DESIGN_SYSTEM.md`](DESIGN_SYSTEM.md) 2.2; кросс-платформенная валидация `kerframe-render` (Tier 1 `texture_storage_2d`, Tier 2 GPU planar copy, Tier 3 `array<u32>` readback) выполняется в CI на DX12 (`WARP`), Vulkan (`llvmpipe`) и Metal; golden-frame тесты — в `MEDIA_AND_RENDER.md` 2.4.
+- **Errors:** `thiserror` in all library crates, including `kerframe-session` and `kerframe-design`, `anyhow` only in `kerframe-cli`. Panics and `unwrap()`/`expect()` are forbidden in parsing, the decoder, media paths, and user JSON/themes; errors are returned as typed values.
+- **State invariants:** UI session state, temporary preview overrides, and derived caches are not part of `Project`, `Undo/Redo`, or `revision`.
+- **Logs and resilience:** session configuration, diagnostics, and recovery are described in [MEDIA_AND_RENDER.md, §4](MEDIA_AND_RENDER.md).
+- **Lints and gates:** `clippy::all` as errors; `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.
+- **Tests:** test matrix by subsystem — [`CORE_SCHEMA.md`](CORE_SCHEMA.md) 6, [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) 2.4, [`DESIGN_SYSTEM.md`](DESIGN_SYSTEM.md) 2.2; cross-platform validation of `kerframe-render` (Tier 1 `texture_storage_2d`, Tier 2 GPU planar copy, Tier 3 `array<u32>` readback) runs in CI on DX12 (`WARP`), Vulkan (`llvmpipe`), and Metal; golden-frame tests are in `MEDIA_AND_RENDER.md` 2.4.
 
-### 5.8 Производительность и бенчмарки
+### 5.8 Performance and Benchmarks
 
-- **Команда `kerframe bench`:** синтетический прогон `--synthetic` (1080p/4K по стадиям `decode`, `composite`, `output`, `encode` с p50/p95/p99 и пометкой о последовательном замере стадий) и реальный `--input <file.mp4> --encoder <id> --pipelined` (wall-clock FPS, seek'и, PCIe-копии, `finalize`). При debug build выводится `WARNING: debug build`; автодетект энкодеров выполняется один раз на запуск. Детали — [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) 2.4.
-- **Критерии оптимизаций:** перед оптимизацией на целевом железе фиксируются p50/p95/p99 по всем стадиям для 1080p и 4K. Если `decode` или `encode` доминируют, оптимизация `composite` (tile-fused, L3 Render Cache, параллельный экспорт) не внедряется. Любая оптимизация подтверждается цифрами до/после.
-- **Интерактивный UI:** окно использует `PresentMode::Fifo`; в простое без ввода `request_redraw()` не вызывается (0 FPS). `CursorMoved` обрабатывается локально и коалесцируется до одного пересчёта за `RedrawRequested`; текстовые счётчики статус-бара обновляются 2–4 раза в секунду. Бюджет кадра для HUD и `Telemetry Drawer` вычисляется как `1_000_000 / refresh_hz`. Playhead, таймкод и VU-метры обновляются через `RedrawRequested` без `Tick`/`Message`; `App::view()` не пересобирается на каждом кадре дисплея. Детали — [`DESIGN_SYSTEM.md`](DESIGN_SYSTEM.md) 2.2 и 4.
-- **Таймлайн и GPU-примитивы:** двухслойный `Canvas` с `partition_point` по видимому диапазону; вейвформы и filmstrip рисуются GPU `iced_wgpu::shader::Primitive` на UI-устройстве. `ThumbnailAtlas` 2048×2048 с тайлами 160×90 и буферами `.peaks` не требуют CPU-растеризации. Метрики backend, путь zero-copy/fallback, число PCIe-копий, hit-rate кэшей, занятость `VramBudget`/HW-сессий и тайминги стадий доступны в HUD и диагностике.
+- **`kerframe bench` command:** a synthetic run `--synthetic` (1080p/4K by stage `decode`, `composite`, `output`, `encode` with p50/p95/p99 and a note that stages are measured sequentially) and a real run `--input <file.mp4> --encoder <id> --pipelined` (wall-clock FPS, seeks, PCIe copies, `finalize`). On a debug build, `WARNING: debug build` is printed; encoder autodetection runs once per launch. Details are in [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md) 2.4.
+- **Optimization criteria:** before optimizing on target hardware, p50/p95/p99 for all stages are recorded for 1080p and 4K. If `decode` or `encode` dominate, `composite` optimization (tile-fused, L3 Render Cache, parallel export) is not introduced. Any optimization is confirmed with before/after numbers.
+- **Interactive UI:** the window uses `PresentMode::Fifo`; when idle without input, `request_redraw()` is not called (0 FPS). `CursorMoved` is handled locally and coalesced into one recomputation per `RedrawRequested`; text status bar counters update 2–4 times per second. The frame budget for the HUD and `Telemetry Drawer` is computed as `1_000_000 / refresh_hz`. Playhead, timecode, and VU meters update via `RedrawRequested` without `Tick`/`Message`; `App::view()` is not rebuilt on every display frame. Details are in [`DESIGN_SYSTEM.md`](DESIGN_SYSTEM.md) 2.2 and 4.
+- **Timeline and GPU primitives:** a two-layer `Canvas` with `partition_point` over the visible range; waveforms and filmstrip are drawn with GPU `iced_wgpu::shader::Primitive` on the UI device. `ThumbnailAtlas` 2048×2048 with 160×90 tiles and `.peaks` buffers require no CPU rasterization. Backend metrics, zero-copy/fallback path, PCIe copy count, cache hit rate, `VramBudget`/HW-session occupancy, and stage timings are available in the HUD and diagnostics.
 
-## 6. Связанные документы
+## 6. Related Documents
 
 - [`CORE_SCHEMA.md`](CORE_SCHEMA.md)
 - [`MEDIA_AND_RENDER.md`](MEDIA_AND_RENDER.md)
