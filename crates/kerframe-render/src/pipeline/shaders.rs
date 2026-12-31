@@ -2,7 +2,7 @@
 //! with those shaders.
 //!
 //! Every shader lives in the crate-local `shaders/` directory and is pure WGSL (no WESL).
-//! Uniform structs use only `vec4` rows so the Rust `#[repr(C)]` layout matches WGSL's uniform
+//! Uniform structs use only `vec4` rows so the Rust `#[repr(C, align(16))]` layout matches WGSL's uniform
 //! and storage address space alignment rules exactly; unit tests below pin the byte sizes.
 //!
 //! `layer.wgsl` reads its per-frame layer parameters from a single read-only storage buffer
@@ -94,7 +94,7 @@ pub type RowU32 = [u32; 4];
 ///
 /// The affine rows fold raw sample normalization, limited/full range expansion and the
 /// YUV->R'G'B' matrix into three `vec4` rows evaluated as `dot(row, vec4(raw, 1.0))`.
-#[repr(C)]
+#[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct YuvParams {
     /// Affine red row `(m_ry, m_ru, m_rv, bias_r)` in raw yuv8 sample space (`code / 255`).
@@ -114,7 +114,7 @@ pub struct YuvParams {
 /// Same affine + chroma-offset + transfer layout; the raw space differs per path
 /// (`R16Unorm`: `(code << 6) / 65535` with the `65535 / (1023 * 64)` scale folded into the rows;
 /// `R16Uint` fallback: normalized `code / 1023` after `>> 6` and `& 0x3FF`).
-#[repr(C)]
+#[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct P010Params {
     /// Affine red row `(m_ry, m_ru, m_rv, bias_r)`.
@@ -142,7 +142,7 @@ pub struct RgbaParams {
 
 /// Uniform parameters for `output.wgsl` and `output_atomic.wgsl` compute entry points.
 /// Exactly one 64-byte uniform cache line shared by the fast and atomic fallback shaders.
-#[repr(C)]
+#[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct OutputParams {
     /// `[luma_offset, luma_range, luma_max, luma_bias]`; `luma_max = offset + range` and
@@ -164,9 +164,9 @@ pub struct OutputParams {
 /// Per-layer parameters for `layer.wgsl`.
 ///
 /// Stored as an array element in a read-only storage buffer (one buffer per frame, indexed by
-/// `@builtin(instance_index)`). `#[repr(C)]` with eleven `vec4<f32>` rows gives a 16-byte-aligned
+/// `@builtin(instance_index)`). `#[repr(C, align(16))]` with eleven `vec4<f32>` rows gives a 16-byte-aligned
 /// 176-byte struct, matching the WGSL storage array stride.
-#[repr(C)]
+#[repr(C, align(16))]
 #[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable, Default)]
 pub struct LayerUniforms {
     /// `origin.xy` (clip), `x_axis.xy` (clip delta per unit quad u).

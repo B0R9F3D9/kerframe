@@ -21,6 +21,7 @@ tracing.workspace = true
 image.workspace = true
 
 [dev-dependencies]
+naga = { version = "27.0", features = ["wgsl-in"] }
 tempfile.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]

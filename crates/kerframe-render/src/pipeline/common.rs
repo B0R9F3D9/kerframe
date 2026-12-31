@@ -999,11 +999,11 @@ mod tests {
             ("output_surface_nv12", OUTPUT_SURFACE_NV12_WGSL),
             ("output_surface_p010", OUTPUT_SURFACE_P010_WGSL),
         ] {
-            let module = wgpu::naga::front::wgsl::parse_str(source)
+            let module = naga::front::wgsl::parse_str(source)
                 .unwrap_or_else(|error| panic!("{name} failed to parse: {error}"));
-            wgpu::naga::valid::Validator::new(
-                wgpu::naga::valid::ValidationFlags::all(),
-                wgpu::naga::valid::Capabilities::all(),
+            naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
             )
             .validate(&module)
             .unwrap_or_else(|error| panic!("{name} failed validation: {error}"));

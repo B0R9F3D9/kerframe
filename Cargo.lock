@@ -2087,6 +2087,7 @@ dependencies = [
  "bytemuck",
  "image",
  "kerframe-core",
+ "naga",
  "pollster 1.0.3",
  "serde",
  "tempfile",
