@@ -499,15 +499,17 @@ fn write_cache(
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    #[cfg(unix)]
     use std::time::Duration;
 
     use kerframe_core::export::{EncoderInfo, EncoderKind};
 
     use super::{
         CACHE_LIMIT_BYTES, CACHE_SCHEMA, CacheEntry, CodecProbeIdentity, CodecProbeReport,
-        DECODERS, DecoderProbeInfo, cached_or_probe, decoder_candidate_ids,
-        probe_decoders_with_timeout, read_cache, write_cache,
+        DecoderProbeInfo, cached_or_probe, decoder_candidate_ids, read_cache, write_cache,
     };
+    #[cfg(unix)]
+    use super::{DECODERS, probe_decoders_with_timeout};
     use crate::video::hwaccel::{decoder_was_rejected, install_decoder_rejections};
 
     fn valid_report() -> CodecProbeReport {

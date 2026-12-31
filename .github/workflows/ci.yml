@@ -158,6 +158,18 @@ jobs:
           cargo build --locked --all-features -p kerframe-cli
           target/debug/kerframe doctor --skip-encoder-probe --output "$RUNNER_TEMP/doctor-bundle.zip"
           target/debug/kerframe bench --resolution 1080p --frames 12 --warmup 2 --format nv12 --json > "$RUNNER_TEMP/bench.json"
+      - uses: taiki-e/install-action@2e53f2042a857e0917426871cbe3f2a9280eba17 # v2.91.14
+        if: runner.os != 'Linux' && (github.event_name != 'pull_request' || needs.changes.outputs.package == 'true')
+        with:
+          tool: cargo-about@0.9.3
+      - name: Bundle smoke
+        if: runner.os != 'Linux' && (github.event_name != 'pull_request' || needs.changes.outputs.package == 'true')
+        shell: bash
+        env:
+          CARGO_PROFILE_DIST_OPT_LEVEL: ${{ github.event_name == 'pull_request' && '1' || '3' }}
+          CARGO_PROFILE_DIST_LTO: ${{ github.event_name == 'pull_request' && 'false' || 'thin' }}
+          CARGO_PROFILE_DIST_CODEGEN_UNITS: ${{ github.event_name == 'pull_request' && '16' || '1' }}
+        run: bash scripts/ci/bundle.sh smoke
       - name: Upload diagnostics
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -166,6 +178,9 @@ jobs:
           path: |
             ${{ runner.temp }}/doctor-bundle.zip
             ${{ runner.temp }}/bench.json
+            ${{ runner.temp }}/linked.txt
+            ${{ runner.temp }}/kerframe-smoke/FFMPEG-CONFIG.txt
+            ${{ runner.temp }}/bundle-doctor.zip
             target/nextest/ci/junit.xml
           if-no-files-found: ignore
       - name: Test and timing summary
@@ -240,65 +255,17 @@ jobs:
             ${{ runner.temp }}/bundle-doctor.zip
           if-no-files-found: ignore
 
-  bundle-smoke:
-    needs: changes
-    if: >-
-      needs.changes.outputs.code == 'true' &&
-      (github.event_name != 'pull_request' || needs.changes.outputs.package == 'true')
-    name: Bundle smoke (${{ matrix.label }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { id: windows, os: windows-2025, label: Windows }
-          - { id: macos, os: macos-15, label: macOS }
-    env:
-      CARGO_PROFILE_DIST_OPT_LEVEL: ${{ github.event_name == 'pull_request' && '1' || '3' }}
-      CARGO_PROFILE_DIST_LTO: ${{ github.event_name == 'pull_request' && 'false' || 'thin' }}
-      CARGO_PROFILE_DIST_CODEGEN_UNITS: ${{ github.event_name == 'pull_request' && '16' || '1' }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/setup-ffmpeg
-      - name: Verify Rust toolchain
-        run: rustc -Vv
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          key: bundle-${{ env.FFMPEG_BUILD }}-${{ hashFiles('scripts/setup-ffmpeg-*', 'scripts/ci/macos-ffmpeg.sh') }}
-      - uses: taiki-e/install-action@2e53f2042a857e0917426871cbe3f2a9280eba17 # v2.91.14
-        with:
-          tool: cargo-about@0.9.3
-      - name: Bundle smoke
-        shell: bash
-        run: bash scripts/ci/bundle.sh smoke
-      - name: Upload diagnostics
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: diagnostics-bundle-${{ matrix.id }}
-          path: |
-            ${{ runner.temp }}/linked.txt
-            ${{ runner.temp }}/kerframe-smoke/FFMPEG-CONFIG.txt
-            ${{ runner.temp }}/bundle-doctor.zip
-          if-no-files-found: ignore
-
   ci-gate:
     if: always()
-    needs: [changes, static-checks, workspace, msrv, dist, bundle-smoke]
+    needs: [changes, static-checks, workspace, msrv, dist]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Require each applicable job
         env:
           JOBS: ${{ toJSON(needs) }}
-          EVENT: ${{ github.event_name }}
         run: |
-          jq -e --arg event "$EVENT" '
+          jq -e '
             (.changes.result == "success") and
             (.changes.outputs.code | . == "true" or . == "false") and
             (.changes.outputs.package | . == "true" or . == "false") and
@@ -306,11 +273,8 @@ jobs:
                .static-checks.result == "success" and
                .workspace.result == "success" and
                .msrv.result == "success" and
-               .dist.result == "success" and
-               (if ($event != "pull_request" or .changes.outputs.package == "true")
-                then .bundle-smoke.result == "success"
-                else .bundle-smoke.result == "skipped" end)
+               .dist.result == "success"
              else
-               all((.static-checks, .workspace, .msrv, .dist, .bundle-smoke); .result == "skipped")
+               all((.static-checks, .workspace, .msrv, .dist); .result == "skipped")
              end)
           ' <<< "$JOBS"
