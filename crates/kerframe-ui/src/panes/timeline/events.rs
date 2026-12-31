@@ -354,14 +354,14 @@ impl<Message: TimelineMessage> canvas::Program<Message> for TimelineProgram<'_> 
         renderer: &iced::Renderer,
         _theme: &Theme,
         bounds: Rectangle,
-        _cursor: iced::mouse::Cursor,
+        cursor: iced::mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let viewport = self.viewport_for_bounds(bounds);
         let static_geometry = self.cache.draw(renderer, bounds.size(), |frame| {
             self.draw_static(frame, &viewport)
         });
         let label_geometry = self.label_geometry(renderer, bounds);
-        let overlay = self.draw_overlay_geometry(state, renderer, bounds);
+        let overlay = self.draw_overlay_geometry(state, renderer, bounds, cursor);
         vec![static_geometry, label_geometry, overlay]
     }
 }

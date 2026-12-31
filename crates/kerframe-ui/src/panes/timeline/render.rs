@@ -12,6 +12,7 @@ use kerframe_design::fonts;
 use super::draw;
 use super::draw::{badge_background_width, clip_badge_text, draw_move_overlay, timeline_label};
 use super::handles;
+use super::{TimelineHit, TimelineTool, hit_test_timeline};
 use super::{TimelineMode, TimelineProgram, TimelineState, format_timecode_us, ruler_step_us};
 
 impl<'a> TimelineProgram<'a> {
@@ -26,11 +27,57 @@ impl<'a> TimelineProgram<'a> {
         })
     }
 
+    fn razor_warning(
+        &self,
+        viewport: &TimelineViewport,
+        bounds: Rectangle,
+        cursor: iced::mouse::Cursor,
+    ) -> Option<Rectangle> {
+        if self.tool != TimelineTool::Razor {
+            return None;
+        }
+        let p = cursor.position_in(bounds)?;
+        let project = self.snapshot.project();
+        let scale = self.tokens.ui_scale;
+        let hit = hit_test_timeline(
+            project,
+            viewport,
+            scale,
+            p.x,
+            p.y,
+            bounds.height,
+            &self.locked_tracks,
+        );
+        let TimelineHit::Clip { clip, .. } = hit else {
+            return None;
+        };
+        let (_, at) = hit.split_target(project.canvas.fps)?;
+        let geometry = TimelineGeometry::new(viewport, scale);
+        let index = geometry.track_index_at_y(p.y);
+        let track = project.timeline.tracks.get(index)?;
+        if track.kind != TrackKind::Audio
+            || track.mute
+            || !self.media.as_ref()?.audible_cut(clip, at)
+        {
+            return None;
+        }
+
+        let (top, bottom) = geometry.clip_content_range(index);
+        let width = self.tokens.metrics.border_width * scale;
+        (bottom > top).then_some(Rectangle {
+            x: viewport.time_to_x(at) - width * 0.5,
+            y: top,
+            width,
+            height: bottom - top,
+        })
+    }
+
     pub(crate) fn draw_overlay_geometry(
         &self,
         state: &TimelineState,
         renderer: &iced::Renderer,
         bounds: Rectangle,
+        cursor: iced::mouse::Cursor,
     ) -> canvas::Geometry {
         let viewport = self.viewport_for_bounds(bounds);
         let mut overlay = canvas::Frame::new(renderer, bounds.size());
@@ -52,6 +99,13 @@ impl<'a> TimelineProgram<'a> {
         }
         self.draw_volume_lines(&mut overlay, &viewport, state);
         self.draw_handles(&mut overlay, &viewport, state);
+        if let Some(rect) = self.razor_warning(&viewport, bounds, cursor) {
+            overlay.fill_rectangle(
+                rect.position(),
+                rect.size(),
+                self.tokens.ui.warning.to_iced(),
+            );
+        }
         if let Some(marquee) = state.marquee
             && marquee.exceeded_threshold(self.tokens.ui_scale)
         {

@@ -653,7 +653,7 @@ impl<'a> TimelineProgram<'a> {
                     state.pending_cursor = Some(position);
                     return Some(canvas::Action::request_redraw().and_capture());
                 }
-                None
+                (self.tool == TimelineTool::Razor).then(canvas::Action::request_redraw)
             }
             Event::ButtonReleased(Button::Left) => {
                 if state.handle.is_some() {

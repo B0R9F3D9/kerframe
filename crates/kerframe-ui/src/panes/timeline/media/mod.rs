@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use kerframe_core::settings::WaveformStyle;
-use kerframe_core::{Asset, AssetId, Project, ProjectSnapshot, TimeUs};
+use kerframe_core::{Asset, AssetId, Clip, Project, ProjectSnapshot, TimeUs};
 use kerframe_session::media::{
     AssetFingerprint, MediaError, PeaksLevel, PeaksLevelRequest, ThumbnailBatchRequest,
     ThumbnailCache, ThumbnailJobHandle, spawn_peaks_level_generation_cancellable,
@@ -678,6 +678,29 @@ impl TimelineMediaService {
 
     /// Returns the cached GPU primitives for the current timeline geometry and media state.
     /// Returns the cached GPU primitives for the current timeline geometry and media state.
+    pub(crate) fn audible_cut(&self, clip: &Clip, at: TimeUs) -> bool {
+        if !clip.enabled || !clip.audio.enabled {
+            return false;
+        }
+        let Some(id) = clip.asset_id() else {
+            return false;
+        };
+        let Some(time) = clip.source_time_at(at - clip.timeline_start) else {
+            return false;
+        };
+        let Ok(state) = self.inner.state.try_lock() else {
+            return false;
+        };
+        let Some(asset) = state.states.get(id) else {
+            return false;
+        };
+
+        asset.fingerprint.is_some()
+            && asset.peaks.iter().any(|(key, level)| {
+                key.stream_index == clip.audio.stream_index && level.rms.crosses_cut(time)
+            })
+    }
+
     pub(crate) fn build_gpu_frame(
         &self,
         snapshot: &ProjectSnapshot,

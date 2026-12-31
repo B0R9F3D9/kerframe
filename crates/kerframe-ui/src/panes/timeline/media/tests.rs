@@ -606,6 +606,12 @@ impl TenTrackFixture {
                     blocks,
                 }),
             );
+            for level in asset_state.peaks.values_mut() {
+                let rms = &mut Arc::get_mut(level).ok_or("shared peak fixture")?.rms;
+                rms.duration_us = 12_000_000;
+                rms.codes = vec![0; 2400];
+                rms.codes[199..201].fill(180);
+            }
             state.states.insert(asset_id, asset_state);
         }
         Ok(Self {
@@ -1014,4 +1020,26 @@ fn hiding_timeline_thumbnails_skips_and_cancels_thumbnail_jobs() {
         1.0,
     );
     assert!(service.pending_counts().1 > 0);
+}
+
+#[test]
+fn razor_checks_audible_source_time_for_the_selected_stream()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = TenTrackFixture::new()?;
+    let mut clip = (*fixture.snapshot.project().timeline.tracks[0].clips[0]).clone();
+    clip.timeline_start = 3_000_000;
+    clip.source_in = 500_000;
+    clip.time_remap = TimeRemap::Constant {
+        speed: 2.0,
+        reverse: false,
+    };
+
+    assert!(fixture.service.audible_cut(&clip, 3_250_000));
+    assert!(!fixture.service.audible_cut(&clip, 3_300_000));
+    clip.audio.enabled = false;
+    assert!(!fixture.service.audible_cut(&clip, 3_250_000));
+    clip.audio.enabled = true;
+    clip.audio.stream_index = 1;
+    assert!(!fixture.service.audible_cut(&clip, 3_250_000));
+    Ok(())
 }

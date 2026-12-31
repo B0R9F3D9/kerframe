@@ -198,7 +198,7 @@ impl TimelineMediaState {
             let block_span_us = i64::from(TIMELINE_PEAK_STEP_MS)
                 .saturating_mul(1_000)
                 .saturating_mul(1i64 << shift);
-            let color = if item.clip.enabled {
+            let color = if item.clip.enabled && item.clip.audio.enabled {
                 waveform_color
             } else {
                 waveform_color.scale_alpha(0.4)
@@ -218,7 +218,7 @@ impl TimelineMediaState {
             let remaining = MAX_TOTAL_PEAK_BARS.saturating_sub(bars.len());
             bars.extend(clip_bars.into_iter().take(remaining));
 
-            if !item.clip.enabled || source_end <= source_start {
+            if !item.clip.enabled || !item.clip.audio.enabled || source_end <= source_start {
                 continue;
             }
             let rect = item.content_rect;

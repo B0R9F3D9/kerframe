@@ -206,7 +206,7 @@ impl<'a, Message: TimelineMessage + 'a> Widget<Message, Theme, iced::Renderer>
         _theme: &Theme,
         _style: &renderer::Style,
         layout: Layout<'_>,
-        _cursor: iced::mouse::Cursor,
+        cursor: iced::mouse::Cursor,
         viewport: &Rectangle,
     ) {
         let bounds = layout.bounds();
@@ -236,7 +236,7 @@ impl<'a, Message: TimelineMessage + 'a> Widget<Message, Theme, iced::Renderer>
             });
             let overlay = self
                 .program
-                .draw_overlay_geometry(state, &*renderer, bounds);
+                .draw_overlay_geometry(state, &*renderer, bounds, cursor);
             renderer.with_translation(Vector::new(bounds.x, bounds.y), |renderer| {
                 GeometryRenderer::draw_geometry(renderer, overlay);
             });
