@@ -1,5 +1,5 @@
 //! Pipeline benchmark (`kerframe bench`): synthetic per-stage timings for `decode`, `upload`,
-//! `composite`, `output` and `encode` at 1080p / 4K, plus a real-file pipelined export mode.
+//! `composite`, `output` and `encode` at 360p / 1080p / 4K, plus a real-file pipelined export mode.
 
 use std::path::PathBuf;
 
@@ -23,6 +23,8 @@ use crate::bench::synthetic::execute_bench_with_encoder;
 /// Resolution presets supported by `kerframe bench`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum BenchResolution {
+    #[value(name = "360p")]
+    P360,
     #[value(name = "1080p")]
     P1080,
     #[value(name = "4k")]
@@ -44,6 +46,7 @@ pub(crate) enum Scene {
 impl BenchResolution {
     fn dimensions(self) -> &'static [(&'static str, u32, u32)] {
         match self {
+            Self::P360 => &[("360p", 640, 360)],
             Self::P1080 => &[("1080p", 1920, 1080)],
             Self::K4 => &[("4k", 3840, 2160)],
             Self::Both => &[("1080p", 1920, 1080), ("4k", 3840, 2160)],
@@ -94,7 +97,7 @@ impl From<BenchEncoderSpeed> for EncoderSpeed {
 /// CLI arguments for `kerframe bench`.
 #[derive(Debug, Args)]
 pub(crate) struct BenchArgs {
-    /// Preset resolution to benchmark (1080p, 4k, or both)
+    /// Preset resolution to benchmark (360p, 1080p, 4k, or both for 1080p and 4k)
     #[arg(
         long,
         value_enum,

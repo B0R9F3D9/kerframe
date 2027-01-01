@@ -45,7 +45,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ fromJSON(steps.release.outputs.pr).headBranchName }}
-        run: gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
+        run: |
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$BRANCH" --jq .sha)
+          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=pull_request&head_sha=$sha")
+          if jq -e --arg branch "$BRANCH" '
+            any(.workflow_runs[];
+              .head_branch == $branch and
+              (.status == "queued" or .status == "in_progress" or .conclusion == "success"))
+          ' <<< "$runs" >/dev/null; then
+            exit 0
+          fi
+          gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
 
   build-release:
     needs: release-please
@@ -72,6 +82,9 @@ jobs:
         with:
           ref: ${{ needs.release-please.outputs.release_sha }}
           persist-credentials: false
+      - name: Normalize vendor file timestamps
+        shell: bash
+        run: TZ=UTC find vendor -type f -exec touch -t 202601010000 {} +
       - uses: ./.github/actions/setup-ffmpeg
         with:
           linker: lld
@@ -80,9 +93,9 @@ jobs:
         run: rustc -Vv
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          cache-targets: false
+          cache-targets: true
           cache-on-failure: true
-          key: release-dist-${{ env.FFMPEG_BUILD }}
+          key: release-dist-${{ env.FFMPEG_BUILD }}-${{ hashFiles('vendor/**') }}
       - uses: taiki-e/install-action@2e53f2042a857e0917426871cbe3f2a9280eba17 # v2.91.14
         with:
           tool: cargo-about@0.9.3
