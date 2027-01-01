@@ -135,7 +135,7 @@ Record the current transfer costs first. Establish color and frame selection ref
 - [ ] **4.5.** HDR→SDR tone mapping (Reinhard/BT.2390/ACES), `BT.2020`/`Display P3` → `BT.709`, NCLC tag policy, safe sRGB OETF, golden-frame tests for PQ/HLG — `MEDIA_AND_RENDER.md` 2.2, `ARCHITECTURE.md` 5.4.
   - [ ] Follow the HDR reference in `MEDIA_AND_RENDER.md` 2.2/2.4: linear working space through effects, output-pass tone mapping, PQ peak selection, shared CPU reference and color-versioned cache/proxy keys.
 - [ ] **4.6.** GPU scopes `RGB Histogram`/`Waveform` (compute over `work_texture`) — `MEDIA_AND_RENDER.md` 2.2, `DESIGN_SYSTEM.md` 2.1.
-- [ ] **4.7.** `Rect`/`Ellipse` masks with `Feather`/`Invert`, combination with effects, player overlay — `CORE_SCHEMA.md` 3.5, `MEDIA_AND_RENDER.md` 2.2.
+- [x] **4.7.** `Rect`/`Ellipse` masks with `Feather`/`Invert`, combination with effects, player overlay — `CORE_SCHEMA.md` 3.5, `MEDIA_AND_RENDER.md` 2.2.
 - [ ] **4.8.** Transitions `Cross-dissolve`/`Dip to Black`/`Slide/Wipe`, handle validation, `overlap_before_start + overlap_after_end <= clip.duration`, `ProjectEngine` cascade, audio crossfade — `CORE_SCHEMA.md` 3.4.
 - [ ] **4.9.** Adjustment Layers: `ClipContent::Adjustment` applies effects/color grading to underlying tracks, commands and Undo; compound clip rendering — v1.1.
 - [ ] **4.10.** `TimeRemap` limited to `Constant { speed, reverse } | FreezeFrame { source_time_us }` and pitch-preserved stretch (`Constant` 0.125–8× without reverse) — `MEDIA_AND_RENDER.md` 3, `CORE_SCHEMA.md` 3.5.
