@@ -164,10 +164,6 @@ jobs:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
           key: nodebug-ffmpeg-${{ env.FFMPEG_BUILD }}-${{ hashFiles('vendor/**') }}
-      - name: Optimize audio processing for CI tests
-        shell: bash
-        run: |
-          printf '\n[profile.dev.package.kerframe-audio]\nopt-level = 1\n' >> .cargo/config.toml
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: Default and minimal feature checks
@@ -198,7 +194,7 @@ jobs:
         shell: bash
         run: |
           shopt -s nullglob
-          reports=("$HOME"/Library/Logs/DiagnosticReports/integration-*.ips)
+          reports=("$HOME"/Library/Logs/DiagnosticReports/native_export-*.ips)
           if (( ${#reports[@]} )); then
             cp "${reports[@]}" "$RUNNER_TEMP/"
           fi
@@ -211,7 +207,7 @@ jobs:
             ${{ runner.temp }}/doctor-bundle.zip
             ${{ runner.temp }}/bench.json
             target/nextest/ci/junit.xml
-            ${{ runner.temp }}/integration-*.ips
+            ${{ runner.temp }}/native_export-*.ips
           if-no-files-found: ignore
       - name: Test and timing summary
         if: always()
