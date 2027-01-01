@@ -178,3 +178,79 @@ fn valid_wgsl_with_wrong_scalar_or_missing_resource_is_rejected() {
         check_shader(missing, None, &[0]).is_err_and(|e| e.starts_with("bindings for fs_main"))
     );
 }
+
+fn check_entry_points(src: &str, expected: &[(&str, ShaderStage, [u32; 3])]) -> Result<(), String> {
+    let module = naga::front::wgsl::parse_str(src).map_err(|e| e.emit_to_string(src))?;
+    if module.entry_points.len() != expected.len() {
+        return Err("entry point count".into());
+    }
+
+    for &(name, stage, size) in expected {
+        let entry = module
+            .entry_points
+            .iter()
+            .find(|entry| entry.name == name && entry.stage == stage)
+            .ok_or_else(|| format!("missing {stage:?} entry {name}"))?;
+        if stage == ShaderStage::Compute && entry.workgroup_size != size {
+            return Err(format!("workgroup size for {name}"));
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn pipeline_entry_names_and_dispatch_sizes_match_wgsl() -> Result<(), String> {
+    let graphics = [
+        ("vs_main", ShaderStage::Vertex, [0; 3]),
+        ("fs_main", ShaderStage::Fragment, [0; 3]),
+    ];
+    for shader in [
+        INPUT_RGBA_WGSL,
+        INPUT_YUV8_WGSL,
+        INPUT_P010_WGSL,
+        INPUT_P010_U32_WGSL,
+        LAYER_WGSL,
+        MIPGEN_WGSL,
+        OUTPUT_PREVIEW_WGSL,
+    ] {
+        check_entry_points(shader, &graphics)?;
+    }
+    let compute = ShaderStage::Compute;
+    let packed = [16, 4, 1];
+    let atomic = [8, 8, 1];
+    check_entry_points(
+        OUTPUT_WGSL,
+        &[
+            ("cs_rgba8", compute, [32, 4, 1]),
+            ("cs_nv12", compute, packed),
+            ("cs_yuv420p10", compute, packed),
+            ("cs_p010le", compute, packed),
+            ("cs_yuv420p", compute, packed),
+        ],
+    )?;
+    check_entry_points(
+        OUTPUT_ATOMIC_WGSL,
+        &[
+            ("cs_nv12", compute, atomic),
+            ("cs_yuv420p10", compute, atomic),
+            ("cs_p010le", compute, atomic),
+            ("cs_yuv420p", compute, atomic),
+            ("cs_yuv422p10", compute, atomic),
+        ],
+    )?;
+    check_entry_points(
+        OUTPUT_SURFACE_NV12_WGSL,
+        &[("cs_nv12_storage", compute, packed)],
+    )?;
+    check_entry_points(
+        OUTPUT_SURFACE_P010_WGSL,
+        &[("cs_p010_storage", compute, packed)],
+    )?;
+
+    let renamed = INPUT_RGBA_WGSL.replace("fs_main", "other_fragment");
+    assert!(check_entry_points(&renamed, &graphics).is_err());
+    let wrong = OUTPUT_SURFACE_NV12_WGSL.replace("workgroup_size(16, 4)", "workgroup_size(8, 8)");
+    assert!(check_entry_points(&wrong, &[("cs_nv12_storage", compute, packed)]).is_err());
+    Ok(())
+}
