@@ -37,7 +37,7 @@ pub struct SampledMask {
 }
 
 impl SampledMask {
-    pub(super) fn sample(mask: &Mask, time: TimeUs, canvas: bool) -> Self {
+    pub fn sample(mask: &Mask, time: TimeUs, canvas: bool) -> Self {
         let center = mask.center.sample(time);
         let size = mask.size.sample(time);
         let center = [center.x, center.y];

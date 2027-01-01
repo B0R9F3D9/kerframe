@@ -380,6 +380,13 @@ impl<Message> PlayerOverlayProgram<Message> {
             return instances;
         }
         self.push_selection_frame(&mut instances, &target, &layout, border_width);
+        super::masks::push_contours(
+            &mut instances,
+            self.snapshot.project(),
+            &target,
+            &mapping,
+            &self.tokens,
+        );
         if target.locked {
             return instances;
         }

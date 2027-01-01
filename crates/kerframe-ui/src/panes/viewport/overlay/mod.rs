@@ -1,6 +1,7 @@
 //! Player on-canvas overlay: GPU SDF primitives, safe zones, on-canvas gizmos and interaction.
 
 pub mod gizmos;
+mod masks;
 pub mod program;
 pub mod shader;
 pub mod zones;

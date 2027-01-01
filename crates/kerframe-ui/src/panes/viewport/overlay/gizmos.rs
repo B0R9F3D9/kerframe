@@ -333,7 +333,7 @@ fn point_in_rect(point: Vec2, min: Vec2, max: Vec2) -> bool {
 }
 
 /// Visible pixels of the current canvas inside the overlay widget.
-fn canvas_view_bounds(mapping: &CanvasMapping) -> (Vec2, Vec2) {
+pub(super) fn canvas_view_bounds(mapping: &CanvasMapping) -> (Vec2, Vec2) {
     let canvas = mapping.canvas_rect();
     let left = canvas.x.max(0.0);
     let right = (canvas.x + canvas.width).min(mapping.widget.x);
@@ -350,7 +350,12 @@ fn canvas_view_bounds(mapping: &CanvasMapping) -> (Vec2, Vec2) {
 }
 
 /// Clips `p0 -> p1` to an axis-aligned rectangle (Liang-Barsky), preserving endpoint order.
-fn clip_segment_to_rect(mut p0: Vec2, mut p1: Vec2, min: Vec2, max: Vec2) -> Option<(Vec2, Vec2)> {
+pub(super) fn clip_segment_to_rect(
+    mut p0: Vec2,
+    mut p1: Vec2,
+    min: Vec2,
+    max: Vec2,
+) -> Option<(Vec2, Vec2)> {
     let dx = p1.x - p0.x;
     let dy = p1.y - p0.y;
     if !(dx.is_finite() && dy.is_finite() && p0.x.is_finite() && p0.y.is_finite()) {
