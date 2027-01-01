@@ -846,3 +846,74 @@ fn vignette_defaults_animate_and_invalid_values_roll_back() -> Result<(), Box<dy
     assert_eq!(engine.project(), &before);
     Ok(())
 }
+
+#[test]
+fn detach_rejects_locked_tracks_frozen_images_and_missing_streams_atomically() {
+    for case in ["video", "audio", "freeze", "silent"] {
+        let mut clip = media_clip("source", "asset", 0, 0, 500_000);
+        if case == "freeze" {
+            clip.time_remap = TimeRemap::FreezeFrame { source_time_us: 0 };
+        }
+        let asset = if case == "silent" {
+            video_asset("asset", 1_000_000)
+        } else {
+            multi_stream_video_asset("asset", 1_000_000, &[1])
+        };
+        let mut engine = engine_with(vec![
+            EditCommand::AddAsset { asset },
+            EditCommand::AddTrack {
+                track: track("video", TrackKind::Video),
+            },
+            EditCommand::AddTrack {
+                track: track("audio", TrackKind::Audio),
+            },
+            add_clip("video", clip),
+        ]);
+        if matches!(case, "video" | "audio") {
+            apply(
+                &mut engine,
+                "Lock",
+                vec![set_prop(PropertyChange::TrackLocked {
+                    track_id: case.into(),
+                    locked: true,
+                })],
+            );
+        }
+        let before = engine.project().clone();
+
+        let _ = apply_err(
+            &mut engine,
+            vec![EditCommand::DetachAudio {
+                video_clip_id: "source".into(),
+                target_audio_track_id: "audio".into(),
+            }],
+        );
+
+        assert_eq!(engine.project(), &before, "{case}");
+    }
+}
+
+#[test]
+fn clip_mute_defaults_to_audible_and_round_trips_through_undo()
+-> Result<(), Box<dyn std::error::Error>> {
+    let legacy: kerframe_core::AudioParams = serde_json::from_str("{}")?;
+    let mut engine = audio_engine();
+
+    apply(
+        &mut engine,
+        "Mute",
+        vec![set_prop(PropertyChange::AudioEnabled {
+            clip_id: "ac".into(),
+            enabled: false,
+        })],
+    );
+    let muted = &clip_ref(&engine, "ac").audio;
+    let loaded: kerframe_core::AudioParams = serde_json::from_str(&serde_json::to_string(muted)?)?;
+
+    assert!(legacy.enabled);
+    assert!(!loaded.enabled);
+    assert_eq!(&loaded, muted);
+    engine.undo()?;
+    assert!(clip_ref(&engine, "ac").audio.enabled);
+    Ok(())
+}
