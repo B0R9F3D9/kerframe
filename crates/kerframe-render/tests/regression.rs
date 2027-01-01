@@ -1832,3 +1832,56 @@ fn vignette_uses_unclipped_bounds_and_canvas_mask_without_changing_alpha() -> Re
     }
     Ok(())
 }
+
+#[test]
+fn hard_source_masks_keep_one_pixel_of_coverage_at_each_scale() -> Result<(), RenderError> {
+    let (gpu, compositor) = setup();
+    let mut project = single_layer_project(100);
+    let mut provider = MockProvider::new().with("src", solid_rgba(100, 100, [0, 255, 0, 255]));
+    let mut key = Effect::new(
+        EffectId::from("key"),
+        EffectKind::ChromaKey {
+            key_color: Rgba::new(0., 1., 0., 1.),
+            similarity: Animated::Static(0.05),
+            smoothness: Animated::Static(0.),
+            spill: Animated::Static(0.),
+        },
+    );
+
+    for scale in [0.5, 1., 2.7] {
+        for kind in [MaskKind::Rect, MaskKind::Ellipse] {
+            // Align the left contour at (43.5, 50.5) in output coordinates.
+            let span = 100. * scale;
+            key.mask = Some(Mask {
+                kind,
+                center: Animated::Static(Vec2::new(0.625 - 6.5 / span, 0.5 + 0.5 / span)),
+                size: Animated::Static(Vec2::new(0.25, 0.5)),
+                feather: Animated::Static(0.),
+                ..Default::default()
+            });
+            let clip = clip_mut(&mut project, 0, 0);
+            clip.transform.scale = Animated::Static(scale);
+            clip.effects = vec![key.clone()];
+
+            let frame = compositor.render_rgba8(
+                &gpu.device,
+                &gpu.queue,
+                &project,
+                0,
+                &mut provider,
+                100,
+                100,
+            )?;
+            let alpha = |x| pixel_rgba(&frame, 100, x, 50)[3];
+
+            assert_eq!(alpha(42), 255);
+            assert!(
+                alpha(43).abs_diff(128) <= 1,
+                "{kind:?} at {scale}: {}",
+                alpha(43)
+            );
+            assert_eq!(alpha(44), 0);
+        }
+    }
+    Ok(())
+}
