@@ -47,7 +47,7 @@ jobs:
           BRANCH: ${{ fromJSON(steps.release.outputs.pr).headBranchName }}
         run: |
           sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$BRANCH" --jq .sha)
-          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=pull_request&head_sha=$sha")
+          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$sha")
           if jq -e --arg branch "$BRANCH" '
             any(.workflow_runs[];
               .head_branch == $branch and
