@@ -13,7 +13,7 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -130,7 +130,7 @@ jobs:
 
   workspace:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true' && !github.event.pull_request.draft
     name: Workspace (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
@@ -145,6 +145,7 @@ jobs:
       WGPU_BACKEND: ${{ matrix.backend }}
       KERFRAME_FORCE_SOFTWARE_ADAPTER: ${{ matrix.software }}
       CARGO_PROFILE_DEV_OPT_LEVEL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -162,13 +163,11 @@ jobs:
         with:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          key: ffmpeg-${{ env.FFMPEG_BUILD }}-${{ hashFiles('vendor/**') }}
+          key: nodebug-ffmpeg-${{ env.FFMPEG_BUILD }}-${{ hashFiles('vendor/**') }}
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: Default and minimal feature checks
         if: runner.os == 'Linux'
-        env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/check-target
         run: |
           cargo check --locked --workspace
           cargo check --locked --workspace --no-default-features
@@ -177,12 +176,19 @@ jobs:
       - name: Doctests
         if: runner.os == 'Linux'
         run: cargo test --locked --workspace --all-features --doc
-      - name: Doctor and GPU smoke
+      - name: Doctor
         shell: bash
         run: |
-          cargo build --locked --all-features -p kerframe-cli
+          # CLI integration tests build this executable via CARGO_BIN_EXE_kerframe.
           target/debug/kerframe doctor --skip-encoder-probe --output "$RUNNER_TEMP/doctor-bundle.zip"
-          target/debug/kerframe bench --resolution 1080p --frames 12 --warmup 2 --format nv12 --json > "$RUNNER_TEMP/bench.json"
+      - name: GPU benchmark
+        shell: bash
+        run: |
+          args=(--resolution 1080p --frames 12 --warmup 2)
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            args=(--resolution 360p --frames 3 --warmup 1)
+          fi
+          target/debug/kerframe bench "${args[@]}" --format nv12 --json > "$RUNNER_TEMP/bench.json"
       - name: Collect macOS export crash reports
         if: failure() && runner.os == 'macOS'
         shell: bash
@@ -215,7 +221,7 @@ jobs:
 
   msrv:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.code == 'true' && !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -246,7 +252,7 @@ jobs:
   dist:
     needs: changes
     if: >-
-      needs.changes.outputs.code == 'true' &&
+      needs.changes.outputs.code == 'true' && !github.event.pull_request.draft &&
       (github.event_name != 'pull_request' || needs.changes.outputs.package == 'true')
     name: Dist smoke (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
@@ -266,6 +272,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Normalize vendor file timestamps
+        shell: bash
+        run: TZ=UTC find vendor -type f -exec touch -t 202601010000 {} +
       - uses: ./.github/actions/setup-ffmpeg
         with:
           linker: lld
@@ -274,10 +283,10 @@ jobs:
         run: rustc -Vv
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          cache-targets: false
+          cache-targets: true
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          key: dist-${{ env.FFMPEG_BUILD }}
+          key: dist-${{ env.FFMPEG_BUILD }}-${{ hashFiles('vendor/**') }}
       - uses: taiki-e/install-action@2e53f2042a857e0917426871cbe3f2a9280eba17 # v2.91.14
         with:
           tool: cargo-about@0.9.3
@@ -305,19 +314,19 @@ jobs:
         env:
           JOBS: ${{ toJSON(needs) }}
           EVENT: ${{ github.event_name }}
+          DRAFT: ${{ github.event.pull_request.draft || false }}
         run: |
-          jq -e --arg event "$EVENT" '
+          jq -e --arg event "$EVENT" --argjson draft "$DRAFT" '
             (.changes.result == "success") and
             (.changes.outputs.code | . == "true" or . == "false") and
             (.changes.outputs.package | . == "true" or . == "false") and
-            (if .changes.outputs.code == "true" then
-               .["static-checks"].result == "success" and
+            (.["static-checks"].result == (if .changes.outputs.code == "true" then "success" else "skipped" end)) and
+            (if .changes.outputs.code == "true" and ($draft | not) then
                .workspace.result == "success" and
                .msrv.result == "success" and
-               (if ($event == "pull_request" and .changes.outputs.package != "true")
-                then .dist.result == "skipped"
-                else .dist.result == "success" end)
+               (.dist.result == (if $event == "pull_request" and .changes.outputs.package != "true"
+                                 then "skipped" else "success" end))
              else
-               all((.["static-checks"], .workspace, .msrv, .dist); .result == "skipped")
+               all((.workspace, .msrv, .dist); .result == "skipped")
              end)
           ' <<< "$JOBS"

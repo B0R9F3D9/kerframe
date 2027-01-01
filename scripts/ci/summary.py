@@ -17,11 +17,28 @@ with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as out:
                 sum(int(s.get(field, "0")) for s in suites)
                 for field in ("tests", "failures", "errors", "skipped")
             )
-            print("| Passed | Failed | Errors | Skipped |\n|---:|---:|---:|---:|", file=out)
+            print(
+                "| Passed | Failed | Errors | Skipped |\n|---:|---:|---:|---:|",
+                file=out,
+            )
             print(
                 f"| {tests - failures - errors - skipped} | {failures} | {errors} | {skipped} |",
                 file=out,
             )
+
+            cases = [
+                (
+                    float(case.get("time", "0")),
+                    suite.get("name", ""),
+                    case.get("name", ""),
+                )
+                for suite in suites
+                for case in suite.findall("testcase")
+            ]
+            if cases:
+                print("\n| Slowest tests | Seconds |\n|---|---:|", file=out)
+                for seconds, suite, name in sorted(cases, reverse=True)[:10]:
+                    print(f"| `{suite}::{name}` | {seconds:.3f} |", file=out)
 
     bench = Path(os.environ["RUNNER_TEMP"]) / "bench.json"
     if bench.exists() and bench.stat().st_size:

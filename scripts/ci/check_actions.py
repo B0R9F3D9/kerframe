@@ -41,31 +41,52 @@ for path in Path(".github").rglob("*"):
 
 
 def check_gate():
-    workflow = yaml.safe_load(Path(".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    workflow = yaml.safe_load(
+        Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
+    )
     gate = workflow["jobs"]["ci-gate"]["steps"][0]["run"]
-    for event, code, package, dist, static, expected in [
-        ("push", "true", "true", "success", "success", 0),
-        ("pull_request", "true", "false", "skipped", "success", 0),
-        ("pull_request", "true", "true", "skipped", "success", 1),
-        ("push", "false", "false", "skipped", "skipped", 0),
-        ("push", "true", "true", "success", "failure", 1),
-        ("push", "false", "false", "skipped", "failure", 1),
+    static = {"static-checks"}
+    workspace = static | {"workspace", "msrv"}
+    full = workspace | {"dist"}
+
+    for event, draft, code, package, required in [
+        ("push", False, True, False, full),
+        ("push", False, True, True, full),
+        ("push", False, False, False, set()),
+        ("workflow_dispatch", False, True, True, full),
+        ("pull_request", False, True, False, workspace),
+        ("pull_request", False, True, True, full),
+        ("pull_request", True, True, False, static),
+        ("pull_request", True, True, True, static),
+        ("pull_request", True, False, False, set()),
     ]:
-        result = "success" if code == "true" else "skipped"
-        jobs = {
-            "changes": {"result": "success", "outputs": {"code": code, "package": package}},
-            "static-checks": {"result": static},
-            "workspace": {"result": result},
-            "msrv": {"result": result},
-            "dist": {"result": dist},
-        }
-        run = subprocess.run(
-            ["bash", "-ec", gate],
-            env={"EVENT": event, "JOBS": json.dumps(jobs)},
-            stdout=subprocess.DEVNULL,
-        )
-        if run.returncode != expected:
-            raise SystemExit(f"ci-gate returned {run.returncode} for {event} {jobs}")
+        outputs = {"code": json.dumps(code), "package": json.dumps(package)}
+        jobs = {"changes": {"result": "success", "outputs": outputs}}
+        for name in full:
+            jobs[name] = {"result": "success" if name in required else "skipped"}
+
+        def verify(expected):
+            run = subprocess.run(
+                ["bash", "-ec", gate],
+                env={
+                    "EVENT": event,
+                    "DRAFT": json.dumps(draft),
+                    "JOBS": json.dumps(jobs),
+                },
+                stdout=subprocess.DEVNULL,
+            )
+            if run.returncode != expected:
+                raise SystemExit(
+                    f"ci-gate returned {run.returncode} for {event} draft={draft} {jobs}"
+                )
+
+        verify(0)
+        for job in jobs.values():
+            valid = job["result"]
+            for invalid in {"success", "skipped", "failure", "cancelled"} - {valid}:
+                job["result"] = invalid
+                verify(1)
+            job["result"] = valid
 
 
 check_gate()

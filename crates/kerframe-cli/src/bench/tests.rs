@@ -6,13 +6,22 @@ use kerframe_core::export::{
 };
 use kerframe_render::{BenchOutputFormat, Compositor, RenderDevice};
 
-use super::Scene;
 use super::encoder::{
     bench_format, export_pixel_format, input_rate_control, select_bench_encoder,
     source_pixel_candidates,
 };
 use super::report::{compute_percentiles, format_bench_report};
 use super::synthetic::{build_synthetic_scene, execute_bench_on_gpu, motion_phase};
+use super::{BenchResolution, Scene};
+
+#[test]
+fn smoke_resolution_is_separate_from_benchmark_defaults() {
+    assert_eq!(BenchResolution::P360.dimensions(), &[("360p", 640, 360)]);
+    assert_eq!(
+        BenchResolution::Both.dimensions(),
+        &[("1080p", 1920, 1080), ("4k", 3840, 2160)]
+    );
+}
 
 #[test]
 fn phase_reverses_without_jumps() {
