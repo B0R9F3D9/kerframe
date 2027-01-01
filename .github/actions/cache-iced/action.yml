@@ -1,0 +1,28 @@
+name: Cache vendored Iced libraries
+description: Preserve local Iced dependencies excluded by rust-cache target cleanup
+inputs:
+  operation:
+    description: Restore after rust-cache or save before its cleanup
+    required: true
+outputs:
+  hit:
+    description: Exact cache hit
+    value: ${{ steps.restore.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      id: restore
+      if: inputs.operation == 'restore'
+      with:
+        key: iced-v2-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ env.FFMPEG_BUILD }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config.toml', 'vendor/iced_*/**') }}
+        path: |
+          target/*/build/iced_graphics
+          target/*/build/iced_wgpu
+    - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      if: inputs.operation == 'save'
+      with:
+        key: iced-v2-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ env.FFMPEG_BUILD }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config.toml', 'vendor/iced_*/**') }}
+        path: |
+          target/*/build/iced_graphics
+          target/*/build/iced_wgpu

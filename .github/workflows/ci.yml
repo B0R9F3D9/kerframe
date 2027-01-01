@@ -74,6 +74,7 @@ jobs:
               - 'scripts/ffmpeg8_rpath.rs'
               - 'scripts/pkg-config-ffmpeg8.sh'
               - '.github/actions/setup-ffmpeg/**'
+              - '.github/actions/cache-iced/**'
               - '.github/workflows/ci.yml'
               - '.github/workflows/release.yml'
               - 'Cargo.toml'
@@ -163,7 +164,11 @@ jobs:
         with:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          key: nodebug-ffmpeg-${{ env.FFMPEG_BUILD }}-${{ hashFiles('vendor/**') }}
+          key: iced-v2-nodebug-ffmpeg-${{ env.FFMPEG_BUILD }}-${{ hashFiles('vendor/**') }}
+      - uses: ./.github/actions/cache-iced
+        id: iced
+        with:
+          operation: restore
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: Default and minimal feature checks
@@ -189,6 +194,10 @@ jobs:
             args=(--resolution 360p --frames 3 --warmup 1)
           fi
           target/debug/kerframe bench "${args[@]}" --format nv12 --json > "$RUNNER_TEMP/bench.json"
+      - uses: ./.github/actions/cache-iced
+        if: github.ref == 'refs/heads/main' && steps.iced.outputs.hit != 'true'
+        with:
+          operation: save
       - name: Collect macOS export crash reports
         if: failure() && runner.os == 'macOS'
         shell: bash
@@ -286,13 +295,21 @@ jobs:
           cache-targets: true
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          key: dist-${{ env.FFMPEG_BUILD }}-${{ hashFiles('vendor/**') }}
+          key: iced-v2-dist-${{ env.FFMPEG_BUILD }}-${{ hashFiles('vendor/**') }}
+      - uses: ./.github/actions/cache-iced
+        id: iced
+        with:
+          operation: restore
       - uses: taiki-e/install-action@2e53f2042a857e0917426871cbe3f2a9280eba17 # v2.91.14
         with:
           tool: cargo-about@0.9.3
       - name: Bundle smoke
         shell: bash
         run: bash scripts/ci/bundle.sh smoke
+      - uses: ./.github/actions/cache-iced
+        if: github.ref == 'refs/heads/main' && steps.iced.outputs.hit != 'true'
+        with:
+          operation: save
       - name: Upload diagnostics
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
