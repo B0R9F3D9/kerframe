@@ -64,6 +64,7 @@ pub(super) fn mask_rows<'a>(
         ("Feather", MaskParam::Feather),
     ] {
         let field = MaskField {
+            source_space,
             clip_id: id.clone(),
             effect_id: effect.cloned(),
             param,

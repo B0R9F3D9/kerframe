@@ -39,6 +39,7 @@ pub enum MaskParam {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MaskField {
+    pub source_space: bool,
     pub clip_id: ClipId,
     pub effect_id: Option<EffectId>,
     pub param: MaskParam,

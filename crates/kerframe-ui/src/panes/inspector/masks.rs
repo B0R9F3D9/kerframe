@@ -6,7 +6,7 @@ use crate::protocol::inspector::{MaskField, MaskParam};
 impl MaskField {
     pub(super) fn range(&self) -> (f32, f32) {
         match self.param {
-            MaskParam::CenterX | MaskParam::CenterY if self.effect_id.is_some() => (0., 1.),
+            MaskParam::CenterX | MaskParam::CenterY if self.source_space => (0., 1.),
             MaskParam::CenterX | MaskParam::CenterY => (-1., 1.),
             MaskParam::Width | MaskParam::Height => (0.001, 1.),
             MaskParam::Angle => (-360., 360.),
@@ -16,7 +16,7 @@ impl MaskField {
 
     pub(super) fn reset(&self) -> f32 {
         match self.param {
-            MaskParam::CenterX | MaskParam::CenterY if self.effect_id.is_some() => 0.5,
+            MaskParam::CenterX | MaskParam::CenterY if self.source_space => 0.5,
             MaskParam::Width | MaskParam::Height => 1.,
             _ => 0.,
         }
@@ -95,5 +95,28 @@ impl MaskField {
                 clip.mask = Some(mask);
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spatial_mask_centers_share_canvas_range_even_with_effect_id() {
+        let mut field = MaskField {
+            clip_id: "clip".into(),
+            effect_id: Some("effect".into()),
+            source_space: false,
+            param: MaskParam::CenterX,
+        };
+
+        assert_eq!(field.range(), (-1., 1.));
+        assert_eq!(field.reset(), 0.);
+
+        field.source_space = true;
+
+        assert_eq!(field.range(), (0., 1.));
+        assert_eq!(field.reset(), 0.5);
     }
 }
