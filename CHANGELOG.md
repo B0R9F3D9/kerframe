@@ -5,6 +5,28 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1](https://github.com/B0R9F3D9/kerframe/compare/v0.1.0...v0.1.1) (2027-01-02)
+
+
+### Bug Fixes
+
+* align FFmpeg discovery, codec validation and macOS AV1 builds ([fbc4673](https://github.com/B0R9F3D9/kerframe/commit/fbc4673efabb0a2fb7ef843d2ab84db6b90112bb))
+* align FFmpeg discovery, Windows checks and macOS AV1 builds ([594b760](https://github.com/B0R9F3D9/kerframe/commit/594b76067c1f5f4a489321218ab47e6d3beaac7d))
+* **ci:** stop skipping release when main advances during CI ([c2cb799](https://github.com/B0R9F3D9/kerframe/commit/c2cb799c76e7da62fd97ee608805a549e8a60deb))
+* **ci:** stop skipping release when main advances during CI ([2d9c73e](https://github.com/B0R9F3D9/kerframe/commit/2d9c73ea62b05d1dc949aeceb1696f8ee2936f44))
+* **media:** guard platform-specific test imports and preserve worker minimum ([00ec2bf](https://github.com/B0R9F3D9/kerframe/commit/00ec2bfc83848f51c21721a06416d0301ce73340))
+
+
+### Performance
+
+* merge ordered project diffs and reuse timeline content bounds ([2140795](https://github.com/B0R9F3D9/kerframe/commit/21407950f673be2e321c759103676f078cf819f1))
+
+
+### Refactoring
+
+* own still export results in session and clarify UI imports ([0ea9eda](https://github.com/B0R9F3D9/kerframe/commit/0ea9eda6236f553e88806fc284aee07194a45b4d))
+* remove repeated work and consolidate Kerframe domain logic ([bb48604](https://github.com/B0R9F3D9/kerframe/commit/bb486041d3bf72c257c996400fd48b5bab26b8da))
+
 ## 0.1.0 (2026-12-31)
 
 
