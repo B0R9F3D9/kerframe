@@ -203,3 +203,14 @@ pub struct Timeline {
     #[serde(default)]
     pub tracks: Vec<Arc<Track>>,
 }
+
+impl Timeline {
+    pub(crate) fn duration_us(&self) -> TimeUs {
+        self.tracks
+            .iter()
+            .flat_map(|track| track.clips.iter())
+            .map(|clip| clip.timeline_end())
+            .max()
+            .unwrap_or(0)
+    }
+}

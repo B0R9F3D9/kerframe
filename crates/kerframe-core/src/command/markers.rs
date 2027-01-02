@@ -6,16 +6,6 @@ use crate::ids::MarkerId;
 use crate::model::{Marker, MarkerColor, Project};
 use crate::time::TimeUs;
 
-fn validated_marker(marker: &Marker) -> Result<(), CoreError> {
-    if marker.id.as_str().trim().is_empty() {
-        return Err(CoreError::validation("marker id must not be empty"));
-    }
-    if marker.time_us < 0 {
-        return Err(CoreError::validation("marker time_us must be non-negative"));
-    }
-    Ok(())
-}
-
 fn locate_marker(project: &Project, marker_id: &MarkerId) -> Result<usize, CoreError> {
     project
         .timeline
@@ -34,7 +24,7 @@ fn insert_sorted(project: &mut Project, marker: Marker) {
 }
 
 pub(super) fn apply_add_marker(project: &mut Project, marker: &Marker) -> Result<(), CoreError> {
-    validated_marker(marker)?;
+    marker.validate()?;
     if project.marker_id_exists(&marker.id) {
         return Err(CoreError::DuplicateId {
             kind: "marker",

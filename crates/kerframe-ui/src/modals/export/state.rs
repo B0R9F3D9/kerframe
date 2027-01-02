@@ -12,8 +12,8 @@ use std::path::Path;
 
 use kerframe_core::Project;
 use kerframe_core::export::{
-    EncoderInfo, ExportConfig, ExportContainer, ExportStage, ExportStatus, KeyframeInterval,
-    RateControl, RateControlKind,
+    EncoderInfo, ExportConfig, ExportContainer, ExportStatus, KeyframeInterval, RateControl,
+    RateControlKind,
 };
 use kerframe_core::settings::ExportDefaults;
 
@@ -254,12 +254,10 @@ impl ExportModalState {
     /// Re-parses numeric buffers and refreshes `validation_error`.
     pub fn is_running(&self) -> bool {
         self.start_pending
-            || self.active_status.as_ref().is_some_and(|status| {
-                matches!(
-                    status.stage,
-                    ExportStage::Preparing | ExportStage::Rendering | ExportStage::Finalizing
-                )
-            })
+            || self
+                .active_status
+                .as_ref()
+                .is_some_and(|status| status.stage.is_running())
     }
 
     pub fn apply_status(&mut self, status: ExportStatus) {

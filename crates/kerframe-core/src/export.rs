@@ -790,6 +790,13 @@ pub enum ExportStage {
     Cancelled,
 }
 
+impl ExportStage {
+    #[must_use]
+    pub fn is_running(self) -> bool {
+        matches!(self, Self::Preparing | Self::Rendering | Self::Finalizing)
+    }
+}
+
 /// Pipeline stage currently limiting export throughput.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

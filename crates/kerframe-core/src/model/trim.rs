@@ -57,11 +57,7 @@ fn trim_constant_end(
                 0
             };
             final_duration = new_duration.min(max_duration);
-            if final_duration <= 0 {
-                return Err(CoreError::validation(
-                    "trimmed clip duration must be positive",
-                ));
-            }
+            ensure_positive_duration(final_duration)?;
         }
         let total = scale_time_us(final_duration, speed)
             .ok_or_else(|| CoreError::validation("trim source range overflows"))?;
@@ -91,11 +87,7 @@ fn trim_clip_start(
             "trimmed timeline_start must be non-negative",
         ));
     }
-    if new_duration <= 0 {
-        return Err(CoreError::validation(
-            "trimmed clip duration must be positive",
-        ));
-    }
+    ensure_positive_duration(new_duration)?;
     trimmed.timeline_start = new_boundary;
     trimmed.duration = new_duration;
     match &original.time_remap {
@@ -155,6 +147,15 @@ fn trim_clip_start(
         let had_words = !text.words.is_empty();
         text.words = split_words_right(&text.words, delta)?;
         rebuild_text_from_words(text, had_words);
+    }
+    Ok(())
+}
+
+fn ensure_positive_duration(duration: TimeUs) -> Result<(), CoreError> {
+    if duration <= 0 {
+        return Err(CoreError::validation(
+            "trimmed clip duration must be positive",
+        ));
     }
     Ok(())
 }
@@ -240,11 +241,7 @@ impl Project {
         let new_duration = new_boundary
             .checked_sub(original.timeline_start)
             .ok_or_else(|| CoreError::validation("trim range overflows"))?;
-        if new_duration <= 0 {
-            return Err(CoreError::validation(
-                "trimmed clip duration must be positive",
-            ));
-        }
+        ensure_positive_duration(new_duration)?;
         let final_duration =
             self.trim_clip_end_remap(original, trimmed, new_duration, time_dependent)?;
         trimmed.duration = final_duration;
@@ -308,11 +305,7 @@ impl Project {
                     .inverse_integral_us(old_source_end)
                     .ok_or_else(|| CoreError::validation("trim source range overflows"))?;
                 final_duration = new_duration.min(max_duration);
-                if final_duration <= 0 {
-                    return Err(CoreError::validation(
-                        "trimmed clip duration must be positive",
-                    ));
-                }
+                ensure_positive_duration(final_duration)?;
             }
             let total = curve
                 .integral_us(final_duration)
@@ -337,11 +330,7 @@ impl Project {
                         .inverse_integral_us(max_source)
                         .ok_or_else(|| CoreError::validation("trim source range overflows"))?;
                     final_duration = new_duration.min(max_duration);
-                    if final_duration <= 0 {
-                        return Err(CoreError::validation(
-                            "trimmed clip duration must be positive",
-                        ));
-                    }
+                    ensure_positive_duration(final_duration)?;
                 }
             }
             trimmed.time_remap = TimeRemap::SpeedCurve {
@@ -392,10 +381,7 @@ impl Project {
     fn validate_preview_source_bounds(&self, clip: &Clip) -> Result<(), CoreError> {
         match &clip.content {
             ClipContent::Media { asset_id } => {
-                let asset = self
-                    .assets
-                    .get(asset_id)
-                    .ok_or_else(|| CoreError::UnknownAsset(asset_id.clone()))?;
+                let asset = self.asset_or_err(asset_id)?;
                 if asset.kind.is_static() {
                     if clip.source_in != 0 {
                         return Err(CoreError::validation(

@@ -146,10 +146,7 @@ impl App {
         if status.stage == ExportStage::Failed
             && let Some(active) = &self.last_export_status
             && active.job_id != status.job_id
-            && matches!(
-                active.stage,
-                ExportStage::Preparing | ExportStage::Rendering | ExportStage::Finalizing
-            )
+            && active.stage.is_running()
         {
             self.record_action_error(status.error.unwrap_or_else(|| "Export failed".to_owned()));
             return Task::none();

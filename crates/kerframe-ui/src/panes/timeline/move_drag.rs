@@ -4,8 +4,7 @@ use std::collections::BTreeSet;
 
 use iced::{Color, Point};
 use kerframe_core::{
-    Animated, AssetKind, Clip, ClipContent, ClipId, EffectKind, Project, TimeUs, Track, TrackId,
-    TrackKind,
+    Animated, Clip, ClipContent, ClipId, EffectKind, Project, TimeUs, Track, TrackId, TrackKind,
 };
 use kerframe_render::PreviewOverride;
 
@@ -402,7 +401,7 @@ pub(crate) fn clip_compatible_with_track(
             match track_kind {
                 TrackKind::Video => asset.kind.is_visual(),
                 TrackKind::Audio => {
-                    matches!(asset.kind, AssetKind::Video | AssetKind::Audio)
+                    asset.kind.supports_audio()
                         && asset.metadata.has_audio_stream(clip.audio.stream_index)
                 }
                 TrackKind::OverlayText => false,

@@ -34,10 +34,7 @@ pub(super) fn apply_add_keyframe(
 ) -> Result<(), CoreError> {
     let (track_index, clip_index) = project.locate_clip(clip_id)?;
     ensure_track_writable(project, track_index)?;
-    let clip = project
-        .track_mut(track_index)
-        .and_then(|track| track.clip_mut(clip_index))
-        .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))?;
+    let clip = project.clip_mut_or_err(track_index, clip_index, clip_id)?;
     if keyframe.time_us < 0 || keyframe.time_us > clip.duration {
         return Err(CoreError::validation(format!(
             "keyframe time {} is outside clip range [0; {}]",
@@ -79,10 +76,7 @@ pub(super) fn apply_remove_keyframe(
 ) -> Result<(), CoreError> {
     let (track_index, clip_index) = project.locate_clip(clip_id)?;
     ensure_track_writable(project, track_index)?;
-    let clip = project
-        .track_mut(track_index)
-        .and_then(|track| track.clip_mut(clip_index))
-        .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))?;
+    let clip = project.clip_mut_or_err(track_index, clip_index, clip_id)?;
     match property {
         AnimatedProperty::TransformPosition => {
             let animated = animated_vec2_mut(clip, property)?;

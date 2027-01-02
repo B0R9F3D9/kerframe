@@ -582,7 +582,7 @@ impl SourcePlacementPlan {
 }
 
 fn placement_audio_streams(asset: &Asset) -> Vec<u32> {
-    if !matches!(asset.kind, AssetKind::Video | AssetKind::Audio) {
+    if !asset.kind.supports_audio() {
         return Vec::new();
     }
     if asset.metadata.audio_streams.is_empty() {

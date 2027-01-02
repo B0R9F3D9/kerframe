@@ -1354,7 +1354,7 @@ fn prepare_split_links(
     fresh_groups: &mut FreshInsertGroups,
 ) -> BTreeMap<usize, LinkGroupId> {
     let mut group_members: BTreeMap<LinkGroupId, BTreeSet<ClipId>> = BTreeMap::new();
-    for timeline in std::iter::once(&base.timeline).chain(base.compounds.values()) {
+    for timeline in base.timelines() {
         for track in &timeline.tracks {
             for clip in &track.clips {
                 if let Some(group) = &clip.link_group {
@@ -1449,7 +1449,7 @@ fn collect_active_ids(project: &Project) -> ActiveIds {
         bins: project.bins.iter().map(|bin| bin.id.clone()).collect(),
         ..ActiveIds::default()
     };
-    for timeline in std::iter::once(&project.timeline).chain(project.compounds.values()) {
+    for timeline in project.timelines() {
         ids.markers
             .extend(timeline.markers.iter().map(|marker| marker.id.clone()));
         for track in &timeline.tracks {
@@ -1706,7 +1706,7 @@ fn track_meta_equal(old: &Track, new: &Track) -> bool {
 
 fn clip_contexts(project: &Project) -> BTreeMap<ClipId, (TrackId, &Clip)> {
     let mut map = BTreeMap::new();
-    for timeline in std::iter::once(&project.timeline).chain(project.compounds.values()) {
+    for timeline in project.timelines() {
         for track in &timeline.tracks {
             for clip in &track.clips {
                 map.insert(clip.id.clone(), (track.id.clone(), clip.as_ref()));
@@ -1730,7 +1730,7 @@ fn diff_effects(before: &Project, after: &Project) -> Vec<EffectId> {
 
 fn effect_map(project: &Project) -> BTreeMap<EffectId, (&ClipId, usize, &crate::effects::Effect)> {
     let mut map = BTreeMap::new();
-    for timeline in std::iter::once(&project.timeline).chain(project.compounds.values()) {
+    for timeline in project.timelines() {
         for track in &timeline.tracks {
             for clip in &track.clips {
                 for (index, effect) in clip.effects.iter().enumerate() {

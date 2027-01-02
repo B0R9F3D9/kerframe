@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::animation::Animated;
 use crate::audio_dsp::AudioMaster;
+use crate::error::CoreError;
 use crate::geometry::Vec2;
 use crate::ids::{AssetId, ClipId, CompoundId, EffectId, LinkGroupId, MarkerId, TrackId};
 use crate::time::{Rational, TimeUs};
@@ -89,7 +90,7 @@ pub(crate) fn normalize_link_groups(project: &mut Project) {
     }
 
     let mut counts = BTreeMap::<LinkGroupId, usize>::new();
-    for timeline in std::iter::once(&project.timeline).chain(project.compounds.values()) {
+    for timeline in project.timelines() {
         for track in &timeline.tracks {
             for clip in &track.clips {
                 if let Some(group) = &clip.link_group {
@@ -112,6 +113,36 @@ pub(crate) fn normalize_link_groups(project: &mut Project) {
 }
 
 impl Project {
+    pub(crate) fn timelines(&self) -> impl Iterator<Item = &Timeline> {
+        std::iter::once(&self.timeline).chain(self.compounds.values())
+    }
+
+    fn all_tracks(&self) -> impl Iterator<Item = &Arc<Track>> {
+        self.timelines().flat_map(|timeline| &timeline.tracks)
+    }
+
+    pub(crate) fn track_mut_checked(&mut self, index: usize) -> Result<&mut Track, CoreError> {
+        self.track_mut(index)
+            .ok_or_else(|| CoreError::validation("track index out of bounds"))
+    }
+
+    pub(crate) fn clip_mut_or_err(
+        &mut self,
+        track_index: usize,
+        clip_index: usize,
+        clip_id: &ClipId,
+    ) -> Result<&mut Clip, CoreError> {
+        self.track_mut(track_index)
+            .and_then(|track| track.clip_mut(clip_index))
+            .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))
+    }
+
+    pub(crate) fn asset_or_err(&self, id: &AssetId) -> Result<&Arc<Asset>, CoreError> {
+        self.assets
+            .get(id)
+            .ok_or_else(|| CoreError::UnknownAsset(id.clone()))
+    }
+
     /// Whether the main timeline contains no clips.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -124,13 +155,7 @@ impl Project {
     /// End of the last clip on the main timeline, excluding work area padding.
     #[must_use]
     pub fn timeline_duration_us(&self) -> TimeUs {
-        self.timeline
-            .tracks
-            .iter()
-            .flat_map(|track| track.clips.iter())
-            .map(|clip| clip.timeline_end())
-            .max()
-            .unwrap_or(0)
+        self.timeline.duration_us()
     }
 
     pub fn new(canvas: CanvasSettings) -> Self {
@@ -190,39 +215,29 @@ impl Project {
     }
 
     pub(crate) fn clip_id_exists(&self, clip_id: &ClipId) -> bool {
-        std::iter::once(&self.timeline)
-            .chain(self.compounds.values())
-            .flat_map(|timeline| &timeline.tracks)
+        self.all_tracks()
             .flat_map(|track| &track.clips)
             .any(|clip| &clip.id == clip_id)
     }
 
     pub(crate) fn effect_id_exists(&self, effect_id: &EffectId) -> bool {
-        std::iter::once(&self.timeline)
-            .chain(self.compounds.values())
-            .flat_map(|timeline| &timeline.tracks)
+        self.all_tracks()
             .flat_map(|track| &track.clips)
             .any(|clip| clip.effects.iter().any(|effect| &effect.id == effect_id))
     }
 
     pub(crate) fn track_id_exists(&self, track_id: &TrackId) -> bool {
-        std::iter::once(&self.timeline)
-            .chain(self.compounds.values())
-            .flat_map(|timeline| &timeline.tracks)
-            .any(|track| &track.id == track_id)
+        self.all_tracks().any(|track| &track.id == track_id)
     }
 
     pub(crate) fn marker_id_exists(&self, marker_id: &MarkerId) -> bool {
-        std::iter::once(&self.timeline)
-            .chain(self.compounds.values())
+        self.timelines()
             .flat_map(|timeline| &timeline.markers)
             .any(|marker| &marker.id == marker_id)
     }
 
     pub(crate) fn link_group_exists(&self, group: &LinkGroupId) -> bool {
-        std::iter::once(&self.timeline)
-            .chain(self.compounds.values())
-            .flat_map(|timeline| &timeline.tracks)
+        self.all_tracks()
             .flat_map(|track| &track.clips)
             .any(|clip| clip.link_group.as_ref() == Some(group))
     }

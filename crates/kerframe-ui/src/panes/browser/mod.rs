@@ -1009,7 +1009,7 @@ impl Source {
             canvas.height = asset.metadata.height.clamp(2, 65534).next_multiple_of(2);
             canvas.fps = asset.metadata.fps.unwrap_or(canvas.fps);
         }
-        let audio_streams: Vec<u32> = if matches!(asset.kind, AssetKind::Video | AssetKind::Audio) {
+        let audio_streams: Vec<u32> = if asset.kind.supports_audio() {
             if asset.metadata.audio_streams.is_empty() {
                 if asset.kind == AssetKind::Audio {
                     vec![0]

@@ -4,7 +4,6 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use super::clip::repair_track_crossfades;
 use super::{TrimEdge, writable_track};
 use crate::error::CoreError;
 use crate::ids::{ClipId, TrackId};
@@ -104,8 +103,7 @@ pub(super) fn apply_ripple_delete_clips(
     edit.validate(&project.timeline.tracks, &affected)?;
     edit.apply(&mut project.timeline.tracks, &affected)?;
     for index in touched {
-        repair_track_crossfades(project, index);
-        project.repair_track_transitions(index);
+        project.repair_track_transitions_and_crossfades(index);
     }
     Ok(())
 }
@@ -145,8 +143,7 @@ pub(super) fn apply_ripple_trim_clips(
     };
     edit.apply(&mut project.timeline.tracks, &plan.affected)?;
     for &index in &plan.affected {
-        repair_track_crossfades(project, index);
-        project.repair_track_transitions(index);
+        project.repair_track_transitions_and_crossfades(index);
     }
     Ok(())
 }
@@ -219,8 +216,7 @@ pub(super) fn apply_ripple_delete_gap(
     edit.validate(&project.timeline.tracks, &affected)?;
     edit.apply(&mut project.timeline.tracks, &affected)?;
     for &index in &affected {
-        repair_track_crossfades(project, index);
-        project.repair_track_transitions(index);
+        project.repair_track_transitions_and_crossfades(index);
     }
     Ok(())
 }

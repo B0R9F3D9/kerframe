@@ -153,13 +153,7 @@ pub fn available_encoders() -> Result<Vec<String>, RenderError> {
 
 /// Computes the project duration as the maximum `clip.timeline_end()` across all tracks.
 pub fn project_duration_us(project: &Project) -> TimeUs {
-    let mut duration: TimeUs = 0;
-    for track in &project.timeline.tracks {
-        for clip in &track.clips {
-            duration = duration.max(clip.timeline_end());
-        }
-    }
-    duration
+    project.timeline_duration_us().max(0)
 }
 
 /// Resolves the half-open `[start_us, end_us)` timeline range shared by audio preparation and export.

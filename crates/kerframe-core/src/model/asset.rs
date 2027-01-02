@@ -282,6 +282,10 @@ impl AssetKind {
         matches!(self, Self::Image)
     }
 
+    pub fn supports_audio(self) -> bool {
+        matches!(self, Self::Video | Self::Audio)
+    }
+
     pub fn is_visual(self) -> bool {
         matches!(self, Self::Video | Self::Image | Self::ImageSequence)
     }

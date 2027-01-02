@@ -111,9 +111,7 @@ fn apply_clip_property(project: &mut Project, change: &PropertyChange) -> Result
             project.timeline.tracks[track_index].id
         )));
     }
-    let track = project
-        .track_mut(track_index)
-        .ok_or_else(|| CoreError::validation("track index out of bounds"))?;
+    let track = project.track_mut_checked(track_index)?;
     let clip = track
         .clip_mut(clip_index)
         .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))?;

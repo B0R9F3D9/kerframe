@@ -92,7 +92,7 @@ impl Rational {
 
     /// Frame index (floor) containing the given timestamp.
     pub fn us_to_frame_floor(&self, time_us: TimeUs) -> i64 {
-        if self.den <= 0 || self.num <= 0 {
+        if !self.is_valid() {
             return 0;
         }
         let num = i128::from(time_us) * i128::from(self.num);
@@ -105,7 +105,7 @@ impl Rational {
     /// Uses `frame_to_us_round`, so stepping between frame boundaries stays consistent with
     /// rendering hashes and never skips or sticks on rounded microsecond boundaries.
     pub fn us_to_rounded_frame_floor(&self, time_us: TimeUs) -> i64 {
-        if self.den <= 0 || self.num <= 0 {
+        if !self.is_valid() {
             return 0;
         }
         let frame = self.us_to_frame_floor(time_us);
@@ -118,7 +118,7 @@ impl Rational {
 
     /// Start timestamp of a frame, rounded to the nearest microsecond (half-to-even).
     pub fn frame_to_us_round(&self, frame: i64) -> TimeUs {
-        if self.den <= 0 || self.num <= 0 {
+        if !self.is_valid() {
             return 0;
         }
         let num = i128::from(frame)
@@ -130,7 +130,7 @@ impl Rational {
 
     /// Number of frames needed to cover `duration_us` (ceiling, at least 1 for positive durations).
     pub fn frames_ceil(&self, duration_us: TimeUs) -> i64 {
-        if duration_us <= 0 || self.den <= 0 || self.num <= 0 {
+        if duration_us <= 0 || !self.is_valid() {
             return 0;
         }
         let num = i128::from(duration_us) * i128::from(self.num);
@@ -141,7 +141,7 @@ impl Rational {
 
     /// Number of frames covering a duration, rounded to the nearest frame (minimum 1 when positive).
     pub fn frames_round(&self, duration_us: TimeUs) -> i64 {
-        if duration_us <= 0 || self.den <= 0 || self.num <= 0 {
+        if duration_us <= 0 || !self.is_valid() {
             return 0;
         }
         let num = i128::from(duration_us) * i128::from(self.num);

@@ -42,7 +42,7 @@ impl Project {
             }
             asset.validate()?;
         }
-        for timeline in std::iter::once(&self.timeline).chain(self.compounds.values()) {
+        for timeline in self.timelines() {
             if timeline.work_area.is_some_and(|(a, b)| a < 0 || a >= b) {
                 return Err(CoreError::validation("invalid work area"));
             }
@@ -146,7 +146,7 @@ impl Project {
             .map(|id| (id.clone(), BTreeSet::new()))
             .collect();
         let mut top_level_refs = BTreeSet::new();
-        for timeline in std::iter::once(&self.timeline).chain(self.compounds.values()) {
+        for timeline in self.timelines() {
             for track in &timeline.tracks {
                 for clip in &track.clips {
                     let Some(compound_id) = clip.compound_id() else {
@@ -484,7 +484,7 @@ impl Project {
                     ))
                 })?;
                 (
-                    max_timeline_end(timeline),
+                    timeline.duration_us(),
                     clip.source_in,
                     clip.source_end().ok_or_else(|| {
                         CoreError::validation(format!("clip {} source range overflows", clip.id))
@@ -631,7 +631,7 @@ impl Project {
                 .get(asset_id)
                 .map(|asset| asset.metadata.duration_us),
             ClipContent::Compound { compound_id } => {
-                self.compounds.get(compound_id).map(max_timeline_end)
+                self.compounds.get(compound_id).map(Timeline::duration_us)
             }
             ClipContent::Text(_) | ClipContent::Adjustment => None,
         }
@@ -669,10 +669,7 @@ impl Project {
         if let TimeRemap::FreezeFrame { source_time_us } = &clip.time_remap {
             match &clip.content {
                 ClipContent::Media { asset_id } => {
-                    let asset = self
-                        .assets
-                        .get(asset_id)
-                        .ok_or_else(|| CoreError::UnknownAsset(asset_id.clone()))?;
+                    let asset = self.asset_or_err(asset_id)?;
                     if *source_time_us > asset.metadata.duration_us {
                         return Err(CoreError::validation(format!(
                             "freeze frame source_time_us {source_time_us} exceeds asset {} duration {}",
@@ -742,7 +739,7 @@ impl Project {
                 let source_end = clip.source_end().ok_or_else(|| {
                     CoreError::validation(format!("clip {} source range overflows", clip.id))
                 })?;
-                let nested_end = max_timeline_end(timeline);
+                let nested_end = timeline.duration_us();
                 if source_end > nested_end {
                     return Err(CoreError::validation(format!(
                         "compound clip {} source_end {source_end} exceeds nested timeline end {nested_end}",
@@ -778,13 +775,10 @@ impl Project {
         clip: &Clip,
         asset_id: &AssetId,
     ) -> Result<(), CoreError> {
-        let asset = self
-            .assets
-            .get(asset_id)
-            .ok_or_else(|| CoreError::UnknownAsset(asset_id.clone()))?;
+        let asset = self.asset_or_err(asset_id)?;
         let compatible = match track_kind {
             TrackKind::Video => asset.kind.is_visual(),
-            TrackKind::Audio => matches!(asset.kind, AssetKind::Video | AssetKind::Audio),
+            TrackKind::Audio => asset.kind.supports_audio(),
             TrackKind::OverlayText => false,
         };
         if !compatible {
@@ -834,7 +828,7 @@ impl Project {
         let mut effect_ids = BTreeSet::new();
         let mut transition_ids = BTreeSet::new();
         let mut marker_ids = BTreeSet::new();
-        for timeline in std::iter::once(&self.timeline).chain(self.compounds.values()) {
+        for timeline in self.timelines() {
             for marker in &timeline.markers {
                 if !marker_ids.insert(marker.id.clone()) {
                     return Err(CoreError::DuplicateId {
@@ -884,15 +878,22 @@ impl Project {
     }
 }
 
+impl super::timeline::Marker {
+    pub(crate) fn validate(&self) -> Result<(), CoreError> {
+        if self.id.as_str().trim().is_empty() {
+            return Err(CoreError::validation("marker id must not be empty"));
+        }
+        if self.time_us < 0 {
+            return Err(CoreError::validation("marker time_us must be non-negative"));
+        }
+        Ok(())
+    }
+}
+
 fn validate_markers(markers: &[super::timeline::Marker]) -> Result<(), CoreError> {
     let mut previous_time: Option<TimeUs> = None;
     for marker in markers {
-        if marker.id.as_str().trim().is_empty() {
-            return Err(CoreError::validation("marker id must not be empty"));
-        }
-        if marker.time_us < 0 {
-            return Err(CoreError::validation("marker time_us must be non-negative"));
-        }
+        marker.validate()?;
         if let Some(previous) = previous_time
             && marker.time_us < previous
         {
@@ -906,16 +907,6 @@ fn validate_markers(markers: &[super::timeline::Marker]) -> Result<(), CoreError
 }
 
 const MAX_COMPOUND_DEPTH: usize = 8;
-
-fn max_timeline_end(timeline: &Timeline) -> TimeUs {
-    timeline
-        .tracks
-        .iter()
-        .flat_map(|track| track.clips.iter())
-        .map(|clip| clip.timeline_end())
-        .max()
-        .unwrap_or(0)
-}
 
 fn compound_depth(
     compound_id: &CompoundId,
@@ -1020,10 +1011,7 @@ impl Project {
                 ..
             } = &effect.kind
             {
-                let asset = self
-                    .assets
-                    .get(lut_id)
-                    .ok_or_else(|| CoreError::UnknownAsset(lut_id.clone()))?;
+                let asset = self.asset_or_err(lut_id)?;
                 if asset.kind != AssetKind::Lut {
                     return Err(CoreError::validation(format!(
                         "color_grade lut_asset_id {lut_id} must reference a lut asset, found {:?}",
