@@ -44,7 +44,7 @@ fn clip_overlaps(track: &Track, start: TimeUs, end: TimeUs) -> bool {
 }
 
 fn audio_streams_for(kind: AssetKind, metadata: &AssetMetadata) -> &[AudioStreamInfo] {
-    if matches!(kind, AssetKind::Video | AssetKind::Audio) {
+    if kind.supports_audio() {
         &metadata.audio_streams
     } else {
         &[]

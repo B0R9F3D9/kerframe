@@ -1409,6 +1409,28 @@ struct VideoEncodeRun<'a> {
     deferred_flushed: bool,
 }
 
+impl EncodeProgress {
+    fn check_cancelled(&self, options: &ExportOptions) -> Result<(), RenderError> {
+        if cancel_encode(options, &self.stop) {
+            return Err(RenderError::ExportCancelled);
+        }
+        Ok(())
+    }
+
+    fn begin_audio_muxing(
+        &self,
+        encoder: &mut MediaEncoder,
+        normalize: bool,
+    ) -> Result<(), RenderError> {
+        if normalize {
+            self.audio_pass.store(2, Ordering::Release);
+        }
+        encoder
+            .begin_muxing_audio()
+            .map_err(|error| RenderError::NativeEncode(error.to_string()))
+    }
+}
+
 impl VideoEncodeRun<'_> {
     fn run(mut self) -> Result<EncodeOutput, RenderError> {
         while self.video.is_some() {
@@ -1417,9 +1439,7 @@ impl VideoEncodeRun<'_> {
             };
             self.encode_frame(frame)?;
         }
-        if cancel_encode(self.options, &self.state.stop) {
-            return Err(RenderError::ExportCancelled);
-        }
+        self.state.check_cancelled(self.options)?;
         if self
             .video
             .as_ref()
@@ -1428,9 +1448,7 @@ impl VideoEncodeRun<'_> {
             return Err(worker_disappeared());
         }
         self.drain_audio()?;
-        if cancel_encode(self.options, &self.state.stop) {
-            return Err(RenderError::ExportCancelled);
-        }
+        self.state.check_cancelled(self.options)?;
         tracing::debug!("mux_finalize");
         let finalize_started = Instant::now();
         self.encoder
@@ -1447,9 +1465,7 @@ impl VideoEncodeRun<'_> {
     }
 
     fn encode_frame(&mut self, mut frame: EncodeInputFrame) -> Result<(), RenderError> {
-        if cancel_encode(self.options, &self.state.stop) {
-            return Err(RenderError::ExportCancelled);
-        }
+        self.state.check_cancelled(self.options)?;
         let begin = Instant::now();
         self.encoder
             .write_prepared_video(&mut frame)
@@ -1477,12 +1493,8 @@ impl VideoEncodeRun<'_> {
         };
         if !self.audio_started && feed.is_ready()? {
             self.audio_started = true;
-            if self.normalize {
-                self.state.audio_pass.store(2, Ordering::Release);
-            }
-            self.encoder
-                .begin_muxing_audio()
-                .map_err(|error| RenderError::NativeEncode(error.to_string()))?;
+            self.state
+                .begin_audio_muxing(&mut self.encoder, self.normalize)?;
         }
         if self.audio_started {
             let time =
@@ -1516,9 +1528,7 @@ impl VideoEncodeRun<'_> {
         if !self.audio_started {
             let began = Instant::now();
             while !feed.is_ready()? {
-                if cancel_encode(self.options, &self.state.stop) {
-                    return Err(RenderError::ExportCancelled);
-                }
+                self.state.check_cancelled(self.options)?;
                 self.state.waiting.store(true, Ordering::Release);
                 std::thread::sleep(Duration::from_millis(3));
             }
@@ -1526,12 +1536,8 @@ impl VideoEncodeRun<'_> {
             let waited = began.elapsed();
             self.timings.audio_total += waited;
             add_progress_ns(&self.state.audio_ns, waited);
-            if self.normalize {
-                self.state.audio_pass.store(2, Ordering::Release);
-            }
-            self.encoder
-                .begin_muxing_audio()
-                .map_err(|error| RenderError::NativeEncode(error.to_string()))?;
+            self.state
+                .begin_audio_muxing(&mut self.encoder, self.normalize)?;
         }
         feed.feed_until(
             &mut self.encoder,

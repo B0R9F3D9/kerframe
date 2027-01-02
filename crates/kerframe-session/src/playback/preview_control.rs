@@ -132,6 +132,10 @@ impl ControllerInner {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn is_active_scrub(state: &ControlState, token: ActiveInteractiveEdit) -> bool {
+        Self::token_is_current(state, token) && token.kind == InteractiveEditKind::Scrub
+    }
+
     fn token_is_current(state: &ControlState, token: ActiveInteractiveEdit) -> bool {
         state.active_edit == Some(token)
             && token.identity == state.snapshot.identity()
@@ -694,9 +698,7 @@ impl PreviewController {
     /// transport fade-out, while the playhead/frame move locally with no audio command spam.
     pub fn scrub_begin(&self, token: ActiveInteractiveEdit, time_us: TimeUs) {
         let mut state = self.inner.lock_state();
-        if !ControllerInner::token_is_current(&state, token)
-            || token.kind != InteractiveEditKind::Scrub
-        {
+        if !ControllerInner::is_active_scrub(&state, token) {
             return;
         }
         state.preroll = None;
@@ -755,9 +757,7 @@ impl PreviewController {
     /// the single 60 ms debounce deadline. No audio command is queued while dragging.
     pub fn scrub_update(&self, token: ActiveInteractiveEdit, time_us: TimeUs) {
         let mut state = self.inner.lock_state();
-        if !ControllerInner::token_is_current(&state, token)
-            || token.kind != InteractiveEditKind::Scrub
-        {
+        if !ControllerInner::is_active_scrub(&state, token) {
             return;
         }
         let transport = &self.inner.transport;
@@ -776,9 +776,7 @@ impl PreviewController {
         final_time_us: Option<TimeUs>,
         resume_playback: bool,
     ) {
-        if !ControllerInner::token_is_current(state, token)
-            || token.kind != InteractiveEditKind::Scrub
-        {
+        if !ControllerInner::is_active_scrub(state, token) {
             return;
         }
         if let Some(time_us) = final_time_us {

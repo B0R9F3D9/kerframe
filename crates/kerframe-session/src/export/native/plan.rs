@@ -805,6 +805,13 @@ struct RateControlOptions<'a> {
 }
 
 impl RateControlOptions<'_> {
+    fn append_amf_cqp(&mut self, qp: u32) {
+        let qp = qp.to_string();
+        insert_native_option(self.options, "rc", "cqp");
+        insert_native_option(self.options, "qp_i", &qp);
+        insert_native_option(self.options, "qp_p", &qp);
+    }
+
     fn append_crf(&mut self, crf: f32) -> Result<(), RenderError> {
         if !crf.is_finite() || crf < 0.0 {
             return Err(RenderError::ExportConfig(format!(
@@ -841,9 +848,7 @@ impl RateControlOptions<'_> {
                 insert_native_option(self.options, "b", "0");
             }
             EncoderFamily::Amf => {
-                insert_native_option(self.options, "rc", "cqp");
-                insert_native_option(self.options, "qp_i", &crf_qp.to_string());
-                insert_native_option(self.options, "qp_p", &crf_qp.to_string());
+                self.append_amf_cqp(crf_qp);
             }
             EncoderFamily::Qsv | EncoderFamily::Vaapi => {
                 insert_native_option(self.options, "global_quality", &crf_text);
@@ -961,9 +966,7 @@ impl RateControlOptions<'_> {
                 insert_native_option(self.options, "qp", &qp.to_string());
             }
             EncoderFamily::Amf => {
-                insert_native_option(self.options, "rc", "cqp");
-                insert_native_option(self.options, "qp_i", &qp.to_string());
-                insert_native_option(self.options, "qp_p", &qp.to_string());
+                self.append_amf_cqp(qp);
             }
             EncoderFamily::Qsv => {
                 insert_native_option(self.options, "global_quality", &qp.to_string());

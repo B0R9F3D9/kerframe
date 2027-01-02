@@ -169,84 +169,84 @@ fn max_fitting_crossfade(
 }
 
 impl Project {
-    pub(super) fn repair_track_transitions_and_crossfades(&mut self, index: usize) {
-        repair_track_crossfades(self, index);
-        self.repair_track_transitions(index);
-    }
-}
-
-fn repair_track_crossfades(project: &mut Project, track_index: usize) {
-    let Project {
-        assets,
-        timeline,
-        compounds,
-        ..
-    } = project;
-    let Some(track) = timeline.tracks.get_mut(track_index).map(Arc::make_mut) else {
-        return;
-    };
-    if track.kind != TrackKind::Audio {
-        for clip in &mut track.clips {
-            clear_crossfade(clip);
-        }
-        return;
-    }
-    for index in 0..track.clips.len() {
-        let Some(current_duration) = track.clips[index]
-            .audio
-            .crossfade_out
-            .as_ref()
-            .map(|transition| transition.duration_us)
-        else {
-            continue;
-        };
-        let left = Arc::clone(&track.clips[index]);
-        let Some(right) = track.clips.get(index + 1).map(Arc::clone) else {
-            clear_crossfade(&mut track.clips[index]);
-            continue;
-        };
-        let target_matches = left
-            .audio
-            .crossfade_out
-            .as_ref()
-            .is_some_and(|transition| transition.next_clip_id == right.id);
-        if !target_matches || left.timeline_end() != right.timeline_start {
-            clear_crossfade(&mut track.clips[index]);
-            continue;
-        }
-        let incoming_after = if index > 0 {
-            let previous = &track.clips[index - 1];
-            if previous.timeline_end() == left.timeline_start {
-                previous
-                    .audio
-                    .crossfade_out
-                    .as_ref()
-                    .filter(|transition| transition.next_clip_id == left.id)
-                    .map_or(0, |transition| transition.lengths().1)
-            } else {
-                0
-            }
-        } else {
-            0
-        };
-        let max_duration = max_fitting_crossfade(
+    fn repair_track_crossfades(&mut self, track_index: usize) {
+        let Project {
             assets,
+            timeline,
             compounds,
-            &left,
-            &right,
-            incoming_after,
-            current_duration,
-        );
-        if max_duration <= 0 {
-            clear_crossfade(&mut track.clips[index]);
-        } else if max_duration < current_duration
-            && let Some(transition) = Arc::make_mut(&mut track.clips[index])
+            ..
+        } = self;
+        let Some(track) = timeline.tracks.get_mut(track_index).map(Arc::make_mut) else {
+            return;
+        };
+        if track.kind != TrackKind::Audio {
+            for clip in &mut track.clips {
+                clear_crossfade(clip);
+            }
+            return;
+        }
+        for index in 0..track.clips.len() {
+            let Some(current_duration) = track.clips[index]
                 .audio
                 .crossfade_out
-                .as_mut()
-        {
-            transition.duration_us = max_duration;
+                .as_ref()
+                .map(|transition| transition.duration_us)
+            else {
+                continue;
+            };
+            let left = Arc::clone(&track.clips[index]);
+            let Some(right) = track.clips.get(index + 1).map(Arc::clone) else {
+                clear_crossfade(&mut track.clips[index]);
+                continue;
+            };
+            let target_matches = left
+                .audio
+                .crossfade_out
+                .as_ref()
+                .is_some_and(|transition| transition.next_clip_id == right.id);
+            if !target_matches || left.timeline_end() != right.timeline_start {
+                clear_crossfade(&mut track.clips[index]);
+                continue;
+            }
+            let incoming_after = if index > 0 {
+                let previous = &track.clips[index - 1];
+                if previous.timeline_end() == left.timeline_start {
+                    previous
+                        .audio
+                        .crossfade_out
+                        .as_ref()
+                        .filter(|transition| transition.next_clip_id == left.id)
+                        .map_or(0, |transition| transition.lengths().1)
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            let max_duration = max_fitting_crossfade(
+                assets,
+                compounds,
+                &left,
+                &right,
+                incoming_after,
+                current_duration,
+            );
+            if max_duration <= 0 {
+                clear_crossfade(&mut track.clips[index]);
+            } else if max_duration < current_duration
+                && let Some(transition) = Arc::make_mut(&mut track.clips[index])
+                    .audio
+                    .crossfade_out
+                    .as_mut()
+            {
+                transition.duration_us = max_duration;
+            }
         }
+    }
+
+    pub(super) fn repair_track_transitions_and_crossfades(&mut self, index: usize) {
+        self.repair_track_crossfades(index);
+        self.repair_track_transitions(index);
     }
 }
 

@@ -338,31 +338,23 @@ impl PreviewRequest {
     /// cached preview frames.
     #[must_use]
     pub fn view_key(&self) -> [u8; 32] {
-        let (width, height) = self.render_dimensions();
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"kerframe-preview-view-v5");
-        hasher.update(&self.snapshot.identity().to_le_bytes());
-        hasher.update(&self.snapshot.revision().to_le_bytes());
-        hasher.update(&width.to_le_bytes());
-        hasher.update(&height.to_le_bytes());
-        hasher.update(&self.effective_scale().factor().to_bits().to_le_bytes());
-        hasher.update(&[
-            u8::from(self.interactive_scrub),
-            u8::from(self.bypass_all_fx),
-        ]);
-        hash_preview_override(&mut hasher, self.preview_override.as_ref());
-        *hasher.finalize().as_bytes()
+        self.request_hash(b"kerframe-preview-view-v5", None)
     }
 
     #[must_use]
     pub fn root_node_hash(&self) -> [u8; 32] {
+        self.request_hash(b"kerframe-preview-v5", Some(self.render_playhead_us()))
+    }
+
+    fn request_hash(&self, domain: &[u8], playhead: Option<TimeUs>) -> [u8; 32] {
         let (width, height) = self.render_dimensions();
-        let playhead = self.render_playhead_us();
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"kerframe-preview-v5");
+        hasher.update(domain);
         hasher.update(&self.snapshot.identity().to_le_bytes());
         hasher.update(&self.snapshot.revision().to_le_bytes());
-        hasher.update(&playhead.to_le_bytes());
+        if let Some(playhead) = playhead {
+            hasher.update(&playhead.to_le_bytes());
+        }
         hasher.update(&width.to_le_bytes());
         hasher.update(&height.to_le_bytes());
         hasher.update(&self.effective_scale().factor().to_bits().to_le_bytes());
@@ -432,6 +424,10 @@ struct SharedState<I: PreviewImage> {
 }
 
 impl<I: PreviewImage> SharedState<I> {
+    fn bump_wake_sequence(&mut self) {
+        self.wake_sequence = self.wake_sequence.wrapping_add(1).max(1);
+    }
+
     fn new() -> Self {
         Self {
             telemetry: None,
@@ -918,10 +914,7 @@ impl<I: PreviewImage> PreviewRenderer<I> {
         state.current_request_hash = None;
         state.fallback_frame = None;
         state.last_error = None;
-        state.wake_sequence = state.wake_sequence.wrapping_add(1);
-        if state.wake_sequence == 0 {
-            state.wake_sequence = 1;
-        }
+        state.bump_wake_sequence();
         ready.notify_all();
     }
 
@@ -929,10 +922,7 @@ impl<I: PreviewImage> PreviewRenderer<I> {
     pub fn wake(&self) {
         let (lock, ready) = &*self.shared;
         let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        state.wake_sequence = state.wake_sequence.wrapping_add(1);
-        if state.wake_sequence == 0 {
-            state.wake_sequence = 1;
-        }
+        state.bump_wake_sequence();
         ready.notify_all();
     }
 
