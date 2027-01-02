@@ -353,10 +353,8 @@ pub fn elide_text(content: &str, size: f32, font: iced::Font, max_width: f32) ->
         }
         let prefix = &candidate[..candidate.len().saturating_sub("…".len())];
         let shorter = remove_last_grapheme(prefix).trim_end();
-        let mut next = String::with_capacity(shorter.len() + "…".len());
-        next.push_str(shorter);
-        next.push('…');
-        candidate = next;
+        candidate.truncate(shorter.len());
+        candidate.push('…');
     }
 }
 

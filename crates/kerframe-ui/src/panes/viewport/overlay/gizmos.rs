@@ -1,6 +1,7 @@
 //! On-canvas gizmo target selection, hit-testing and gesture math (pure, GPU-free).
 pub use crate::protocol::types::{GizmoEdit, GizmoEditValue};
 
+use kerframe_design::style::positive_scale;
 use std::collections::BTreeSet;
 
 use kerframe_core::{
@@ -313,14 +314,6 @@ fn dot(a: Vec2, b: Vec2) -> f32 {
 
 pub(super) fn length(v: Vec2) -> f32 {
     (v.x * v.x + v.y * v.y).sqrt()
-}
-
-fn positive_scale(ui_scale: f32) -> f32 {
-    if ui_scale.is_finite() && ui_scale > 0.0 {
-        ui_scale
-    } else {
-        1.0
-    }
 }
 
 /// Clamps `point` into the given axis-aligned rectangle.

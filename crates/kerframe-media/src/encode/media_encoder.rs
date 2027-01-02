@@ -7,6 +7,7 @@
 )]
 
 use crate::ffmpeg_util::export_pixel_format;
+use crate::paths::persist_temp;
 use crate::probe::native_codec::vaapi_nodes;
 use std::collections::BTreeMap;
 use std::ffi::CString;
@@ -586,9 +587,7 @@ impl MediaEncoder {
         let file = std::fs::OpenOptions::new().write(true).open(&temporary)?;
         file.sync_all()?;
         drop(file);
-        temporary
-            .persist(&destination)
-            .map_err(|error| MediaError::Io(error.error))?;
+        persist_temp(temporary, &destination)?;
         #[cfg(unix)]
         if let Some(parent) = destination.parent()
             && let Ok(dir) = std::fs::File::open(parent)

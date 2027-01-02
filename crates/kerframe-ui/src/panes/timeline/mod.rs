@@ -15,6 +15,7 @@ mod widget;
 pub use crate::protocol::timeline::TimelineMessage;
 pub use crate::protocol::types::TimelineTool;
 
+use crate::panes::ModifierState;
 use kerframe_core::Track;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -336,9 +337,7 @@ impl<'a> TimelineProgram<'a> {
 pub struct TimelineState {
     scroll_offset: Vector,
     handle: Option<handles::Drag>,
-    alt: bool,
-    ctrl: bool,
-    shift: bool,
+    modifiers: ModifierState,
     marquee: Option<marquee::MarqueeDrag>,
     last_playhead_us: Option<TimeUs>,
     last_bounds: Option<(u32, u32)>,

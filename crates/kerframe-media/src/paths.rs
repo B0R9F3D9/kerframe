@@ -105,6 +105,10 @@ pub(crate) struct PrintfPattern {
     pub suffix: String,
 }
 
+fn valid_frame_digits(digits: &str) -> bool {
+    (1..=12).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 impl PrintfPattern {
     fn frame_key(&self, name: &str) -> Option<(u64, usize)> {
         let digits = name
@@ -112,9 +116,8 @@ impl PrintfPattern {
             .strip_suffix(&self.suffix)?;
         // image2 permits extra digits only when the number overflows the field width.
         if digits.len() < self.width
-            || digits.len() > 12
+            || !valid_frame_digits(digits)
             || (digits.len() > self.width && digits.starts_with('0'))
-            || !digits.bytes().all(|byte| byte.is_ascii_digit())
         {
             return None;
         }
@@ -239,6 +242,21 @@ fn unescape_percent_literals(text: &str) -> String {
     result
 }
 
+#[cfg(unix)]
+pub(crate) fn sync_parent(path: &Path) {
+    if let Ok(directory) = File::open(parent_dir(path)) {
+        let _ = directory.sync_all();
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn sync_parent(_path: &Path) {}
+
+pub(crate) fn persist_temp(temp: tempfile::TempPath, path: &Path) -> Result<(), MediaError> {
+    temp.persist(path)
+        .map_err(|error| MediaError::Io(error.error))
+}
+
 pub(crate) fn parent_dir(path: &Path) -> &Path {
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -260,7 +278,7 @@ pub(crate) fn split_trailing_number(path: &Path) -> Option<(&str, &str, &str)> {
         .find(|(_, character)| !character.is_ascii_digit())
         .map_or(0, |(index, character)| index + character.len_utf8());
     let digits = stem.get(digit_start..)?;
-    if digits.is_empty() || digits.len() > 12 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+    if !valid_frame_digits(digits) {
         return None;
     }
     Some((stem.get(..digit_start)?, digits, suffix))
@@ -284,10 +302,7 @@ pub(crate) fn concrete_sequence_frames(path: &Path) -> Vec<PathBuf> {
             }
             let name = candidate.file_name()?.to_str()?;
             let middle = name.strip_prefix(prefix)?.strip_suffix(suffix)?;
-            if middle.is_empty()
-                || middle.len() > 12
-                || !middle.bytes().all(|byte| byte.is_ascii_digit())
-            {
+            if !valid_frame_digits(middle) {
                 return None;
             }
             let number = middle.parse::<u64>().ok()?;

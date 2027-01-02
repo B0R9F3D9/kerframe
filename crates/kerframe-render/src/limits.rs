@@ -51,5 +51,11 @@ pub(crate) fn validate_buffer_size(
             limits.max_buffer_size
         )));
     }
+    if bytes > u64::from(limits.max_storage_buffer_binding_size) {
+        return Err(RenderError::InvalidConfig(format!(
+            "{context} requires {bytes} bytes, exceeding device max_storage_buffer_binding_size {}",
+            limits.max_storage_buffer_binding_size
+        )));
+    }
     Ok(())
 }

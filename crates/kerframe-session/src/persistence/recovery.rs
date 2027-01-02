@@ -551,7 +551,7 @@ pub fn prune_rolling_autosaves(
     };
     let files = rolling_autosaves(entries);
     let keep = depth.clamp(1, 100) as usize;
-    for path in files.into_iter().skip(keep) {
+    for path in files.skip(keep) {
         if let Err(error) = fs::remove_file(&path) {
             tracing::warn!(path = %path.display(), %error, "failed to remove old rolling autosave");
         }
@@ -559,7 +559,7 @@ pub fn prune_rolling_autosaves(
     Ok(())
 }
 
-fn rolling_autosaves(entries: fs::ReadDir) -> Vec<PathBuf> {
+fn rolling_autosaves(entries: fs::ReadDir) -> impl Iterator<Item = PathBuf> {
     let mut files = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
@@ -575,7 +575,7 @@ fn rolling_autosaves(entries: fs::ReadDir) -> Vec<PathBuf> {
         files.push((autosave_sort_key(name), path));
     }
     files.sort_by(|left, right| right.0.cmp(&left.0));
-    files.into_iter().map(|(_, path)| path).collect()
+    files.into_iter().map(|(_, path)| path)
 }
 
 fn autosave_sort_key(name: &str) -> (u64, u64, String) {

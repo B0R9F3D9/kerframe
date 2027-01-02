@@ -58,7 +58,7 @@ impl App {
             .iter()
             .filter(|track| !track.locked)
             .find(|target| {
-                let next_index = target.clips.partition_point(|c| c.timeline_start < now);
+                let next_index = target.first_clip_starting_at_or_after(now);
                 let previous = next_index.checked_sub(1).and_then(|i| target.clips.get(i));
                 if previous.is_some_and(|clip| clip.timeline_end() > now) {
                     return false;

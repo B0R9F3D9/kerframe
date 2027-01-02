@@ -25,6 +25,7 @@
 //! # Ok::<(), kerframe_media::MediaError>(())
 //! ```
 use crate::paths::resolve_asset_or_offline;
+use crate::paths::sync_parent;
 use crate::util::{WorkerJob, WorkerPool};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::ops::Range;
@@ -792,16 +793,7 @@ fn write_binary_peaks_levels(
         file.sync_all()?;
         drop(file);
         std::fs::rename(&temp_path, path)?;
-        #[cfg(unix)]
-        {
-            let parent = path
-                .parent()
-                .filter(|dir| !dir.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            if let Ok(directory) = std::fs::File::open(parent) {
-                let _ = directory.sync_all();
-            }
-        }
+        sync_parent(path);
         Ok(())
     })();
     if let Err(err) = write_result {

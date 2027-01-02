@@ -1,6 +1,7 @@
 //! Shared compact formatting for rates and time-like metadata in the UI.
 
 use kerframe_core::Rational;
+pub(crate) use kerframe_session::playback::transport::sample_rate_khz;
 
 /// Formats a project frame rate without trailing zeroes: `30`, `29.97`, `23.976`.
 #[must_use]
@@ -20,8 +21,6 @@ pub(crate) fn fps(fps: Rational) -> String {
             .to_owned()
     }
 }
-
-pub(crate) use kerframe_session::playback::transport::sample_rate_khz;
 
 #[cfg(test)]
 mod tests {

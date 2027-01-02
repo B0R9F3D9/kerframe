@@ -164,9 +164,7 @@ pub(super) fn apply_ripple_delete_gap(
         .ok_or_else(|| CoreError::UnknownTrack(track_id.clone()))?;
     // Locate the first clip starting at or after the requested point. A clip that strictly
     // contains `start_us` means the point is not inside a gap.
-    let next_index = track
-        .clips
-        .partition_point(|clip| clip.timeline_start < start_us);
+    let next_index = track.first_clip_starting_at_or_after(start_us);
     if let Some(previous) = next_index.checked_sub(1).and_then(|i| track.clips.get(i))
         && previous.timeline_end() > start_us
     {

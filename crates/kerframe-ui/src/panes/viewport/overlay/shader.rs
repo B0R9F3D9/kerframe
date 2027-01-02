@@ -1,5 +1,6 @@
 //! GPU primitive and pipeline for the analytic-SDF player overlay.
 
+pub use kerframe_render::color::srgb_to_linear;
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::size_of;
 use std::sync::Arc;
@@ -21,8 +22,6 @@ static NEXT_OVERLAY_ID: AtomicU64 = AtomicU64::new(1);
 pub fn allocate_overlay_id() -> u64 {
     NEXT_OVERLAY_ID.fetch_add(1, Ordering::Relaxed)
 }
-
-pub use kerframe_render::color::srgb_to_linear;
 
 #[must_use]
 pub fn srgb_to_linear_rgb(rgb: [f32; 3]) -> [f32; 3] {

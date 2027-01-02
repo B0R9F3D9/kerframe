@@ -242,12 +242,8 @@ fn project_state(snapshot: &ProjectSnapshot) -> Value {
 fn timeline_slice(snapshot: &ProjectSnapshot, range: &Slice) -> Value {
     let mut tracks = Vec::new();
     for track in &snapshot.timeline.tracks {
-        let first = track
-            .clips
-            .partition_point(|c| c.timeline_end() <= range.start_us);
-        let last = track
-            .clips
-            .partition_point(|c| c.timeline_start < range.end_us);
+        let first = track.first_clip_ending_after(range.start_us);
+        let last = track.first_clip_starting_at_or_after(range.end_us);
         if first >= last || range.start_us == range.end_us {
             continue;
         }

@@ -1310,12 +1310,6 @@ fn validate_output_resources(
         &limits,
         format_args!("{format:?} dense output/staging buffer"),
     )?;
-    if aligned_bytes > u64::from(limits.max_storage_buffer_binding_size) {
-        return Err(RenderError::InvalidConfig(format!(
-            "{format:?} dense output buffer requires {aligned_bytes} bytes, exceeding device max_storage_buffer_binding_size {}",
-            limits.max_storage_buffer_binding_size
-        )));
-    }
     Ok(())
 }
 

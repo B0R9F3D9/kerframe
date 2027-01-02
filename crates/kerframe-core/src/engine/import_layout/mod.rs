@@ -34,9 +34,7 @@ pub struct MediaLayoutPlan {
 }
 
 fn clip_overlaps(track: &Track, start: TimeUs, end: TimeUs) -> bool {
-    let index = track
-        .clips
-        .partition_point(|clip| clip.timeline_end() <= start);
+    let index = track.first_clip_ending_after(start);
     track
         .clips
         .get(index)

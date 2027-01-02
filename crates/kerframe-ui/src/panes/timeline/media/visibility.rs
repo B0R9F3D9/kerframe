@@ -1,5 +1,6 @@
 use iced::Rectangle;
 use kerframe_core::{AssetStatus, Clip, Project, TimeUs, TrackKind};
+use kerframe_design::style::positive_scale;
 use kerframe_session::timeline_media::{
     FilmstripSlotPlan, filmstrip_slot_plans as session_filmstrip_slot_plans,
 };
@@ -24,11 +25,7 @@ pub(crate) fn visible_timeline_clips<'a>(
     border_width: f32,
 ) -> Vec<VisibleClip<'a>> {
     let width = viewport.width;
-    let scale = if ui_scale.is_finite() && ui_scale > 0.0 {
-        ui_scale
-    } else {
-        1.0
-    };
+    let scale = positive_scale(ui_scale);
     let border_width = if border_width.is_finite() && border_width > 0.0 {
         border_width
     } else {

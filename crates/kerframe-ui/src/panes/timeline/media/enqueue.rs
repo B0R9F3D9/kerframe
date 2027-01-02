@@ -83,7 +83,7 @@ impl TimelineMediaService {
                         .state
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner);
-                    state.discard_thumbnail_batch(batch_id);
+                    state.take_thumbnail_batch(batch_id);
                 }
             }
         }

@@ -1,5 +1,6 @@
 //! Shared compact buttons, segmented controls and tooltips.
 
+pub use crate::style::segment_container as segment;
 use iced::widget::{row, space};
 use std::time::Duration;
 
@@ -77,24 +78,7 @@ pub fn segment_button_enabled<'a, M: Clone + 'a>(
     msg: M,
     tip: impl Into<String>,
 ) -> Element<'a, M> {
-    let s = tokens.ui_scale;
-    let control = button(style::button_label(
-        label,
-        style::FONT_CONTROL * s,
-        Some(fonts::GEIST),
-        false,
-    ))
-    .height(Length::Fixed(style::COMPACT_HEIGHT * s))
-    .padding([0., 6. * s])
-    .on_press_maybe(enabled.then_some(msg))
-    .style(move |_, status| {
-        let status = if enabled {
-            status
-        } else {
-            button::Status::Disabled
-        };
-        style::button_segment(tokens, active, status)
-    });
+    let control = style::segment_control(tokens, label, active, enabled.then_some(msg));
     let tip = tip.into();
     if tip.is_empty() {
         control.into()
@@ -154,20 +138,6 @@ pub fn control_button<'a, M: Clone + 'a>(
         }
     })
     .into()
-}
-
-#[must_use]
-pub fn segment<'a, M: Clone + 'a>(
-    tokens: &'a ThemeTokens,
-    items: Element<'a, M>,
-) -> Element<'a, M> {
-    container(items)
-        .padding(2. * tokens.ui_scale)
-        .style(move |_| container::Style {
-            background: Some(tokens.ui.bg_base.to_iced().into()),
-            ..style::card_surface(tokens)
-        })
-        .into()
 }
 
 #[must_use]

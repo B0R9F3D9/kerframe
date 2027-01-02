@@ -1,3 +1,4 @@
+use crate::panes::browser::list::card_theme_fingerprint;
 use std::sync::Arc;
 
 use iced::widget::canvas;
@@ -52,27 +53,6 @@ impl ExplorerListModel<'_> {
         self.indices
             .get(row * self.columns + col)
             .map(|&index| index as usize)
-    }
-
-    fn theme_fingerprint(&self) -> u64 {
-        let ui = &self.tokens.ui;
-        let mut hash = self.tokens.ui_scale.to_bits() as u64;
-        for color in [
-            ui.bg_panel,
-            ui.bg_surface,
-            ui.bg_hover,
-            ui.bg_base,
-            ui.accent,
-            ui.text_primary,
-            ui.text_secondary,
-            ui.text_muted,
-            ui.border_subtle,
-            ui.border_strong,
-        ] {
-            let packed = u32::from_be_bytes([color.r, color.g, color.b, color.a]);
-            hash = hash.rotate_left(7) ^ u64::from(packed);
-        }
-        hash
     }
 
     fn draw_cell_selection(&self, frame: &mut canvas::Frame, cell: CellBox) {
@@ -317,7 +297,7 @@ impl CardListModel for ExplorerListModel<'_> {
         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
             ^ selected.rotate_left(29)
             ^ u64::from(self.expanded).rotate_left(41)
-            ^ self.theme_fingerprint()
+            ^ card_theme_fingerprint(self.tokens)
             ^ (self.row_height.to_bits() as u64)
     }
 

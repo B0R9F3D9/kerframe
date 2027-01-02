@@ -1,5 +1,6 @@
 //! Marquee (box) selection state and hit computation for the timeline canvas.
 
+use kerframe_design::style::positive_scale;
 use std::collections::BTreeSet;
 
 use iced::Point;
@@ -25,11 +26,7 @@ impl MarqueeDrag {
     }
 
     pub(crate) fn exceeded_threshold(self, ui_scale: f32) -> bool {
-        let scale = if ui_scale.is_finite() && ui_scale > 0.0 {
-            ui_scale
-        } else {
-            1.0
-        };
+        let scale = positive_scale(ui_scale);
         let threshold = 3.0 * scale;
         let (x0, y0, x1, y1) = self.rect_bounds();
         x1 - x0 > threshold || y1 - y0 > threshold
@@ -78,9 +75,7 @@ pub(crate) fn clips_in_marquee(
         if clip_bottom <= top_y || clip_top >= y1 {
             continue;
         }
-        let first = track
-            .clips
-            .partition_point(|clip| clip.timeline_end() <= start_us);
+        let first = track.first_clip_ending_after(start_us);
         for clip in track.clips.iter().skip(first) {
             if clip.timeline_start >= end_us {
                 break;

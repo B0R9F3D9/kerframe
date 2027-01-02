@@ -2,6 +2,7 @@
 
 use iced::{Color, Rectangle};
 use kerframe_core::Vec2;
+use kerframe_design::style::positive_scale;
 
 use kerframe_design::theme::{HexColor, ThemeTokens};
 
@@ -73,11 +74,7 @@ pub fn safe_zone_instances(
     if mode == SafeZoneMode::Off || canvas.width <= 0.0 || canvas.height <= 0.0 {
         return out;
     }
-    let scale = if ui_scale.is_finite() && ui_scale > 0.0 {
-        ui_scale
-    } else {
-        1.0
-    };
+    let scale = positive_scale(ui_scale);
     let thickness = (tokens.metrics.border_width * scale).max(1.0);
     let guide = tokens.nle.safe_zone_guide;
     match mode {

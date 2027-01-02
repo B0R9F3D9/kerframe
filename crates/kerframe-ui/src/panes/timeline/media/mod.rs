@@ -399,10 +399,6 @@ impl TimelineMediaState {
             cancel.cancel();
         }
     }
-
-    fn discard_thumbnail_batch(&mut self, batch_id: u64) {
-        self.take_thumbnail_batch(batch_id);
-    }
 }
 
 struct TimelineMediaInner {

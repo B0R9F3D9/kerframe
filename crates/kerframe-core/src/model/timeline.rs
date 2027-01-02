@@ -165,6 +165,18 @@ pub struct Track {
 }
 
 impl Track {
+    #[must_use]
+    pub fn first_clip_ending_after(&self, time_us: i64) -> usize {
+        self.clips
+            .partition_point(|clip| clip.timeline_end() <= time_us)
+    }
+
+    #[must_use]
+    pub fn first_clip_starting_at_or_after(&self, time_us: i64) -> usize {
+        self.clips
+            .partition_point(|clip| clip.timeline_start < time_us)
+    }
+
     pub fn new(id: TrackId, kind: TrackKind, name: impl Into<String>) -> Self {
         Self {
             id,

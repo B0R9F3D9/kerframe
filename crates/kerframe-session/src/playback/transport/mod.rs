@@ -447,7 +447,18 @@ impl Transport {
         self.preroll_token.load(Ordering::Acquire)
     }
 
-    fn fallback_if_unsent(&self, sent: bool, position: TimeUs, rate: ShuttleRate) {
+    fn send_locate(
+        &self,
+        sync: Option<&PlaybackSync>,
+        command: PlaybackCommand,
+        id: u64,
+        position: TimeUs,
+        rate: ShuttleRate,
+    ) {
+        let Some(sync) = sync else {
+            return;
+        };
+        let sent = self.send_command_locked(sync, command, id);
         if !sent && !self.silent_running() {
             self.start_silent_locked(position, transport_now_ns(), rate);
         }
@@ -886,10 +897,7 @@ impl Transport {
             rate,
         };
         self.record_command(&command);
-        if let Some(sync) = sync.as_ref() {
-            let sent = self.send_command_locked(sync, command, id);
-            self.fallback_if_unsent(sent, position, rate);
-        }
+        self.send_locate(sync.as_deref(), command, id, position, rate);
         self.playing.store(true, Ordering::Release);
         self.notify.notify_one();
     }
@@ -1015,10 +1023,7 @@ impl Transport {
         if sync.is_none() || unavailable {
             self.start_silent_locked(start, transport_now_ns(), rate);
         }
-        if let Some(sync) = sync.as_ref() {
-            let sent = self.send_command_locked(sync, command, id);
-            self.fallback_if_unsent(sent, start, rate);
-        }
+        self.send_locate(sync.as_deref(), command, id, start, rate);
         self.playing.store(true, Ordering::Release);
         self.notify.notify_one();
     }
@@ -1048,10 +1053,7 @@ impl Transport {
             rate,
         };
         self.record_command(&command);
-        if let Some(sync) = sync.as_ref() {
-            let sent = self.send_command_locked(sync, command, id);
-            self.fallback_if_unsent(sent, position, rate);
-        }
+        self.send_locate(sync.as_deref(), command, id, position, rate);
         self.notify.notify_one();
     }
 

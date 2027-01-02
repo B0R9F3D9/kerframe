@@ -6,6 +6,7 @@ use crate::ffmpeg_util::packet_is_keyframe;
 use crate::ffmpeg_util::sane_time_base;
 use crate::ffmpeg_util::stream_base_us;
 use crate::index::video_stream;
+use kerframe_core::geometry::rotation_quarters;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -418,8 +419,6 @@ fn frame_timestamp_us(frame: &AVFrame, stream: &DecoderStreamInfo, fallback: Tim
         normalized_pts_us(stream_ts_to_us(raw, stream.time_base), stream.base_us)
     }
 }
-
-use kerframe_core::geometry::rotation_quarters;
 
 fn composite_rgba_over_black(rgba: &mut [u8]) {
     for pixel in rgba.as_chunks_mut::<4>().0 {

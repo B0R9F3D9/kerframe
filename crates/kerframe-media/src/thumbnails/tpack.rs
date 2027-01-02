@@ -1,5 +1,6 @@
 //! Dedicated `.tpack` thumbnail cache and strict I-frame thumbnail batch decoding.
 
+use crate::paths::persist_temp;
 use crate::util::panic_message;
 use crate::util::{WorkerJob, WorkerPool};
 use std::collections::{BTreeMap, BTreeSet};
@@ -186,8 +187,7 @@ impl ThumbnailCache {
             temp.write_all(rgba)?;
             temp.flush()?;
         }
-        temp.persist(&path)
-            .map_err(|error| MediaError::Io(error.error))?;
+        persist_temp(temp.into_temp_path(), &path)?;
         Ok(())
     }
 

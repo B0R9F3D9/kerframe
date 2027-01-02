@@ -821,9 +821,7 @@ impl MediaScheduler {
             let upcoming_index = if let Some(active_index) = active_index {
                 active_index.saturating_add(1)
             } else {
-                track
-                    .clips
-                    .partition_point(|clip| clip.timeline_start < playhead_us)
+                track.first_clip_starting_at_or_after(playhead_us)
             };
             let upcoming = track.clips.iter().skip(upcoming_index).find_map(|clip| {
                 if !clip.enabled || clip.timeline_start < playhead_us {

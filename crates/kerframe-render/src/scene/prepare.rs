@@ -170,9 +170,7 @@ where
         if track.hidden || track.kind == TrackKind::Audio {
             continue;
         }
-        let first = track
-            .clips
-            .partition_point(|clip| clip.timeline_end() <= time_us);
+        let first = track.first_clip_ending_after(time_us);
         let original = track.clips[first..]
             .iter()
             .take_while(|clip| clip.timeline_start <= time_us)

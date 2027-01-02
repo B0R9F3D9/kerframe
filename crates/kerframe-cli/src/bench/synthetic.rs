@@ -336,6 +336,26 @@ impl SyntheticRenderMeasurements {
 }
 
 impl SyntheticRenderPass<'_> {
+    fn benchmark_frame(
+        &mut self,
+        time_us: i64,
+        gpu_timing: bool,
+        slot: &mut Vec<u8>,
+    ) -> Result<BenchFrameTimings> {
+        Ok(self.compositor.benchmark_frame_stages(
+            &self.gpu.device,
+            &self.gpu.queue,
+            self.project,
+            time_us,
+            self.provider,
+            self.width,
+            self.height,
+            self.format,
+            gpu_timing,
+            std::mem::take(slot),
+        )?)
+    }
+
     fn measure(&mut self, ring: &mut [Vec<u8>]) -> Result<SyntheticRenderMeasurements> {
         let gpu_timing = self.warmup_probe(ring)?;
         self.measure_frames(ring, gpu_timing)
@@ -346,18 +366,7 @@ impl SyntheticRenderPass<'_> {
         for idx in 0..self.warmup.max(1) {
             let time_us = self.fps.frame_to_us_round(i64::from(idx));
             let slot = &mut ring[idx as usize % self.slots];
-            let probe = self.compositor.benchmark_frame_stages(
-                &self.gpu.device,
-                &self.gpu.queue,
-                self.project,
-                time_us,
-                self.provider,
-                self.width,
-                self.height,
-                self.format,
-                gpu_timing,
-                std::mem::take(slot),
-            )?;
+            let probe = self.benchmark_frame(time_us, gpu_timing, slot)?;
             if idx == 0 {
                 gpu_timing = !probe.invalid_gpu_sample
                     && probe.timing_source != "cpu-wall"
@@ -387,19 +396,7 @@ impl SyntheticRenderPass<'_> {
                 let started = Instant::now();
                 let slot = &mut ring[motion_phase(idx as usize, self.slots)];
                 let measured = self
-                    .compositor
-                    .benchmark_frame_stages(
-                        &self.gpu.device,
-                        &self.gpu.queue,
-                        self.project,
-                        time_us,
-                        self.provider,
-                        self.width,
-                        self.height,
-                        self.format,
-                        gpu_timing,
-                        std::mem::take(slot),
-                    )
+                    .benchmark_frame(time_us, gpu_timing, slot)
                     .with_context(|| format!("benchmark failed on {} frame {idx}", self.label))?;
                 timings.record(&measured, started.elapsed());
                 *slot = measured.data;

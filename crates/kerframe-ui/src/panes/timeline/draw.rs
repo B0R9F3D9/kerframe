@@ -248,10 +248,7 @@ pub(crate) fn draw_move_overlay(
             }
         }
         if let Some(label) = timeline_label(clip_id.as_str(), rect.width, scale) {
-            let mut text = canvas::Text::from(label);
-            text.position = Point::new(rect.x + 4.0 * scale, rect.y + 4.0 * scale);
-            text.color = tokens.ui.text_primary.to_iced();
-            draw_mono_label(frame, text, scale);
+            draw_ghost_label(frame, rect, label, scale, tokens);
         }
     }
     if let Some(snap) = candidate.snap {
@@ -335,10 +332,7 @@ fn draw_new_track_overlay(
         let (fill, border) = move_drag::ghost_colors(tokens, drag.clip_is_text, kind, true);
         draw_ghost_rect(frame, rect, (fill, border), tokens);
         if let Some(label) = timeline_label(drag.clip_id.as_str(), rect.width, scale) {
-            let mut text = canvas::Text::from(label);
-            text.position = Point::new(rect.x + 4.0 * scale, rect.y + 4.0 * scale);
-            text.color = tokens.ui.text_primary.to_iced();
-            draw_mono_label(frame, text, scale);
+            draw_ghost_label(frame, rect, label, scale, tokens);
         }
     }
 }
@@ -626,4 +620,17 @@ fn draw_ghost_rect(
             .with_color(border)
             .with_width(2. * tokens.metrics.border_width),
     );
+}
+
+fn draw_ghost_label(
+    frame: &mut canvas::Frame,
+    rect: Rectangle,
+    label: String,
+    scale: f32,
+    tokens: &ThemeTokens,
+) {
+    let mut text = canvas::Text::from(label);
+    text.position = Point::new(rect.x + 4. * scale, rect.y + 4. * scale);
+    text.color = tokens.ui.text_primary.to_iced();
+    draw_mono_label(frame, text, scale);
 }

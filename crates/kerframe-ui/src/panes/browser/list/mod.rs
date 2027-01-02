@@ -18,6 +18,7 @@ pub(crate) use super::item_draw::{
 use super::monitor::ScrubPacer;
 use crate::gpu_primitives::BrowserFilmstripPrimitive;
 use crate::panes::browser::cards;
+use crate::panes::local_point;
 pub(crate) use crate::protocol::DragPayload;
 use crate::protocol::Message;
 use iced::widget::canvas;
@@ -196,6 +197,14 @@ impl Default for ListState {
 }
 
 impl ListState {
+    fn invalidate_resized(&mut self, bounds: Rectangle) {
+        if self.render.get_mut().visual_key.is_none_or(|key| {
+            key.width_bits != bounds.width.to_bits() || key.height_bits != bounds.height.to_bits()
+        }) {
+            self.visible_dirty = true;
+        }
+    }
+
     fn cancel_tooltip_request(&mut self) {
         self.tooltip_pacer.reset();
         self.tooltip_request = None;
@@ -297,10 +306,6 @@ fn visible_range<M: CardListModel>(
     (end > start).then_some((start, end))
 }
 
-fn local_point(bounds: Rectangle, pos: Point) -> Point {
-    Point::new(pos.x - bounds.x, pos.y - bounds.y)
-}
-
 fn hover_at<M: CardListModel>(
     model: &M,
     state: &ListState,
@@ -336,4 +341,26 @@ fn ndc_rect(rect: Rectangle, scroll: f32, bounds: Rectangle) -> [f32; 4] {
     let y0 = 1.0 - (top / bounds.height) * 2.0;
     let y1 = 1.0 - ((top + rect.height) / bounds.height) * 2.0;
     [x0, y0, x1, y1]
+}
+
+pub(super) fn card_theme_fingerprint(tokens: &ThemeTokens) -> u64 {
+    let ui = &tokens.ui;
+    let mut hash = tokens.ui_scale.to_bits() as u64;
+    for color in [
+        ui.bg_panel,
+        ui.bg_surface,
+        ui.bg_hover,
+        ui.bg_base,
+        ui.accent,
+        ui.text_primary,
+        ui.text_secondary,
+        ui.text_muted,
+        ui.danger,
+        ui.border_subtle,
+        ui.border_strong,
+    ] {
+        let packed = u32::from_be_bytes([color.r, color.g, color.b, color.a]);
+        hash = hash.rotate_left(7) ^ u64::from(packed);
+    }
+    hash
 }

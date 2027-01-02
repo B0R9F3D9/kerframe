@@ -1,5 +1,6 @@
 //! Timeline viewports, track geometry and hit testing.
 
+use kerframe_design::style::positive_scale;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -472,11 +473,7 @@ pub type TimelineGeometry = TrackLayout;
 impl TrackLayout {
     #[must_use]
     pub fn new(viewport: &TimelineViewport, ui_scale: f32) -> Self {
-        let scale = if ui_scale.is_finite() && ui_scale > 0.0 {
-            ui_scale
-        } else {
-            1.0
-        };
+        let scale = positive_scale(ui_scale);
         let base_track_height = if viewport.track_height.is_finite() && viewport.track_height > 0.0
         {
             viewport.track_height
@@ -641,9 +638,7 @@ pub fn hit_test_timeline<'a>(
         return TimelineHit::Empty;
     }
     let raw_time = viewport.x_to_time(x);
-    let index = track
-        .clips
-        .partition_point(|clip| clip.timeline_end() <= raw_time);
+    let index = track.first_clip_ending_after(raw_time);
     let Some(clip) = track.clips.get(index) else {
         return TimelineHit::Empty;
     };
@@ -678,12 +673,8 @@ pub fn visible_clips(track: &Track, start_us: TimeUs, end_us: TimeUs) -> &[Arc<C
     if start_us >= end_us {
         return &[];
     }
-    let first = track
-        .clips
-        .partition_point(|clip| clip.timeline_end() <= start_us);
-    let last = track
-        .clips
-        .partition_point(|clip| clip.timeline_start < end_us);
+    let first = track.first_clip_ending_after(start_us);
+    let last = track.first_clip_starting_at_or_after(end_us);
     if first >= last {
         return &[];
     }

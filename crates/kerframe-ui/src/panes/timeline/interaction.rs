@@ -1,3 +1,4 @@
+use crate::panes::local_point;
 use kerframe_core::EditCommand;
 use std::collections::BTreeSet;
 
@@ -91,7 +92,7 @@ impl<'a> TimelineProgram<'a> {
             );
         }
         if let Some((clip_id, at_us)) = hit.split_target(self.snapshot.project().canvas.fps) {
-            let message = if state.ctrl || !self.link_selection {
+            let message = if state.modifiers.ctrl || !self.link_selection {
                 Message::split_clip_independent(clip_id.clone(), at_us)
             } else {
                 Message::split_clip(clip_id.clone(), at_us)
@@ -113,7 +114,7 @@ impl<'a> TimelineProgram<'a> {
     ) -> canvas::Action<Message> {
         let project = self.snapshot.project();
         let empty_locked = BTreeSet::new();
-        let locked = if state.alt {
+        let locked = if state.modifiers.alt {
             &empty_locked
         } else {
             &self.locked_tracks
@@ -145,12 +146,12 @@ impl<'a> TimelineProgram<'a> {
                 let Some(track) = project.timeline.tracks.get(track_index) else {
                     return canvas::Action::capture();
                 };
-                if track.locked && !state.alt {
+                if track.locked && !state.modifiers.alt {
                     return canvas::Action::capture();
                 }
                 let edit = self.preview_controller.as_ref().map(|controller| {
                     controller.begin_interactive_edit(
-                        if state.alt {
+                        if state.modifiers.alt {
                             InteractiveEditKind::DuplicateClips
                         } else {
                             InteractiveEditKind::MoveClip
@@ -159,13 +160,13 @@ impl<'a> TimelineProgram<'a> {
                         self.snapshot.revision(),
                     )
                 });
-                let independent = state.ctrl && !state.shift;
+                let independent = state.modifiers.ctrl && !state.modifiers.shift;
                 let group_ids = self.move_group_ids(project, state, independent, clip);
                 state.clip_drag = Some(ClipDrag {
                     base_revision: self.snapshot.revision(),
                     base_identity: self.snapshot.identity(),
                     edit,
-                    duplicate: state.alt,
+                    duplicate: state.modifiers.alt,
                     independent,
                     group_ids,
                     clip_id: clip.id.clone(),
@@ -204,14 +205,17 @@ impl<'a> TimelineProgram<'a> {
         clip: &kerframe_core::Clip,
     ) -> BTreeSet<ClipId> {
         let mut group_ids = BTreeSet::new();
-        if !state.alt && !independent && self.selected.contains(&clip.id) && self.selected.len() > 1
+        if !state.modifiers.alt
+            && !independent
+            && self.selected.contains(&clip.id)
+            && self.selected.len() > 1
         {
             group_ids.extend(self.selected.iter().cloned());
         } else {
             group_ids.insert(clip.id.clone());
         }
         if self.link_selection
-            && !state.alt
+            && !state.modifiers.alt
             && !independent
             && let Some(group) = &clip.link_group
         {
@@ -298,7 +302,7 @@ impl<'a> TimelineProgram<'a> {
             return;
         };
         let position = clamp_point_to_bounds(position, bounds);
-        let rel = Point::new(position.x - bounds.x, position.y - bounds.y);
+        let rel = local_point(bounds, position);
         if let Some(d) = state.handle.as_mut() {
             self.handle_motion(d, rel, bounds);
             return;
@@ -308,7 +312,7 @@ impl<'a> TimelineProgram<'a> {
             return;
         }
         if let Some(marquee) = state.marquee.as_mut() {
-            marquee.current = Point::new(position.x - bounds.x, position.y - bounds.y);
+            marquee.current = local_point(bounds, position);
             return;
         }
         if state.scrubbing {
@@ -783,13 +787,13 @@ impl<'a> TimelineProgram<'a> {
         let rel_y = position.y - bounds.y;
         let viewport = self.viewport_for_bounds(bounds);
         let p = Point::new(rel_x, rel_y);
-        let ctrl_trim = state.ctrl
-            && !state.shift
+        let ctrl_trim = state.modifiers.ctrl
+            && !state.modifiers.shift
             && self
                 .handle_at(bounds, p)
                 .is_some_and(|h| matches!(h, handles::Handle::Trim(..)));
-        if !state.alt
-            && (state.ctrl || state.shift)
+        if !state.modifiers.alt
+            && (state.modifiers.ctrl || state.modifiers.shift)
             && self.tool != TimelineTool::Razor
             && !ctrl_trim
         {
@@ -804,7 +808,7 @@ impl<'a> TimelineProgram<'a> {
                 &BTreeSet::new(),
             );
             if let TimelineHit::Clip { clip, .. } = hit {
-                if state.ctrl && !state.shift {
+                if state.modifiers.ctrl && !state.modifiers.shift {
                     if !self.selected.contains(&clip.id) {
                         return Message::select_toggle(clip.id.clone()).map_or_else(
                             || Some(canvas::Action::capture()),
@@ -829,8 +833,8 @@ impl<'a> TimelineProgram<'a> {
         if let Some(h) = self.handle_at(bounds, p)
             && let Some(mut d) = self.begin_handle(h, p)
         {
-            d.ripple = state.alt && matches!(d.handle, handles::Handle::Trim(..));
-            d.independent = state.ctrl && !state.shift;
+            d.ripple = state.modifiers.alt && matches!(d.handle, handles::Handle::Trim(..));
+            d.independent = state.modifiers.ctrl && !state.modifiers.shift;
             state.handle = Some(d);
             return Some(canvas::Action::capture());
         }
@@ -861,7 +865,7 @@ impl<'a> TimelineProgram<'a> {
             let p = match cursor.position() {
                 Some(raw) => {
                     let clamped = clamp_point_to_bounds(raw, bounds);
-                    Point::new(clamped.x - bounds.x, clamped.y - bounds.y)
+                    local_point(bounds, clamped)
                 }
                 None => d.point,
             };
@@ -910,7 +914,7 @@ impl<'a> TimelineProgram<'a> {
             .position()
             .map(|position| {
                 let clamped = clamp_point_to_bounds(position, bounds);
-                Point::new(clamped.x - bounds.x, clamped.y - bounds.y)
+                local_point(bounds, clamped)
             })
             .unwrap_or(marquee.current);
         let mut marquee = marquee;

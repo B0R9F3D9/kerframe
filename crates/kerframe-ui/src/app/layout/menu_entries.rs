@@ -358,9 +358,7 @@ impl App {
             if track.locked {
                 return None;
             }
-            let next_index = track
-                .clips
-                .partition_point(|clip| clip.timeline_start < time);
+            let next_index = track.first_clip_starting_at_or_after(time);
             if next_index
                 .checked_sub(1)
                 .and_then(|index| track.clips.get(index))

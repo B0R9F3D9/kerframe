@@ -1,6 +1,7 @@
 //! Inspector-side color picker integration: previews, commits, targeted edits and overlays.
 
 use crate::protocol::ui_layout::TOP_MENU_BAR_HEIGHT;
+use kerframe_design::widgets::color_picker::clamp_unit;
 use std::sync::Arc;
 
 use iced::{Element, Fill, Task};
@@ -95,8 +96,6 @@ fn same_hsva(left: Hsva, right: Hsva) -> bool {
         && (left.v - right.v).abs() <= 1e-4
         && (left.a - right.a).abs() <= 1e-4
 }
-
-use kerframe_design::widgets::color_picker::clamp_unit;
 
 fn sanitize_hsva(hsva: Hsva, show_alpha: bool) -> Hsva {
     Hsva {

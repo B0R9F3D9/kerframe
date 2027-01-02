@@ -6,6 +6,7 @@
 )]
 
 use crate::ffmpeg_util::export_pixel_format;
+use kerframe_core::export::is_422_profile;
 use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -171,7 +172,7 @@ fn validation_pixel_format(
         "dnxhd" => return Some(ffi::AV_PIX_FMT_YUV422P),
         _ => {}
     }
-    if matches!(profile, "high422" | "main422-10") {
+    if is_422_profile(profile) {
         return supported
             .contains(&ExportPixelFormat::Yuv422p10le)
             .then_some(ffi::AV_PIX_FMT_YUV422P10LE);

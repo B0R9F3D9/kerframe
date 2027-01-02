@@ -2,6 +2,7 @@
 //! results and produces the native [`VideoEncodeSpec`] consumed by `MediaEncoder`.
 
 use crate::export::normalize_codec_option_key;
+use kerframe_core::export::is_422_profile;
 use std::collections::BTreeMap;
 
 use kerframe_core::export::{
@@ -1027,7 +1028,7 @@ fn validate_profile(
     }
     if matches!(family, EncoderFamily::Libx264 | EncoderFamily::Libx265) {
         let compatible = match lower.as_str() {
-            "high422" | "main422-10" => pixel_format == ExportPixelFormat::Yuv422p10le,
+            profile if is_422_profile(profile) => pixel_format == ExportPixelFormat::Yuv422p10le,
             "high10" | "main10" => pixel_format == ExportPixelFormat::Yuv420p10le,
             _ => !pixel_format.is_10bit(),
         };

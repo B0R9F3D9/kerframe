@@ -2,6 +2,7 @@
 //! I/O; the decoder and all writes stay on audio preparation workers.
 
 use super::peaks::cached_waveform;
+use crate::paths::sync_parent;
 use crate::util::panic_message;
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -900,20 +901,6 @@ fn commit_file(
         }
     }
 }
-
-#[cfg(unix)]
-fn sync_parent(path: &Path) {
-    let parent = path
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    if let Ok(directory) = File::open(parent) {
-        let _ = directory.sync_all();
-    }
-}
-
-#[cfg(not(unix))]
-fn sync_parent(_path: &Path) {}
 
 #[cfg(windows)]
 #[expect(

@@ -2,6 +2,7 @@
 //! are preferred; other/fragmented containers use only demuxed packet headers.
 
 use crate::ffmpeg_util::packet_is_keyframe;
+use crate::paths::persist_temp;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -561,8 +562,7 @@ pub(super) fn write_cache(
         writer.flush()?;
     }
     temp.as_file_mut().sync_all()?;
-    temp.persist(path)
-        .map_err(|error| MediaError::Io(error.error))?;
+    persist_temp(temp.into_temp_path(), path)?;
     #[cfg(unix)]
     if let Ok(dir) = File::open(parent) {
         let _ = dir.sync_all();

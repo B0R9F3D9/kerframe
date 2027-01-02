@@ -1,5 +1,6 @@
 //! Single-clip move drag state, snapping, validation and ghost colors.
 
+use kerframe_design::style::positive_scale;
 use std::collections::BTreeSet;
 
 use iced::{Color, Point};
@@ -103,11 +104,7 @@ impl ClipDrag {
     }
 
     pub(crate) fn exceeds_threshold(&self, rel_x: f32, rel_y: f32, ui_scale: f32) -> bool {
-        let scale = if ui_scale.is_finite() && ui_scale > 0.0 {
-            ui_scale
-        } else {
-            1.0
-        };
+        let scale = positive_scale(ui_scale);
         let threshold = MOVE_DRAG_THRESHOLD_PX * scale;
         let dx = rel_x - self.press_x;
         let dy = rel_y - self.press_y;
@@ -163,9 +160,7 @@ pub(crate) fn locate_drag_clip<'a>(
     if track.id != drag.source_track_id {
         return None;
     }
-    let index = track
-        .clips
-        .partition_point(|clip| clip.timeline_start < drag.source_start);
+    let index = track.first_clip_starting_at_or_after(drag.source_start);
     let clip = track.clips.get(index)?;
     (clip.id == drag.clip_id && clip.timeline_start == drag.source_start)
         .then_some((track, clip.as_ref()))
@@ -580,9 +575,7 @@ fn overlaps_track(track: &Track, clip_id: &ClipId, start: TimeUs, duration: Time
         return true;
     }
     let end = start + duration;
-    let first = track
-        .clips
-        .partition_point(|clip| clip.timeline_end() <= start);
+    let first = track.first_clip_ending_after(start);
     for clip in track.clips.iter().skip(first) {
         if clip.timeline_start >= end {
             break;
@@ -604,11 +597,7 @@ fn pixel_radius_us(viewport: &TimelineViewport, radius_px: f32, ui_scale: f32) -
     {
         return 0;
     }
-    let scale = if ui_scale.is_finite() && ui_scale > 0.0 {
-        ui_scale
-    } else {
-        1.0
-    };
+    let scale = positive_scale(ui_scale);
     let value =
         (span as f64 * f64::from(radius_px) * f64::from(scale) / f64::from(viewport.width)).round();
     if !value.is_finite() || value <= 0.0 {
@@ -775,9 +764,7 @@ fn collect_track_snap_targets(
     high: TimeUs,
     consider: &mut impl FnMut(TimeUs),
 ) {
-    let first = track
-        .clips
-        .partition_point(|clip| clip.timeline_start < low);
+    let first = track.first_clip_starting_at_or_after(low);
     let scan_start = first.saturating_sub(1);
     for clip in track.clips.iter().skip(scan_start) {
         if clip.timeline_start > high {

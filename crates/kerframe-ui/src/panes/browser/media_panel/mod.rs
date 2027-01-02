@@ -6,6 +6,7 @@ use super::list::draw_text_line;
 use super::list::file_size;
 use super::list::grid_border;
 use super::list::thumbnail_box;
+use crate::panes::browser::list::card_theme_fingerprint;
 use kerframe_design::icons::Icon;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -49,28 +50,6 @@ pub(crate) struct MediaListModel<'a> {
 impl MediaListModel<'_> {
     fn media_cell(&self, row: usize, col: usize) -> Option<&MediaCell> {
         self.rows.rows.get(row)?.cells.get(col)
-    }
-
-    fn theme_fingerprint(&self) -> u64 {
-        let ui = &self.tokens.ui;
-        let mut hash = self.tokens.ui_scale.to_bits() as u64;
-        for color in [
-            ui.bg_panel,
-            ui.bg_surface,
-            ui.bg_hover,
-            ui.bg_base,
-            ui.accent,
-            ui.text_primary,
-            ui.text_secondary,
-            ui.text_muted,
-            ui.danger,
-            ui.border_subtle,
-            ui.border_strong,
-        ] {
-            let packed = u32::from_be_bytes([color.r, color.g, color.b, color.a]);
-            hash = hash.rotate_left(7) ^ u64::from(packed);
-        }
-        hash
     }
 }
 
@@ -469,7 +448,7 @@ impl CardListModel for MediaListModel<'_> {
         let mut hash = self.rows.epoch
             ^ (self.rows.columns as u64).rotate_left(39)
             ^ self.rows.content_revision.rotate_left(17)
-            ^ self.theme_fingerprint();
+            ^ card_theme_fingerprint(self.tokens);
         if let Some(asset) = self.selected_asset {
             for byte in asset.as_str().as_bytes() {
                 hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);

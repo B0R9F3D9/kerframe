@@ -1,5 +1,6 @@
 //! Layer geometry, display rotation and input-format contracts.
 
+pub(super) use kerframe_core::geometry::rotation_quarters;
 use kerframe_core::{Crop, FitMode, PixelFormat, Rational, SampledTransform, Vec2};
 
 /// Canvas-pixel screen geometry of one transformed layer (SSOT shared by the compositor and
@@ -274,8 +275,6 @@ pub fn is_supported_input_format(format: &PixelFormat) -> bool {
             | PixelFormat::Gray
     )
 }
-
-pub(super) use kerframe_core::geometry::rotation_quarters;
 
 pub(super) fn displayed_dimensions(width: u32, height: u32, quarters: u32) -> (u32, u32) {
     if quarters.is_multiple_of(2) {

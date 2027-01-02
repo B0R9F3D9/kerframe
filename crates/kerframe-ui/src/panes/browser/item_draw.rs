@@ -343,9 +343,7 @@ impl iced::advanced::Overlay<Message, Theme, iced::Renderer> for Inspection<'_> 
             );
         }
         r.with_layer(b, |r| {
-            r.with_translation(Vector::new(b.x, b.y), |r| {
-                GeometryRenderer::draw_geometry(r, f.into_geometry())
-            });
+            draw_frame_at(r, b, f);
             if !compact {
                 let area = area + Vector::new(b.x, b.y);
                 if let Some(picture) = &self.picture {
@@ -356,4 +354,14 @@ impl iced::advanced::Overlay<Message, Theme, iced::Renderer> for Inspection<'_> 
             }
         });
     }
+}
+
+pub(super) fn draw_frame_at(
+    renderer: &mut iced::Renderer,
+    bounds: Rectangle,
+    frame: canvas::Frame,
+) {
+    renderer.with_translation(Vector::new(bounds.x, bounds.y), |renderer| {
+        GeometryRenderer::draw_geometry(renderer, frame.into_geometry())
+    });
 }

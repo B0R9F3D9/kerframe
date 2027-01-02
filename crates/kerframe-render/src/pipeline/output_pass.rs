@@ -425,12 +425,6 @@ impl OutputPassPipelines {
         let buffer_bytes = aligned_bytes.max(4);
         let limits = device.limits();
         validate_buffer_size(buffer_bytes, &limits, format_args!("dense output buffer"))?;
-        if buffer_bytes > u64::from(limits.max_storage_buffer_binding_size) {
-            return Err(RenderError::InvalidConfig(format!(
-                "dense output buffer requires {buffer_bytes} bytes, exceeding device max_storage_buffer_binding_size {}",
-                limits.max_storage_buffer_binding_size
-            )));
-        }
         let pipeline = format.pipeline(self, width)?;
 
         let atomic_fallback = format.uses_atomic_fallback(width);

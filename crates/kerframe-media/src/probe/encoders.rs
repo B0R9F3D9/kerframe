@@ -1,6 +1,7 @@
 //! Native one-frame encoder probes, isolated per candidate by the app process.
 
 use crate::util::summarize_stderr;
+use kerframe_core::export::is_422_profile;
 use std::ffi::{CStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -436,9 +437,9 @@ fn native(candidate: Candidate, vaapi_device: Option<&Path>) -> EncoderInfo {
                         ExportPixelFormat::Yuv420p10le => profiles
                             .iter()
                             .any(|p| matches!(p.as_str(), "high10" | "main10")),
-                        ExportPixelFormat::Yuv422p10le => profiles
-                            .iter()
-                            .any(|p| matches!(p.as_str(), "high422" | "main422-10")),
+                        ExportPixelFormat::Yuv422p10le => {
+                            profiles.iter().any(|p| is_422_profile(p.as_str()))
+                        }
                         _ => true,
                     }
                 });
