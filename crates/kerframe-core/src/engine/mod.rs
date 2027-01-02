@@ -1652,14 +1652,19 @@ fn changed_keys<K: Ord + Clone, V: PartialEq>(
     before: &BTreeMap<K, V>,
     after: &BTreeMap<K, V>,
 ) -> Vec<K> {
-    before
-        .keys()
-        .chain(after.keys())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .filter(|key| before.get(*key) != after.get(*key))
-        .cloned()
-        .collect()
+    let mut changed = Vec::new();
+    let mut remaining = after.iter().peekable();
+    for (key, value) in before {
+        while let Some((added, _)) = remaining.next_if(|(next, _)| *next < key) {
+            changed.push(added.clone());
+        }
+        let current = remaining.next_if(|(next, _)| *next == key);
+        if current.is_none_or(|(_, new)| new != value) {
+            changed.push(key.clone());
+        }
+    }
+    changed.extend(remaining.map(|(key, _)| key.clone()));
+    changed
 }
 
 fn diff_tracks_and_clips(before: &Project, after: &Project) -> (Vec<TrackId>, Vec<ClipId>) {
@@ -1742,4 +1747,21 @@ fn effect_map(project: &Project) -> BTreeMap<EffectId, (&ClipId, usize, &crate::
         }
     }
     map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::changed_keys;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn changed_keys_merges_additions_removals_and_edits_in_order() {
+        let before = BTreeMap::from([(2, 10), (4, 20), (5, 30), (7, 40)]);
+        let after = BTreeMap::from([(1, 0), (2, 10), (3, 15), (5, 31), (8, 50)]);
+
+        let changes = changed_keys(&before, &after);
+
+        assert_eq!(changes, [1, 3, 4, 5, 7, 8]);
+        assert!(changed_keys(&before, &before).is_empty());
+    }
 }

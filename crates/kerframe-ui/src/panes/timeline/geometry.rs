@@ -571,6 +571,10 @@ impl TrackLayout {
     #[must_use]
     pub fn clip_content_range(&self, track_index: usize) -> (f32, f32) {
         let (top, bottom) = self.clip_vertical_range(track_index);
+        self.clip_content_range_from_clip(top, bottom)
+    }
+
+    pub(super) fn clip_content_range_from_clip(&self, top: f32, bottom: f32) -> (f32, f32) {
         (top + self.clip_header_height(), bottom)
     }
 }
