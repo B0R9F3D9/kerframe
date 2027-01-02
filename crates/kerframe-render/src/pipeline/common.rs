@@ -12,6 +12,11 @@ use crate::color::{AVCHROMA_LOC_LEFT_OFFSET, TransferKind, YuvConversion};
 use crate::error::RenderError;
 use crate::pipeline::shaders::{P010Params, YuvParams};
 
+pub(super) fn draw_fullscreen_triangle(pass: &mut wgpu::RenderPass<'_>, group: &wgpu::BindGroup) {
+    pass.set_bind_group(0, group, &[]);
+    pass.draw(0..3, 0..1);
+}
+
 /// Serializes validation error scopes on one device across threads.
 ///
 /// `wgpu::Device` error scopes form a single LIFO stack shared by every thread; concurrent

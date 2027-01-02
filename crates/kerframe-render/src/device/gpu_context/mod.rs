@@ -2,6 +2,7 @@
 
 use super::diagnostics::gpu_details;
 use crate::SceneRenderOptions;
+use crate::limits::{validate_even_dimensions, validate_texture_size};
 use crate::pipeline::common::device_validation_for;
 use crate::scene::prepare_scene_with_override_and_options;
 use crate::still::export_still_frame as still_export_still_frame;
@@ -319,20 +320,8 @@ impl GpuContext {
         width: u32,
         height: u32,
     ) -> Result<PlanarCopyLayout, RenderError> {
-        if width == 0 || height == 0 {
-            return Err(RenderError::InvalidConfig(format!(
-                "planar copy dimensions must be positive, got {width}x{height}"
-            )));
-        }
-        if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
-            return Err(RenderError::OddDimensions { width, height });
-        }
-        let max_dim = self.device.limits().max_texture_dimension_2d;
-        if width > max_dim || height > max_dim {
-            return Err(RenderError::InvalidConfig(format!(
-                "planar copy dimensions {width}x{height} exceed max_texture_dimension_2d {max_dim}"
-            )));
-        }
+        validate_even_dimensions(width, height, "planar copy")?;
+        validate_texture_size(width, height, &self.device.limits(), "planar copy")?;
         let supported = match format {
             PlanarPixelFormat::Nv12 => self.tier2_nv12_supported,
             PlanarPixelFormat::P010 => self.tier2_p010_supported,

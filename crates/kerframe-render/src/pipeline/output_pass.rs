@@ -27,6 +27,8 @@
 //! `PollType::Poll` so pipelined callers (export) usually drain completed frames without
 //! blocking, and only falls back to a submission-scoped `PollType::Wait` with timeout.
 
+use super::common::draw_fullscreen_triangle;
+use crate::limits::{validate_buffer_size, validate_dimensions, validate_even_dimensions};
 use crate::pipeline::common::uniform_buffer;
 use std::sync::mpsc;
 use std::sync::{Mutex, PoisonError};
@@ -392,8 +394,7 @@ impl OutputPassPipelines {
                 occlusion_query_set: None,
             });
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.draw(0..3, 0..1);
+            draw_fullscreen_triangle(&mut pass, &bind_group);
         }
         keep.store_bind_group(bind_group);
         Ok(())
@@ -423,12 +424,7 @@ impl OutputPassPipelines {
         }
         let buffer_bytes = aligned_bytes.max(4);
         let limits = device.limits();
-        if buffer_bytes > limits.max_buffer_size {
-            return Err(RenderError::InvalidConfig(format!(
-                "dense output buffer requires {buffer_bytes} bytes, exceeding device max_buffer_size {}",
-                limits.max_buffer_size
-            )));
-        }
+        validate_buffer_size(buffer_bytes, &limits, format_args!("dense output buffer"))?;
         if buffer_bytes > u64::from(limits.max_storage_buffer_binding_size) {
             return Err(RenderError::InvalidConfig(format!(
                 "dense output buffer requires {buffer_bytes} bytes, exceeding device max_storage_buffer_binding_size {}",
@@ -736,20 +732,13 @@ impl OutputFormat {
         pipelines.output_pipeline(kind)
     }
 
-    fn validate_dimensions(self, width: u32, height: u32) -> Result<(), RenderError> {
-        if width == 0 || height == 0 {
-            return Err(RenderError::InvalidConfig(format!(
-                "render dimensions must be positive, got {width}x{height}"
-            )));
+    pub(crate) fn validate_dimensions(self, width: u32, height: u32) -> Result<(), RenderError> {
+        match self {
+            Self::Rgba8 => validate_dimensions(width, height, "render"),
+            Self::Nv12 | Self::P010le | Self::Yuv420p | Self::Yuv422p10le | Self::Planar10 => {
+                validate_even_dimensions(width, height, "render")
+            }
         }
-        if matches!(
-            self,
-            Self::Nv12 | Self::P010le | Self::Yuv420p | Self::Planar10 | Self::Yuv422p10le
-        ) && (!width.is_multiple_of(2) || !height.is_multiple_of(2))
-        {
-            return Err(RenderError::OddDimensions { width, height });
-        }
-        Ok(())
     }
 
     /// Exact byte length of the dense rawvideo frame.

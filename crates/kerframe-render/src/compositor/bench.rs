@@ -20,8 +20,7 @@ use crate::scene::{PreparedLayer, PreparedScene, prepare_scene};
 
 use super::{
     BenchFrameTimings, BenchOutputFormat, Compositor, FramePaths, StageTimer, gpu_elapsed,
-    validate_dimensions, validate_even_dimensions, validate_output_resources,
-    validate_project_canvas,
+    validate_output_resources, validate_project_canvas,
 };
 
 struct BenchTarget {
@@ -46,14 +45,7 @@ impl BenchTarget {
             BenchOutputFormat::Yuv420p10le => OutputFormat::Planar10,
             BenchOutputFormat::Yuv422p10le => OutputFormat::Yuv422p10le,
         };
-        match format {
-            OutputFormat::Rgba8 => validate_dimensions(width, height)?,
-            OutputFormat::Nv12
-            | OutputFormat::P010le
-            | OutputFormat::Yuv420p
-            | OutputFormat::Yuv422p10le
-            | OutputFormat::Planar10 => validate_even_dimensions(width, height)?,
-        }
+        format.validate_dimensions(width, height)?;
         let limits = device.limits();
         validate_project_canvas(project, &limits)?;
         validate_output_resources(device, width, height, format)?;

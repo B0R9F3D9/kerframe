@@ -44,6 +44,7 @@
 //! Unsupported formats never reach this module from the compositor (the scene builder replaces
 //! them with placeholders), but are still rejected with a typed error if called directly.
 
+use super::common::draw_fullscreen_triangle;
 use std::borrow::Cow;
 
 use kerframe_core::PixelFormat;
@@ -755,8 +756,7 @@ impl InputConvertPipelines {
                 occlusion_query_set: None,
             });
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.draw(0..3, 0..1);
+            draw_fullscreen_triangle(&mut pass, &bind_group);
         }
         keep.store_bind_group(bind_group);
         if target.mip_level_count() > 1 {

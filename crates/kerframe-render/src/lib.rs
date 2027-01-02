@@ -131,6 +131,7 @@ pub mod frames;
 mod pipeline;
 pub mod scene;
 pub use pipeline::shaders;
+mod limits;
 pub mod still;
 #[cfg(test)]
 mod test_support;
