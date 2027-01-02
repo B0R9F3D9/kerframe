@@ -1,0 +1,48 @@
+# Local numeric guards, geometry and indexing across independent domains.
+repeated-logic !a.is_finite() || !b.is_finite()
+repeated-logic !a.is_finite() || !b.is_finite() || a < 1.0 || b < 1.0
+repeated-logic !a.is_finite() || !b.is_finite() || a <= 0.0 || b <= 0.0
+repeated-logic !a.is_finite() || a < 0.0
+repeated-logic !a.is_finite() || a <= 0.0
+repeated-logic (a.height - b) * 0.5
+repeated-logic (a.height - b).max(0.0)
+repeated-logic (a.width - b * 2.0).max(1.0)
+repeated-logic Vec2::new(a.x + a.width * 0.5, a.y + a.height * 0.5)
+repeated-logic a * b.ui_scale
+repeated-logic a.clips.get(b + 1)
+repeated-logic a.is_finite() && a > 0.0
+repeated-logic a.num <= 0 || a.den <= 0
+repeated-logic a.timeline_start < 0 || a.duration <= 0
+repeated-logic a.width <= 0.0 || a.height <= 0.0
+repeated-logic a.width == 0 || a.height == 0
+repeated-logic a.y + a.height * 0.5
+repeated-logic if a.is_finite() && a > 0.0 { a } else { 1.0 }
+# File timestamps stay local to crates with separate I/O responsibilities.
+repeated-logic a.modified().ok().and_then(|b| b.duration_since(std::time::UNIX_EPOCH).ok())
+# Declarative iced layout and widget event matching stay with each control.
+repeated-logic Icon::RotateCcw.view(13. * a)
+repeated-logic Icon::X.view(14. * a)
+repeated-logic Length::Fixed(style::COMPACT_HEIGHT * a)
+repeated-logic Length::Fixed(style::CONTROL_HEIGHT * a)
+repeated-logic a.push(container(iced::widget::column!([row!([text(&b.name).width(Fill).size(15. * c), text(format!("{} | {}", b.backend, b.device_type.trim_end_matches("Gpu"))).size(12. * c)]), d.push(text(match e.boot_hardware.zero_copy_policy { Zero::Auto => "Zero-copy (Auto)", Zero::ForceZeroCopy => "Zero-copy (Forced)", Zero::ForceRamStaging => "RAM staging" }).size(12. * c).color(f.ui.text_secondary.to_iced())).wrap()]).spacing(10. * c)).padding(12. * c).width(Fill).style(|| style::card_surface(f)).into())
+repeated-logic a.resolve(Fill, Length::Fixed(b), Size::new(a.max().width, b))
+repeated-logic a.width(Fill).height(Fill)
+repeated-logic column!([(if a { Icon::Lock } else { Icon::Folder }).view(34. * b).color(self.tokens.ui.text_secondary.to_iced()), text(c).size(14. * b), text(d).size(style::FONT_HUD * b), row!([self.compact_button("Go Back", false, Message::Browser(Event::Back(false))), self.compact_button("Retry", false, Message::Browser(Event::Refresh(e.to_path_buf())))])]).spacing(6. * b)
+repeated-logic column!([]).spacing(2.0 * a)
+repeated-logic column(a).spacing(6. * b).width(Fill).into()
+repeated-logic container(a).width(Fill)
+repeated-logic container(a).width(Fill).height(Fill)
+repeated-logic iced::widget::column!([a]).spacing(3. * b)
+repeated-logic iced::widget::row!([Icon::Plus.view(12. * a), text(b).size(style::FONT_CONTROL * a).wrapping(text::Wrapping::None)]).spacing(2. * a)
+repeated-logic iced::widget::row!([container(text(a).size(style::FONT_CONTROL * b).font(fonts::GEIST).wrapping(text::Wrapping::None).color(c.insp_tokens().ui.text_primary.to_iced())).width(Fill).clip(true), text(format!("{prefix}{track_index}")).size(style::FONT_HUD * b).font(fonts::GEIST_MONO).color(c.insp_tokens().ui.text_secondary.to_iced())]).spacing(6. * b)
+repeated-logic iced::widget::row!([text(a).size(12. * b.ui_scale), Icon::X.view(13. * b.ui_scale)]).spacing(6. * b.ui_scale)
+repeated-logic if let iced::Event::Keyboard(keyboard::Event::ModifiersChanged(a)) = b { c.shift = a.shift() }; let d = e.position().is_some_and(|f| g.contains(f) && h.contains(f))
+repeated-logic row!([]).spacing(2. * a)
+repeated-logic row!([a(b).size(12. * c).width(Length::Fixed(84. * c)).wrapping(text::Wrapping::None).color(d.insp_tokens().ui.text_muted.to_iced()), space().width(Length::Fixed(16. * c)), a("—").size(style::FONT_HUD * c).font(fonts::GEIST_MONO).color(d.insp_tokens().ui.text_muted.to_iced())]).spacing(4. * c).align_y(Alignment::Center).height(Length::Fixed(style::CONTROL_HEIGHT * c)).into()
+repeated-logic row!([a(b).size(12. * c).width(Length::Fixed(84. * c)).wrapping(text::Wrapping::None).color(d.ui.text_secondary.to_iced()), e, container(f).width(Fill), g]).spacing(4. * c).align_y(Alignment::Center)
+repeated-logic row!([a.view(13. * b).color(c.insp_tokens().ui.text_muted.to_iced()), text(d).size(style::FONT_CONTROL * b).font(fonts::GEIST).color(c.insp_tokens().ui.text_secondary.to_iced())]).spacing(4. * b).align_y(Alignment::Center)
+repeated-logic row!([self.control_button("Open…", ButtonVariant::Secondary, ButtonSize::Modal, true, Message::OpenProject), self.control_button("New Project", ButtonVariant::Primary, ButtonSize::Modal, true, Message::NewProject)]).spacing(8. * a)
+repeated-logic row!([text(a).size(12. * b.ui_scale).color(c.to_iced()), toggle(b, d.enabled, M::ToggleMcpEnabled)]).spacing(8. * b.ui_scale).align_y(Alignment::Center)
+repeated-logic text(a).font(GEIST_MONO)
+repeated-logic text(a).size(11. * b)
+repeated-logic text(a).size(12. * b)
