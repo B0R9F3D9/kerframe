@@ -1,6 +1,6 @@
 //! Export modal orchestration, bridge snapshot publishing and status routing.
 
-use crate::modals::export::update;
+use crate::modals::export;
 use crate::protocol::export_presets::delete_export_template;
 use crate::protocol::export_presets::save_export_template;
 use std::path::PathBuf;
@@ -58,7 +58,7 @@ impl App {
         let Some(state) = self.export_modal.as_mut() else {
             return Task::none();
         };
-        let action = update(state, message, project, encoders);
+        let action = export::update(state, message, project, encoders);
         match action {
             ExportModalAction::None => Task::none(),
             ExportModalAction::Close => {
@@ -175,10 +175,7 @@ impl App {
     }
 
     #[cfg(test)]
-    pub(crate) fn attach_export_bridge_for_test(
-        &mut self,
-        bridge: crate::modals::export::ExportBridge,
-    ) {
+    pub(crate) fn attach_export_bridge_for_test(&mut self, bridge: export::ExportBridge) {
         self.export_bridge = Some(bridge);
         self.configure_export_bridge();
     }

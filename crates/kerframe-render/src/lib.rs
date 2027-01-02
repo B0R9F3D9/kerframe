@@ -149,7 +149,5 @@ pub use scene::{
     LayerScreenGeometry, PreviewOverride, SampledColorGrade, SceneRenderOptions,
     compute_layer_screen_geometry, displayed_source_dimensions,
 };
-pub use still::{
-    StillFormat, StillFrameResult, encode_still, render_still_frame, resolve_still_format,
-};
+pub use still::{StillFormat, encode_still, render_still_frame, resolve_still_format};
 pub use wgpu;

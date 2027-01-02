@@ -6,7 +6,7 @@ use crate::app::EditorOptions;
 use crate::app::MAX_COLOR_SPACE_ATTEMPTS;
 use crate::app::Message;
 use crate::app::PlaybackFactory;
-use crate::app::mcp_control::subscription::subscription as subscription_subscription;
+use crate::app::mcp_control::subscription::subscription as mcp_subscription;
 use crate::app::update;
 use crate::boot::gpu_runtime::DeviceLostHandler;
 use crate::boot::gpu_runtime::DeviceLostInfo;
@@ -17,7 +17,7 @@ use crate::boot::gpu_runtime::install_gpu_hooks;
 use crate::boot::platform::clear_shutdown;
 #[cfg(target_os = "macos")]
 use crate::boot::platform::install_shutdown;
-use crate::modals::command_palette::key;
+use crate::modals::command_palette;
 use crate::modals::export::ExportBridge;
 use crate::modals::settings::SettingsMessage;
 use crate::modals::settings::key_event;
@@ -689,7 +689,7 @@ impl App {
             self.mcp_bridge
                 .as_ref()
                 .map_or_else(Subscription::none, |bridge| {
-                    subscription_subscription(bridge).map(Message::Mcp)
+                    mcp_subscription(bridge).map(Message::Mcp)
                 }),
             self.hud_subscription(),
         ];
@@ -730,7 +730,9 @@ impl App {
                 }
             })
             .with(effective_chord(&self.settings, "command_palette").unwrap_or_default())
-            .filter_map(|(toggle, event)| key(event, &toggle).map(Message::Palette))
+            .filter_map(|(toggle, event)| {
+                command_palette::key(event, &toggle).map(Message::Palette)
+            })
         } else if let Some(modal) = &self.settings_modal {
             if modal.keymap_editing.is_some() || modal.keymap_search_recording {
                 iced::event::listen_with(|event, _, _| {

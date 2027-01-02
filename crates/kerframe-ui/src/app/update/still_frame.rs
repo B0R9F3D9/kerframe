@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use iced::Task;
 use kerframe_core::TimeUs;
-use kerframe_render::StillFrameResult;
+use kerframe_session::still_frame::StillFrameResult;
 
 use crate::app::{App, Message};
 

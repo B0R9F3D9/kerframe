@@ -1,6 +1,6 @@
 //! Edit action planning and gizmo commits.
 
-use crate::modals::export::update;
+use crate::modals::export;
 use crate::panes::viewport::overlay::canonical_playhead_us;
 use crate::protocol::GizmoEditValue;
 use kerframe_core::{Animated, AnimatedProperty, AnimatedValue, Interpolation, Keyframe, TimeUs};
@@ -256,9 +256,9 @@ impl App {
             Action::ExportStill => {}
             Action::Whole => {
                 if let Some(state) = &mut self.export_modal {
-                    update(
+                    export::update(
                         state,
-                        crate::modals::export::ExportModalMessage::RangeWhole,
+                        export::ExportModalMessage::RangeWhole,
                         self.snapshot.project(),
                         &self.encoders,
                     );

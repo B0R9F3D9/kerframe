@@ -3,7 +3,6 @@ use crate::app::{
     Action, App, Message, SafeZoneMode,
     tests::{move_test_project, test_app_with_project},
 };
-use crate::modals::settings::SettingsMessage;
 use crate::modals::settings::{SettingsField, SettingsMessage as Settings};
 use InteractiveEditKind::{
     DuplicateClips, FadeDrag, InspectorDrag, MarkerDrag, MoveClip, TrackGainDrag, TrimClip,
@@ -175,7 +174,7 @@ async fn mcp_subscription_delivers_once_and_updates_open_settings()
     let _ = app.update(log);
 
     assert_eq!(app.mcp.recent.len(), 1);
-    let _ = app.update(Message::Settings(SettingsMessage::ToggleMcpEnabled(false)));
+    let _ = app.update(Message::Settings(Settings::ToggleMcpEnabled(false)));
 
     assert!(config.has_changed()?);
     assert!(!config.borrow().as_ref().ok_or("settings")?.settings.enabled);

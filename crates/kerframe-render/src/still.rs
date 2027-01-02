@@ -1,6 +1,6 @@
 //! Full-resolution still-frame export (`render_still_frame`) through the shared `Compositor`.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use image::ExtendedColorType;
 use image::ImageEncoder;
@@ -41,16 +41,6 @@ impl StillFormat {
             Self::Jpeg => "jpg",
         }
     }
-}
-
-/// Metadata returned after an atomic still-frame write.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StillFrameResult {
-    pub path: PathBuf,
-    pub width: u32,
-    pub height: u32,
-    pub format: StillFormat,
-    pub bytes_written: u64,
 }
 
 /// Resolves the requested still format and rejects extension mismatches before rendering.
