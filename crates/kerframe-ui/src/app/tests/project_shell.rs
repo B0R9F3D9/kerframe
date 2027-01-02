@@ -2,6 +2,7 @@
 //! import, media bins/relink, match-first-clip and still-frame UI wiring.
 
 use crate::test_support::gpu_test_guard;
+use kerframe_session::still_frame::export_still_frame;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -1113,23 +1114,24 @@ fn still_frame_ui_uses_full_canvas_and_never_mutates_project()
     let project = app.snapshot().project().clone();
 
     let png_path = dir.path().join("still.png");
-    let mut provider = NoMedia;
-    let result = kerframe_render::export_still_frame(
-        gpu.device(),
-        gpu.queue(),
-        &kerframe_render::Compositor::new(gpu.device())?,
+    std::fs::write(&png_path, b"previous")?;
+    let result = export_still_frame(
+        &gpu,
         &project,
-        app.transport().playhead_us(),
-        &mut provider,
-        &png_path,
         None,
+        app.transport().playhead_us(),
+        &png_path,
     )?;
     assert_eq!((result.width, result.height), (64, 36));
     assert!(png_path.is_file());
     let jpg_path = dir.path().join("still.jpg");
-    let gpu_result = gpu.export_still_frame(&project, 0, &mut provider, &jpg_path, None);
+    let gpu_result = export_still_frame(&gpu, &project, None, 0, &jpg_path);
     assert!(gpu_result.is_ok(), "shared GPU context still export");
     assert!(jpg_path.is_file());
+    assert_eq!(std::fs::read_dir(dir.path())?.count(), 2);
+    let bytes = std::fs::read(&png_path)?;
+    assert!(bytes.starts_with(b"\x89PNG"));
+    assert_eq!(result.bytes_written, bytes.len() as u64);
 
     let _ = app.update(Message::StillExportFinished {
         path: png_path.clone(),
@@ -1155,16 +1157,4 @@ fn still_frame_ui_uses_full_canvas_and_never_mutates_project()
     });
     assert!(app.action_error().is_some());
     Ok(())
-}
-
-struct NoMedia;
-impl kerframe_session::media::FrameProvider for NoMedia {
-    fn frames(
-        &mut self,
-        _request: &kerframe_session::media::FrameRequest<'_>,
-    ) -> Result<kerframe_core::frames::FrameSet, kerframe_core::frames::FrameError> {
-        Err(kerframe_core::frames::FrameError::Decode(
-            "no media".to_owned(),
-        ))
-    }
 }

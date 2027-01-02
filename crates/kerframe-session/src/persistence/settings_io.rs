@@ -1,12 +1,8 @@
 //! File I/O for the shared `AppSettings` DTO stored in `settings.json`.
 
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-
+use super::atomic_write;
 use kerframe_core::settings::{AppSettings, SettingsError};
-
-static SETTINGS_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+use std::path::{Path, PathBuf};
 
 /// `~/.config/kerframe` on Unix/macOS and `%APPDATA%\kerframe` on Windows.
 #[must_use]
@@ -67,37 +63,14 @@ pub fn load_or_default() -> AppSettings {
 /// Writes atomically through a unique sibling temporary file, syncing data before persist.
 pub fn save_to(settings: &AppSettings, path: &Path) -> Result<(), SettingsError> {
     settings.validate()?;
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
-    let bytes = serde_json::to_vec_pretty(settings)?;
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| SettingsError::Invalid("settings path must have a file name".to_owned()))?
-        .to_string_lossy()
-        .into_owned();
-    let sequence = SETTINGS_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temp_path = parent.join(format!(
-        ".{file_name}.tmp-{}-{sequence}",
-        std::process::id()
-    ));
-    let write_result = (|| -> Result<(), SettingsError> {
-        let mut file = std::fs::File::create(&temp_path)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temp_path, path)?;
-        Ok(())
-    })();
-    if write_result.is_err() {
-        let _ = std::fs::remove_file(&temp_path);
+    if path.file_name().is_none() {
+        return Err(SettingsError::Invalid(
+            "settings path must have a file name".to_owned(),
+        ));
     }
-    write_result?;
-    #[cfg(unix)]
-    let _ = std::fs::File::open(parent).and_then(|directory| directory.sync_all());
-    Ok(())
+
+    let bytes = serde_json::to_vec_pretty(settings)?;
+    Ok(atomic_write(path, &bytes)?)
 }
 
 #[cfg(test)]

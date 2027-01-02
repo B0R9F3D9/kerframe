@@ -32,6 +32,13 @@ static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Writes `bytes` through a uniquely named sibling temp file, `sync_all` and atomic rename.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    if path.file_name().is_none() {
+        return Err(CoreError::validation("path must contain a file name"));
+    }
+    Ok(atomic_write(path, bytes)?)
+}
+
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -41,7 +48,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
     }
     let file_name = path
         .file_name()
-        .ok_or_else(|| CoreError::validation("path must contain a file name"))?
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing file name"))?
         .to_string_lossy()
         .into_owned();
     let sequence = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -49,7 +56,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
         ".{file_name}.tmp-{}-{sequence}",
         std::process::id()
     ));
-    let write_result = (|| -> Result<(), CoreError> {
+    let write_result = (|| -> std::io::Result<()> {
         let mut file = fs::File::create(&temp_path)?;
         file.write_all(bytes)?;
         file.sync_all()?;

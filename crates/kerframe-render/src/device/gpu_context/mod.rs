@@ -5,7 +5,7 @@ use crate::SceneRenderOptions;
 use crate::limits::{validate_even_dimensions, validate_texture_size};
 use crate::pipeline::common::device_validation_for;
 use crate::scene::prepare_scene_with_override_and_options;
-use crate::still::export_still_frame as still_export_still_frame;
+use crate::still::{StillFormat, render_still_frame};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -482,15 +482,14 @@ impl GpuContext {
         })
     }
 
-    /// Renders and atomically writes a full-resolution PNG/JPEG on a paced blocking worker.
-    pub fn export_still_frame(
+    /// Renders and encodes a full-resolution PNG/JPEG on a paced blocking worker.
+    pub fn render_still_frame(
         &self,
         project: &Project,
         time_us: TimeUs,
         provider: &mut dyn FrameProvider,
-        path: &std::path::Path,
-        format: Option<crate::still::StillFormat>,
-    ) -> Result<crate::still::StillFrameResult, RenderError> {
+        format: StillFormat,
+    ) -> Result<Vec<u8>, RenderError> {
         if self.is_lost() {
             return Err(RenderError::DeviceLost(
                 "GPU device was lost before still frame export".to_owned(),
@@ -498,14 +497,13 @@ impl GpuContext {
         }
         let job = || {
             let compositor = Compositor::new(&self.device)?;
-            still_export_still_frame(
+            render_still_frame(
                 &self.device,
                 &self.queue,
                 &compositor,
                 project,
                 time_us,
                 provider,
-                path,
                 format,
             )
         };
