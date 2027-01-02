@@ -324,15 +324,7 @@ impl TimelineMediaState {
     fn forget_event(&mut self, event: &MediaEvent) {
         match event {
             MediaEvent::Peaks { batch_id, .. } => {
-                if let Some(pending) = self.pending_peaks.remove(batch_id) {
-                    self.pending_peak_keys.remove(&(
-                        pending.asset_id,
-                        pending.generation,
-                        pending.key.stream_index,
-                        pending.key.step_ms,
-                        pending.key.desired_level,
-                    ));
-                }
+                self.discard_peak_batch(*batch_id);
             }
             MediaEvent::Thumbnails { batch_id, .. } => {
                 self.cancel_pending_batch(*batch_id);
@@ -372,6 +364,18 @@ impl TimelineMediaState {
             Ok(())
         } else {
             Err(handle)
+        }
+    }
+
+    fn discard_peak_batch(&mut self, batch_id: u64) {
+        if let Some(pending) = self.pending_peaks.remove(&batch_id) {
+            self.pending_peak_keys.remove(&(
+                pending.asset_id,
+                pending.generation,
+                pending.key.stream_index,
+                pending.key.step_ms,
+                pending.key.desired_level,
+            ));
         }
     }
 

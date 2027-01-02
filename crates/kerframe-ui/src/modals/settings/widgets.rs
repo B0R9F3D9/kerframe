@@ -6,6 +6,7 @@ use iced::{
     widget::{Column, button, container, pick_list, row, text, text_input},
 };
 use kerframe_design::icons::Icon;
+use kerframe_design::widgets::controls::clear_icon_button;
 use kerframe_design::{fonts, style, theme::ThemeTokens as Theme};
 pub(crate) type View<'a> = Element<'a, M>;
 
@@ -162,13 +163,7 @@ pub(crate) fn divider(t: &Theme, vertical: bool) -> View<'_> {
 }
 
 pub(crate) fn clear_button(t: &Theme, msg: M) -> View<'_> {
-    let s = t.ui_scale;
-
-    button(container(Icon::X.view(14. * s)).center(28. * s))
-        .padding(0)
-        .on_press(msg)
-        .style(move |_, status| style::button_ghost(t, status))
-        .into()
+    clear_icon_button(t, msg)
 }
 
 pub(crate) fn loading(a: &State) -> Icon {

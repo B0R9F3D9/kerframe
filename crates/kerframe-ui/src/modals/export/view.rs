@@ -8,6 +8,7 @@ use iced::{
 use kerframe_core::Project;
 use kerframe_core::export::EncoderInfo;
 use kerframe_design::icons::Icon;
+use kerframe_design::widgets::controls::modal_sidebar_nav_item;
 
 use super::{BUILTIN_PRESETS, ExportModalMessage as M, ExportModalState as State, fields, monitor};
 use kerframe_design::{
@@ -153,41 +154,7 @@ fn header<'a>(state: &'a State, t: &'a Theme) -> View<'a> {
 }
 
 fn nav_item<'a>(t: &'a Theme, label: &'a str, active: bool, message: M) -> View<'a> {
-    let s = t.ui_scale;
-    let stripe = container(space())
-        .height(16. * s)
-        .width(2. * s)
-        .style(move |_| container::Style {
-            background: active.then(|| t.ui.accent.to_iced().into()),
-            ..Default::default()
-        });
-
-    button(
-        row![
-            stripe,
-            text(label)
-                .size(13. * s)
-                .width(Fill)
-                .wrapping(text::Wrapping::None)
-        ]
-        .spacing(9. * s)
-        .align_y(Alignment::Center)
-        .height(Fill),
-    )
-    .padding(0)
-    .height(32. * s)
-    .width(Fill)
-    .clip(true)
-    .on_press(message)
-    .style(move |_, status| {
-        let mut item = style::button_ghost(t, status);
-        if active {
-            item.background = Some(t.ui.bg_hover.to_iced().into());
-            item.text_color = t.ui.text_primary.to_iced();
-        }
-        item
-    })
-    .into()
+    modal_sidebar_nav_item(t, label, active, message, None)
 }
 
 const SIDEBAR_WIDTH: f32 = 224.;

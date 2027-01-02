@@ -219,14 +219,7 @@ pub(crate) fn draw_move_overlay(
         };
         let (fill, border) =
             move_drag::ghost_colors(tokens, clip_is_text, track_kind, candidate.is_valid());
-        frame.fill_rectangle(rect.position(), rect.size(), fill);
-        frame.stroke_rectangle(
-            rect.position(),
-            rect.size(),
-            canvas::Stroke::default()
-                .with_color(border)
-                .with_width(2.0 * tokens.metrics.border_width),
-        );
+        draw_ghost_rect(frame, rect, (fill, border), tokens);
         if overwrite && let Some(lane) = project.timeline.tracks.get(lane_index) {
             for existing in &lane.clips {
                 if moved_selected.contains(&existing.id) {
@@ -258,9 +251,7 @@ pub(crate) fn draw_move_overlay(
             let mut text = canvas::Text::from(label);
             text.position = Point::new(rect.x + 4.0 * scale, rect.y + 4.0 * scale);
             text.color = tokens.ui.text_primary.to_iced();
-            text.size = (11.0 * scale).into();
-            text.font = fonts::GEIST_MONO;
-            frame.fill_text(text);
+            draw_mono_label(frame, text, scale);
         }
     }
     if let Some(snap) = candidate.snap {
@@ -327,9 +318,7 @@ fn draw_new_track_overlay(
     let mut row_label = canvas::Text::from(format!("{prefix}{next_number}"));
     row_label.position = Point::new(22.0 * scale, row_top + 4.0 * scale);
     row_label.color = tokens.ui.text_primary.to_iced();
-    row_label.size = (11.0 * scale).into();
-    row_label.font = fonts::GEIST_MONO;
-    frame.fill_text(row_label);
+    draw_mono_label(frame, row_label, scale);
     let clip_top = row_top + geometry.clip_inset;
     let clip_bottom = row_top + row_height - geometry.clip_inset;
     let start_us = candidate.timeline_start.max(0);
@@ -344,21 +333,12 @@ fn draw_new_track_overlay(
             height: clip_bottom - clip_top,
         };
         let (fill, border) = move_drag::ghost_colors(tokens, drag.clip_is_text, kind, true);
-        frame.fill_rectangle(rect.position(), rect.size(), fill);
-        frame.stroke_rectangle(
-            rect.position(),
-            rect.size(),
-            canvas::Stroke::default()
-                .with_color(border)
-                .with_width(2.0 * tokens.metrics.border_width),
-        );
+        draw_ghost_rect(frame, rect, (fill, border), tokens);
         if let Some(label) = timeline_label(drag.clip_id.as_str(), rect.width, scale) {
             let mut text = canvas::Text::from(label);
             text.position = Point::new(rect.x + 4.0 * scale, rect.y + 4.0 * scale);
             text.color = tokens.ui.text_primary.to_iced();
-            text.size = (11.0 * scale).into();
-            text.font = fonts::GEIST_MONO;
-            frame.fill_text(text);
+            draw_mono_label(frame, text, scale);
         }
     }
 }
@@ -482,12 +462,7 @@ pub(crate) fn draw_markers(
             color.to_iced().scale_alpha(0.75),
         );
         if show_ruler {
-            let path = canvas::Path::new(|builder| {
-                builder.move_to(Point::new(x, top));
-                builder.line_to(Point::new(x + flag_width, top));
-                builder.line_to(Point::new(x, top + flag_height));
-                builder.close();
-            });
+            let path = marker_flag(x, top, flag_width, flag_height);
             frame.fill(&path, color.to_iced());
         }
         if show_ruler && !marker.name.trim().is_empty() && ruler_height > 0.0 {
@@ -620,4 +595,35 @@ pub(crate) fn ruler_step_us(viewport: &TimelineViewport, scale: f32) -> TimeUs {
         .map(|ms| ms * 1_000)
         .find(|&step| step >= minimum)
         .unwrap_or_else(|| (minimum.saturating_add(HOUR - 1) / HOUR) * HOUR)
+}
+
+pub(super) fn marker_flag(x: f32, top: f32, width: f32, height: f32) -> canvas::Path {
+    canvas::Path::new(|builder| {
+        builder.move_to(Point::new(x, top));
+        builder.line_to(Point::new(x + width, top));
+        builder.line_to(Point::new(x, top + height));
+        builder.close();
+    })
+}
+
+pub(super) fn draw_mono_label(frame: &mut canvas::Frame, mut label: canvas::Text, scale: f32) {
+    label.size = (11. * scale).into();
+    label.font = fonts::GEIST_MONO;
+    frame.fill_text(label);
+}
+
+fn draw_ghost_rect(
+    frame: &mut canvas::Frame,
+    rect: Rectangle,
+    (fill, border): (iced::Color, iced::Color),
+    tokens: &ThemeTokens,
+) {
+    frame.fill_rectangle(rect.position(), rect.size(), fill);
+    frame.stroke_rectangle(
+        rect.position(),
+        rect.size(),
+        canvas::Stroke::default()
+            .with_color(border)
+            .with_width(2. * tokens.metrics.border_width),
+    );
 }

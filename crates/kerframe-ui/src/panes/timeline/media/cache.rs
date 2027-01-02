@@ -67,15 +67,7 @@ impl TimelineMediaState {
             .map(|(batch_id, _)| *batch_id)
             .collect();
         for batch_id in pending_peak_ids {
-            if let Some(pending) = self.pending_peaks.remove(&batch_id) {
-                self.pending_peak_keys.remove(&(
-                    pending.asset_id,
-                    pending.generation,
-                    pending.key.stream_index,
-                    pending.key.step_ms,
-                    pending.key.desired_level,
-                ));
-            }
+            self.discard_peak_batch(batch_id);
         }
         self.clear_asset_peaks(asset_id);
         self.wanted_thumbnails.retain(|(id, _)| id != asset_id);

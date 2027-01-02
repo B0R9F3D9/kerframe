@@ -5,9 +5,10 @@ use super::{
 };
 use iced::{
     Alignment, Fill, Font,
-    widget::{button, column, container, row, scrollable, space, text, text_input},
+    widget::{button, column, container, row, scrollable, text, text_input},
 };
 use kerframe_design::icons::Icon;
+use kerframe_design::widgets::controls::modal_sidebar_nav_item;
 use kerframe_design::{fonts, style, theme::ThemeTokens as Theme};
 
 pub const SIDEBAR_WIDTH: f32 = 230.;
@@ -79,42 +80,13 @@ fn sidebar<'a>(a: &'a State, t: &'a Theme, counts: [usize; 11]) -> View<'a> {
             );
         }
         let active = a.query.trim().is_empty() && a.tab == tab;
-        let stripe = container(space())
-            .height(16. * s)
-            .width(2. * s)
-            .style(move |_| container::Style {
-                background: active.then(|| t.ui.accent.to_iced().into()),
-                ..Default::default()
-            });
-        list = list.push(
-            button(
-                row![stripe, text(tab.label()).size(13. * s).width(Fill)]
-                    .extend(searching.then(|| {
-                        container(
-                            text(count)
-                                .size(11. * s)
-                                .color(t.ui.text_secondary.to_iced()),
-                        )
-                        .padding([0., 8. * s])
-                        .into()
-                    }))
-                    .align_y(Alignment::Center)
-                    .height(Fill)
-                    .spacing(9. * s),
-            )
-            .padding(0)
-            .height(32. * s)
-            .width(Fill)
-            .on_press(M::SelectTab(tab))
-            .style(move |_, status| {
-                let mut b = style::button_ghost(t, status);
-                if active {
-                    b.background = Some(t.ui.bg_hover.to_iced().into());
-                    b.text_color = t.ui.text_primary.to_iced();
-                }
-                b
-            }),
-        );
+        list = list.push(modal_sidebar_nav_item(
+            t,
+            tab.label(),
+            active,
+            M::SelectTab(tab),
+            searching.then_some(count),
+        ));
     }
     column![
         sidebar_search(a, t),
