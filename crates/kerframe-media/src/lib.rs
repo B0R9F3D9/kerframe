@@ -88,8 +88,8 @@ pub use packet_ring::{
 };
 pub use paths::{
     AssetFingerprint, IMAGE_EXTENSIONS, MEDIA_IO_BUFFER_BYTES, MediaIoStats, asset_fingerprint,
-    asset_fingerprint_path, is_image_path, media_io_stats, resolve_asset_file,
-    resolve_asset_file_in, sequence_frame_paths,
+    asset_fingerprint_path, first_sequence_frame, is_image_path, media_io_stats,
+    resolve_asset_file, resolve_asset_file_in, sequence_frame_paths,
 };
 pub use probe::encoders;
 pub use probe::{

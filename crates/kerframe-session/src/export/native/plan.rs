@@ -666,7 +666,7 @@ fn merge_native_options(
 }
 
 fn is_flags_option(key: &str) -> bool {
-    let key = key.trim().trim_start_matches('-').trim_end_matches(":v");
+    let key = crate::export::normalize_codec_option_key(key);
     key.eq_ignore_ascii_case("flags")
 }
 
@@ -685,7 +685,7 @@ fn insert_codec_option(
     key: &str,
     value: &str,
 ) -> Result<(), RenderError> {
-    let key = key.trim().trim_start_matches('-').trim_end_matches(":v");
+    let key = crate::export::normalize_codec_option_key(key);
     if key.is_empty()
         || !key
             .bytes()

@@ -187,7 +187,7 @@ impl Browser {
     }
 
     pub(crate) fn watcher(&self) -> Subscription<Message> {
-        if self.dir.as_os_str().is_empty() {
+        if !self.has_dir() {
             Subscription::none()
         } else {
             Subscription::run_with(self.dir.clone(), |path| watch::watch(path))
@@ -439,7 +439,7 @@ impl Browser {
     }
 
     fn browse_to(&mut self, path: PathBuf) -> Task<Message> {
-        if self.dir != path && !self.dir.as_os_str().is_empty() {
+        if self.dir != path && self.has_dir() {
             self.back.push(self.dir.clone());
             if self.back.len() > 64 {
                 self.back.remove(0);
@@ -524,6 +524,7 @@ impl Browser {
     }
 
     fn navigate_back(&mut self, forward: bool) -> Task<Message> {
+        let has_dir = self.has_dir();
         let (from, to) = if forward {
             (&mut self.forward, &mut self.back)
         } else {
@@ -532,7 +533,7 @@ impl Browser {
         let Some(path) = from.pop() else {
             return Task::none();
         };
-        if !self.dir.as_os_str().is_empty() {
+        if has_dir {
             to.push(self.dir.clone());
         }
         if let Some(cached) = self.take_cached(&path) {
@@ -542,7 +543,7 @@ impl Browser {
     }
 
     pub(crate) fn toggle_favorite_dir(&mut self, favorites: &mut Vec<PathBuf>) -> bool {
-        if self.dir.as_os_str().is_empty() {
+        if !self.has_dir() {
             return false;
         }
         if let Some(i) = favorites.iter().position(|p| p == &self.dir) {

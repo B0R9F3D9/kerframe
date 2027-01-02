@@ -1449,7 +1449,8 @@ impl MasterClock for Transport {
     }
 }
 
-fn sample_rate_khz(sample_rate: u32) -> String {
+#[must_use]
+pub fn sample_rate_khz(sample_rate: u32) -> String {
     if sample_rate.is_multiple_of(1000) {
         format!("{} kHz", sample_rate / 1000)
     } else {

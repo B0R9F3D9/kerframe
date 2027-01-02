@@ -21,18 +21,7 @@ pub(crate) fn fps(fps: Rational) -> String {
     }
 }
 
-/// Formats an audio sample rate as kilohertz: `48000` → `48 kHz`, `44100` → `44.1 kHz`.
-#[must_use]
-pub(crate) fn sample_rate_khz(sample_rate: u32) -> String {
-    if sample_rate.is_multiple_of(1000) {
-        format!("{} kHz", sample_rate / 1000)
-    } else {
-        let value = f64::from(sample_rate) / 1000.0;
-        let formatted = format!("{value:.3}");
-        let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
-        format!("{trimmed} kHz")
-    }
-}
+pub(crate) use kerframe_session::playback::transport::sample_rate_khz;
 
 #[cfg(test)]
 mod tests {

@@ -443,15 +443,7 @@ fn frame_timestamp_us(frame: &AVFrame, stream: &DecoderStreamInfo, fallback: Tim
     }
 }
 
-fn rotation_quarters(rotation_deg: i32) -> u32 {
-    let degrees = rotation_deg.rem_euclid(360);
-    match degrees {
-        45..=134 => 1,
-        135..=224 => 2,
-        225..=315 => 3,
-        _ => 0,
-    }
-}
+use kerframe_core::geometry::rotation_quarters;
 
 fn composite_rgba_over_black(rgba: &mut [u8]) {
     for pixel in rgba.as_chunks_mut::<4>().0 {

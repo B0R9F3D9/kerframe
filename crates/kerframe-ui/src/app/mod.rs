@@ -5,8 +5,7 @@ mod keymap;
 mod lifecycle;
 pub(crate) use lifecycle::{
     EditorLayoutMetrics, blank_engine, build_preview_renderer, current_unix_s,
-    editor_layout_metrics, project_is_empty, resolve_theme, resolve_theme_for, scale_label,
-    transport_end_us,
+    editor_layout_metrics, resolve_theme, resolve_theme_for, scale_label, transport_end_us,
 };
 mod controls;
 pub mod importing;

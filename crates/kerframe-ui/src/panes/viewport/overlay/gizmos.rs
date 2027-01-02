@@ -311,7 +311,7 @@ fn dot(a: Vec2, b: Vec2) -> f32 {
     a.x * b.x + a.y * b.y
 }
 
-fn length(v: Vec2) -> f32 {
+pub(super) fn length(v: Vec2) -> f32 {
     (v.x * v.x + v.y * v.y).sqrt()
 }
 

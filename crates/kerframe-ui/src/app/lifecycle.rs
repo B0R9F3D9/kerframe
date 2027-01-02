@@ -125,14 +125,6 @@ pub(crate) fn editor_layout_metrics(
     }
 }
 
-pub(crate) fn project_is_empty(project: &Project) -> bool {
-    project
-        .timeline
-        .tracks
-        .iter()
-        .all(|track| track.clips.is_empty())
-}
-
 pub(crate) fn build_preview_renderer(
     reason: &'static str,
     gpu: &Arc<GpuContext>,

@@ -849,17 +849,7 @@ fn probe_relink_candidate(
         .unwrap_or_else(|| PathBuf::from("."));
     let relative_path = relative_to_dir(&absolute, &base_dir);
     if expected_kind == AssetKind::Lut {
-        let content = std::fs::read_to_string(candidate).map_err(|error| error.to_string())?;
-        let valid = content.lines().any(|line| {
-            let trimmed = line.trim();
-            trimmed
-                .strip_prefix("LUT_3D_SIZE")
-                .or_else(|| trimmed.strip_prefix("LUT_1D_SIZE"))
-                .is_some_and(|value| value.trim().parse::<u32>().is_ok_and(|size| size > 0))
-        });
-        if !valid {
-            return Err("LUT file is missing LUT_3D_SIZE/LUT_1D_SIZE".to_owned());
-        }
+        kerframe_session::importing::validate_cube(candidate)?;
         return Ok((
             relative_path,
             fallback_absolute_path,

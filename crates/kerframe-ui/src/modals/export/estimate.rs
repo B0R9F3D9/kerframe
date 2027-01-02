@@ -3,13 +3,12 @@
 use kerframe_core::export::RateControl;
 use kerframe_core::{Project, TimeUs};
 
-use super::parse::timeline_duration_us;
 use super::state::ExportModalState;
 
 impl ExportModalState {
     pub fn duration_us(&self, project: &Project) -> TimeUs {
         self.config.range.map_or_else(
-            || timeline_duration_us(project),
+            || project.timeline_duration_us(),
             |(start, end)| (end - start).max(0),
         )
     }

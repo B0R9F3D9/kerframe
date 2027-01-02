@@ -216,7 +216,7 @@ impl ControllerInner {
         let Some(backend) = state.backend.as_ref().map(Arc::clone) else {
             return;
         };
-        if project_is_empty(state.snapshot.project()) {
+        if state.snapshot.project().is_empty() {
             backend.clear();
             return;
         }
@@ -884,14 +884,6 @@ impl Drop for PreviewController {
             let _ = handle.join();
         }
     }
-}
-
-fn project_is_empty(project: &Project) -> bool {
-    project
-        .timeline
-        .tracks
-        .iter()
-        .all(|track| track.clips.is_empty())
 }
 
 fn scrub_timer_loop(weak: &Weak<ControllerInner>) {

@@ -263,14 +263,7 @@ impl<P: AudioSourceProvider> OfflineMixer<P> {
         range: Option<(TimeUs, TimeUs)>,
     ) -> Result<Self, AudioError> {
         project.validate()?;
-        let end_us = project
-            .timeline
-            .tracks
-            .iter()
-            .flat_map(|track| track.clips.iter())
-            .map(|clip| clip.timeline_end())
-            .max()
-            .unwrap_or(0);
+        let end_us = project.timeline_duration_us();
         let (range_start, range_end) = range.unwrap_or((0, end_us));
         if range_start < 0 || range_start > range_end {
             return Err(AudioError::InvalidRange);
@@ -379,14 +372,7 @@ impl<P: AudioSourceProvider> OfflineMixer<P> {
         live: LiveAudioOverride,
     ) -> Result<Self, AudioError> {
         let project = snapshot.project();
-        let end_us = project
-            .timeline
-            .tracks
-            .iter()
-            .flat_map(|track| track.clips.iter())
-            .map(|clip| clip.timeline_end())
-            .max()
-            .unwrap_or(0);
+        let end_us = project.timeline_duration_us();
         let end_frame = us_to_sample(end_us, project.canvas.sample_rate);
         let mut mixer = Self::with_frame_range_preview(project, provider, 0, end_frame)?;
         mixer.live_audio = live;

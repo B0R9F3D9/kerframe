@@ -4,6 +4,7 @@
 //! Keyframes are stored sorted by timestamp with unique times; removing the last keyframe
 //! collapses the property back to `Animated::Static` with the removed value.
 use super::AnimatedProperty;
+use super::property::effect_mut;
 use crate::animation::{Animated, Keyframe};
 use crate::effects::EffectParam;
 use crate::error::CoreError;
@@ -163,11 +164,7 @@ fn animated_f32_mut<'a>(
             LayerParam::BorderWidth => Ok(&mut clip.layer_params.border_width),
         },
         AnimatedProperty::EffectParam { effect_id, param } => {
-            let effect = clip
-                .effects
-                .iter_mut()
-                .find(|effect| &effect.id == effect_id)
-                .ok_or_else(|| CoreError::UnknownEffect(effect_id.clone()))?;
+            let effect = effect_mut(clip, effect_id)?;
             effect.kind.param_mut(*param)
         }
         AnimatedProperty::TransformPosition => Err(CoreError::validation(
@@ -194,11 +191,7 @@ fn animated_color_mut<'a>(
 ) -> Result<&'a mut Animated<[f32; 3]>, CoreError> {
     match property {
         AnimatedProperty::EffectParam { effect_id, param } => {
-            let effect = clip
-                .effects
-                .iter_mut()
-                .find(|effect| &effect.id == effect_id)
-                .ok_or_else(|| CoreError::UnknownEffect(effect_id.clone()))?;
+            let effect = effect_mut(clip, effect_id)?;
             effect.kind.color_param_mut(*param)
         }
         _ => Err(CoreError::validation(format!(

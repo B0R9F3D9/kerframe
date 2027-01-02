@@ -97,9 +97,63 @@ pub(crate) struct PrintfPattern {
     pub suffix: String,
 }
 
+impl PrintfPattern {
+    fn frame_key(&self, name: &str) -> Option<(u64, usize)> {
+        let digits = name
+            .strip_prefix(&self.prefix)?
+            .strip_suffix(&self.suffix)?;
+        // image2 permits extra digits only when the number overflows the field width.
+        if digits.len() < self.width
+            || digits.len() > 12
+            || (digits.len() > self.width && digits.starts_with('0'))
+            || !digits.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        Some((digits.parse().ok()?, digits.len()))
+    }
+}
+
+#[must_use]
+pub fn first_sequence_frame(pattern: &Path) -> Option<PathBuf> {
+    let file_name = pattern.file_name()?.to_str()?;
+    let pattern_spec = parse_printf_pattern(file_name)?;
+    let directory = pattern
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    // Deterministic key: (frame number, digit length). Two files with the same prefix/suffix,
+    // numeric value and digit length necessarily have identical names, so no further tie-break
+    // field is needed and directory iteration order cannot affect the result.
+    let mut best: Option<(u64, usize, PathBuf)> = None;
+    for entry in std::fs::read_dir(directory).ok()?.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(candidate_key) = pattern_spec.frame_key(name) else {
+            continue;
+        };
+        let is_better = best
+            .as_ref()
+            .is_none_or(|(best_number, best_len, _)| candidate_key < (*best_number, *best_len));
+        if !is_better {
+            continue;
+        }
+        // Only stat entries that would actually replace the current best candidate.
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        best = Some((candidate_key.0, candidate_key.1, path));
+    }
+    best.map(|(_, _, path)| path)
+}
+
 /// Parses the file-name portion of a printf-style frame pattern such as `frame_%04d.png`.
 ///
-/// Mirrors `kerframe-core::persistence::parse_sequence_pattern` exactly: `%d`, `%Nd` and `%0Nd`
+/// Accepts `%d`, `%Nd` and `%0Nd`
 /// with `1 <= N <= 12`; `%%` decodes to a literal `%` in prefix/suffix; a lone `%` that is not a
 /// conversion is tolerated before the real conversion; invalid widths such as `%0d`, `%00d`,
 /// `%004d`, `%13d`, `%013d` or `%100d` are rejected. A second conversion in the suffix is
@@ -336,21 +390,8 @@ pub fn sequence_frame_paths(path: &Path) -> Vec<PathBuf> {
             if !candidate.is_file() {
                 return None;
             }
-            let name = candidate.file_name()?.to_str()?.to_owned();
-            let middle = name
-                .strip_prefix(&pattern.prefix)?
-                .strip_suffix(&pattern.suffix)?;
-            if middle.is_empty() || middle.len() > 12 || !middle.bytes().all(|b| b.is_ascii_digit())
-            {
-                return None;
-            }
-            if middle.len() < pattern.width
-                || (middle.len() > pattern.width && middle.starts_with('0'))
-            {
-                return None;
-            }
-            let number = middle.parse::<u64>().ok()?;
-            Some((number, middle.len(), candidate))
+            let (number, len) = pattern.frame_key(candidate.file_name()?.to_str()?)?;
+            Some((number, len, candidate))
         })
         .collect();
     numbered.sort_by(|left, right| {

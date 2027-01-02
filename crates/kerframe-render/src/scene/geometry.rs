@@ -275,19 +275,7 @@ pub fn is_supported_input_format(format: &PixelFormat) -> bool {
     )
 }
 
-/// Normalizes `rotation_deg` modulo 360 into counter-clockwise quarter turns (`0..=3`).
-///
-/// FFmpeg display-matrix metadata stores positive rotation as counter-clockwise rotation of the
-/// coded image for upright display. Arbitrary angles snap to the nearest quarter turn.
-pub(super) fn rotation_quarters(rotation_deg: i32) -> u32 {
-    let degrees = rotation_deg.rem_euclid(360);
-    match degrees {
-        45..=134 => 1,
-        135..=224 => 2,
-        225..=315 => 3,
-        _ => 0,
-    }
-}
+pub(super) use kerframe_core::geometry::rotation_quarters;
 
 pub(super) fn displayed_dimensions(width: u32, height: u32, quarters: u32) -> (u32, u32) {
     if quarters.is_multiple_of(2) {

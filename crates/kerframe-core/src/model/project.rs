@@ -112,6 +112,27 @@ pub(crate) fn normalize_link_groups(project: &mut Project) {
 }
 
 impl Project {
+    /// Whether the main timeline contains no clips.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.timeline
+            .tracks
+            .iter()
+            .all(|track| track.clips.is_empty())
+    }
+
+    /// End of the last clip on the main timeline, excluding work area padding.
+    #[must_use]
+    pub fn timeline_duration_us(&self) -> TimeUs {
+        self.timeline
+            .tracks
+            .iter()
+            .flat_map(|track| track.clips.iter())
+            .map(|clip| clip.timeline_end())
+            .max()
+            .unwrap_or(0)
+    }
+
     pub fn new(canvas: CanvasSettings) -> Self {
         Self {
             schema_version: SCHEMA_VERSION,

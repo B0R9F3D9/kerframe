@@ -157,7 +157,7 @@ fn apply_property_to_clip(clip: &mut Clip, change: &PropertyChange) -> Result<()
     apply_visual_property(clip, change)
 }
 
-fn effect_mut<'a>(
+pub(super) fn effect_mut<'a>(
     clip: &'a mut Clip,
     effect_id: &crate::ids::EffectId,
 ) -> Result<&'a mut crate::effects::Effect, CoreError> {

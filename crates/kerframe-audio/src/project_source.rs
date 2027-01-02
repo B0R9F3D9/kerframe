@@ -34,14 +34,7 @@ pub struct ProjectPcmSource<P> {
 }
 
 fn project_end(project: &Project, rate: u32) -> i64 {
-    let end_us = project
-        .timeline
-        .tracks
-        .iter()
-        .flat_map(|track| track.clips.iter())
-        .map(|clip| clip.timeline_end())
-        .max()
-        .unwrap_or(0);
+    let end_us = project.timeline_duration_us();
     us_to_sample(end_us, rate)
 }
 

@@ -91,13 +91,7 @@ fn same_hsva(left: Hsva, right: Hsva) -> bool {
         && (left.a - right.a).abs() <= 1e-4
 }
 
-fn clamp_unit(value: f32) -> f32 {
-    if value.is_finite() {
-        value.clamp(0.0, 1.0)
-    } else {
-        0.0
-    }
-}
+use kerframe_design::widgets::color_picker::clamp_unit;
 
 fn sanitize_hsva(hsva: Hsva, show_alpha: bool) -> Hsva {
     Hsva {

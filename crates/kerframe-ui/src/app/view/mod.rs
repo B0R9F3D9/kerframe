@@ -26,7 +26,7 @@ use crate::app::TimelineKey;
 use crate::app::TopMenu;
 use crate::app::editor_layout_metrics;
 use crate::app::importing;
-use crate::app::project_is_empty;
+
 use crate::app::scale_label;
 use crate::modals::settings::SettingsMessage;
 use crate::panes::browser as browser_pane;
@@ -210,7 +210,7 @@ impl App {
             .to_iced();
         let preview_for_frame = self.preview.clone();
         let source = self.browser.active_source();
-        let empty_project = source.is_none() && project_is_empty(self.snapshot.project());
+        let empty_project = source.is_none() && self.snapshot.project().is_empty();
         let preview_failure = self.preview_failure();
         let controller = Arc::clone(&self.preview_controller);
         let canvas_settings = source.map_or(&self.snapshot.project().canvas, |src| {

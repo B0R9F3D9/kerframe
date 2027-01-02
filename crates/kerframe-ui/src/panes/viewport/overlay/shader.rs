@@ -22,16 +22,7 @@ pub fn allocate_overlay_id() -> u64 {
     NEXT_OVERLAY_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Exact sRGB EOTF channel conversion (token colors are display-referred sRGB).
-#[must_use]
-pub fn srgb_to_linear(channel: f32) -> f32 {
-    let c = channel.clamp(0.0, 1.0);
-    if c <= 0.04045 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
-}
+pub use kerframe_render::color::srgb_to_linear;
 
 #[must_use]
 pub fn srgb_to_linear_rgb(rgb: [f32; 3]) -> [f32; 3] {
