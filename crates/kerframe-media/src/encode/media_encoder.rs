@@ -6,6 +6,7 @@
     reason = "FFmpeg native encoder frame setup/copies are isolated in kerframe-media"
 )]
 
+use crate::ffmpeg_util::export_pixel_format;
 use crate::probe::native_codec::vaapi_nodes;
 use std::collections::BTreeMap;
 use std::ffi::CString;
@@ -1228,16 +1229,6 @@ fn prepare_packet(packet: &mut AVPacket, stream: StreamRef, video: bool) {
     packet.rescale_ts(stream.encode_time_base, stream.mux_time_base);
 }
 
-fn pixel_format(format: ExportPixelFormat) -> ffi::AVPixelFormat {
-    match format {
-        ExportPixelFormat::Nv12 => ffi::AV_PIX_FMT_NV12,
-        ExportPixelFormat::P010le => ffi::AV_PIX_FMT_P010LE,
-        ExportPixelFormat::Yuv420p => ffi::AV_PIX_FMT_YUV420P,
-        ExportPixelFormat::Yuv420p10le => ffi::AV_PIX_FMT_YUV420P10LE,
-        ExportPixelFormat::Yuv422p10le => ffi::AV_PIX_FMT_YUV422P10LE,
-    }
-}
-
 fn configure_rgba_conversion(scaler: &mut SwsContext) -> Result<(), MediaError> {
     // SAFETY: libswscale owns the static BT.709 coefficient table.
     let matrix = unsafe { ffi::sws_getCoefficients(ffi::SWS_CS_ITU709 as i32) };
@@ -1274,7 +1265,7 @@ fn spec_frame_format(spec: &VideoEncodeSpec) -> ffi::AVPixelFormat {
         return match spec.encoder.as_str() {
             "prores_ks" => ffi::AV_PIX_FMT_YUV422P10LE,
             "dnxhd" => ffi::AV_PIX_FMT_YUV422P,
-            _ => pixel_format(spec.pixel_format),
+            _ => export_pixel_format(spec.pixel_format),
         };
     }
     let id = spec.encoder.to_ascii_lowercase();

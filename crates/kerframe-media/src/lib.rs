@@ -40,6 +40,7 @@ pub mod audio;
 mod cache_service;
 mod contract;
 mod encode;
+mod ffmpeg_util;
 mod index;
 pub mod packet_ring;
 mod paths;

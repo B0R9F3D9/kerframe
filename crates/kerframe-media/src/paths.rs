@@ -45,6 +45,14 @@ pub fn is_image_path(path: &Path) -> bool {
 }
 
 /// Returns true when the asset is not marked [`AssetStatus::MissingMedia`].
+pub(crate) fn resolve_asset_or_offline(
+    asset: &Asset,
+    project_dir: Option<&Path>,
+) -> Result<PathBuf, MediaError> {
+    resolve_asset_file_in(asset, project_dir)
+        .ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))
+}
+
 pub(crate) fn ensure_online(asset: &Asset) -> Result<(), MediaError> {
     if asset.status == AssetStatus::MissingMedia {
         return Err(MediaError::AssetOffline(asset.id.clone()));
@@ -231,7 +239,7 @@ fn unescape_percent_literals(text: &str) -> String {
     result
 }
 
-fn parent_dir(path: &Path) -> &Path {
+pub(crate) fn parent_dir(path: &Path) -> &Path {
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),

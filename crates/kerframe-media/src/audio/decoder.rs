@@ -32,6 +32,8 @@
     reason = "audio packet/frame decoding and swresample FFI are isolated in kerframe-media"
 )]
 
+use crate::ffmpeg_util::frame_raw_pts;
+use crate::ffmpeg_util::sane_time_base;
 use crate::util::normalized_pts_us;
 use crate::util::stream_ts_to_us;
 use std::collections::VecDeque;
@@ -52,7 +54,7 @@ use crate::contract::{DecodeStats, MediaError};
 use crate::packet_ring::{
     PACKET_RING_WINDOW_US, PacketRingCursor, SharedPacketRing, SharedPacketRingCache,
 };
-use crate::paths::{ensure_online, open_media_input, resolve_asset_file_in};
+use crate::paths::{ensure_online, open_media_input, resolve_asset_or_offline};
 use crate::util::{base_stream_ts, container_base_us, seek_target_ts, stream_start_us};
 
 pub use kerframe_core::frames::AudioChunk;
@@ -307,8 +309,7 @@ struct MixerReader {
 
 fn audio_source_path(asset: &Asset, project_dir: Option<&Path>) -> Result<PathBuf, MediaError> {
     ensure_online(asset)?;
-    resolve_asset_file_in(asset, project_dir)
-        .ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))
+    resolve_asset_or_offline(asset, project_dir)
 }
 
 #[derive(Clone, Copy)]
@@ -1739,14 +1740,6 @@ fn allocate_audio_buffer(sample_count: usize) -> Result<Vec<f32>, MediaError> {
     Ok(converted)
 }
 
-fn frame_raw_pts(frame: &AVFrame) -> i64 {
-    if frame.best_effort_timestamp != ffi::AV_NOPTS_VALUE {
-        frame.best_effort_timestamp
-    } else {
-        frame.pts
-    }
-}
-
 fn pts_to_samples(pts: i64, time_base: AVRational, sample_rate: u32, expected: Option<i64>) -> i64 {
     if time_base.num <= 0 || time_base.den <= 0 {
         return 0;
@@ -1765,17 +1758,6 @@ fn pts_to_samples(pts: i64, time_base: AVRational, sample_rate: u32, expected: O
     }
     let samples = round_i128(numerator, denominator);
     samples.clamp(i128::from(i64::MIN / 2), i128::from(i64::MAX / 2)) as i64
-}
-
-fn sane_time_base(time_base: AVRational) -> AVRational {
-    if time_base.num <= 0 || time_base.den <= 0 {
-        AVRational {
-            num: 1,
-            den: 1_000_000,
-        }
-    } else {
-        time_base
-    }
 }
 
 #[cfg(test)]

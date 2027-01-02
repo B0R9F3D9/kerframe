@@ -9,6 +9,8 @@
     reason = "cloning FFmpeg AVPacket headers and packet cache access require verified FFI in kerframe-media"
 )]
 
+use crate::ffmpeg_util::packet_is_keyframe;
+use crate::ffmpeg_util::sane_time_base;
 use std::cmp::Reverse;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -25,7 +27,7 @@ use rustc_hash::FxHashMap;
 
 use crate::contract::MediaError;
 use crate::paths::{
-    SourceFingerprint, fingerprint_file, open_media_input_with_scrub, resolve_asset_file_in,
+    SourceFingerprint, fingerprint_file, open_media_input_with_scrub, resolve_asset_or_offline,
 };
 use crate::util::{
     base_stream_ts, container_base_us, normalized_pts_us, seek_target_ts, stream_start_us,
@@ -888,7 +890,7 @@ impl SharedPacketRing {
             let index = packet.stream_index;
             let packet_timing = state.streams.get(&index).copied().unwrap_or(timing);
             let pts_us = packet_timing.pts_us(&packet);
-            let key = i64::from(packet.flags) & i64::from(ffi::AV_PKT_FLAG_KEY) != 0;
+            let key = packet_is_keyframe(packet.flags);
             let packet_pts = pts_us;
             state
                 .push_packet(&mut prefix, packet, index, pts_us, key)
@@ -972,7 +974,7 @@ impl SharedPacketRing {
                 let index = packet.stream_index;
                 let packet_timing = state.streams.get(&index).copied().unwrap_or(timing);
                 let pts_us = packet_timing.pts_us(&packet);
-                let key = i64::from(packet.flags) & i64::from(ffi::AV_PKT_FLAG_KEY) != 0;
+                let key = packet_is_keyframe(packet.flags);
                 state
                     .push_packet(&mut prefix, packet, index, pts_us, key)
                     .inspect_err(|_| self.publish_cache_span(state))?;
@@ -1123,17 +1125,6 @@ fn clone_packet(packet: &AVPacket) -> Result<AVPacket, MediaError> {
     Ok(unsafe { AVPacket::from_raw(ptr) })
 }
 
-fn sane_time_base(time_base: AVRational) -> AVRational {
-    if time_base.num <= 0 || time_base.den <= 0 {
-        AVRational {
-            num: 1,
-            den: 1_000_000,
-        }
-    } else {
-        time_base
-    }
-}
-
 /// LRU cache of shared `(AssetId, time_cluster)` readers.
 pub struct SharedPacketRingCache {
     byte_cap: usize,
@@ -1265,8 +1256,7 @@ impl SharedPacketRingCache {
         project_dir: Option<&Path>,
         target_us: TimeUs,
     ) -> Result<Arc<SharedPacketRing>, MediaError> {
-        let path = resolve_asset_file_in(asset, project_dir)
-            .ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))?;
+        let path = resolve_asset_or_offline(asset, project_dir)?;
         self.ring_for(&asset.id, &path, target_us)
     }
 

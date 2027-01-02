@@ -1,6 +1,7 @@
 //! Exact presentation-time lookup for one video stream. MP4/MOV sample tables
 //! are preferred; other/fragmented containers use only demuxed packet headers.
 
+use crate::ffmpeg_util::packet_is_keyframe;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -434,7 +435,7 @@ pub(super) fn read_packets(
         };
         let raw = stream_ts_to_us(timestamp, stream.time_base);
         let pts = normalized_pts_us(raw, stream.base);
-        let sync = (i64::from(packet.flags) & i64::from(ffi::AV_PKT_FLAG_KEY)) != 0;
+        let sync = packet_is_keyframe(packet.flags);
         frames.push((pts, sync));
     }
     if missing_pts > 0 && (missing_pts > 16 || missing_pts.saturating_mul(100) > total_packets) {

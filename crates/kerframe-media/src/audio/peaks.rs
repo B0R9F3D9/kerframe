@@ -24,6 +24,7 @@
 //! assert_eq!(peaks.step_ms, 10);
 //! # Ok::<(), kerframe_media::MediaError>(())
 //! ```
+use crate::paths::resolve_asset_or_offline;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::ops::Range;
 use std::panic::AssertUnwindSafe;
@@ -331,8 +332,7 @@ pub fn compute_peaks_in(
 ) -> Result<AudioPeaks, MediaError> {
     ensure_online(asset)?;
     validate_step_ms(step_ms)?;
-    let path = resolve_asset_file_in(asset, project_dir)
-        .ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))?;
+    let path = resolve_asset_or_offline(asset, project_dir)?;
     compute_peaks_from_file(asset, &path, stream_index, step_ms).map(|computed| computed.peaks)
 }
 
@@ -857,8 +857,7 @@ pub fn load_or_compute_peaks_in(
 ) -> Result<AudioPeaks, MediaError> {
     ensure_online(asset)?;
     validate_step_ms(step_ms)?;
-    let source_path = resolve_asset_file_in(asset, project_dir)
-        .ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))?;
+    let source_path = resolve_asset_or_offline(asset, project_dir)?;
     let cache_dir = peaks_cache_dir();
     load_or_compute_peaks_with_cache_dir(
         asset,
@@ -879,8 +878,7 @@ pub fn load_or_compute_peaks_in_cache_dir(
 ) -> Result<AudioPeaks, MediaError> {
     ensure_online(asset)?;
     validate_step_ms(step_ms)?;
-    let source_path = resolve_asset_file_in(asset, project_dir)
-        .ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))?;
+    let source_path = resolve_asset_or_offline(asset, project_dir)?;
     load_or_compute_peaks_with_cache_dir(
         asset,
         &source_path,
@@ -1126,8 +1124,7 @@ fn load_or_compute_peaks_level_with_cache_dir(
 ) -> Result<PeaksLevel, MediaError> {
     ensure_online(asset)?;
     validate_step_ms(step_ms)?;
-    let source_path = resolve_asset_file_in(asset, project_dir)
-        .ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))?;
+    let source_path = resolve_asset_or_offline(asset, project_dir)?;
     let fingerprint =
         fingerprint_file(&source_path).ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))?;
     let fingerprint_id = source_fingerprint_id(&fingerprint);

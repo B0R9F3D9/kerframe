@@ -3,10 +3,14 @@
 /// Forward sequential decode window before falling back to a keyframe seek.
 const FORWARD_DECODE_WINDOW_US: TimeUs = 2_000_000;
 
+use crate::ffmpeg_util::check_cancel;
+use crate::ffmpeg_util::frame_raw_pts;
+use crate::ffmpeg_util::packet_is_keyframe;
+use crate::ffmpeg_util::sane_time_base;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 use kerframe_core::settings::{HardwareSettings, HwDecodePolicy};
 use kerframe_core::{
@@ -92,13 +96,6 @@ pub(super) struct VideoSession {
     pub(super) flush_sent: bool,
     pub(super) eof: bool,
     warned_corrupt_packet: bool,
-}
-
-fn check_cancel(cancel: Option<&AtomicBool>) -> Result<(), MediaError> {
-    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-        return Err(MediaError::Cancelled("video decode cancelled".to_owned()));
-    }
-    Ok(())
 }
 
 fn candidate_is_within_tolerance(
@@ -199,6 +196,15 @@ fn resolve_session_streams(
 }
 
 impl VideoSession {
+    fn uses_direct_demux(&self) -> bool {
+        self.using_owned_demuxer || self.packet_rings.is_none()
+    }
+
+    pub(super) fn stream_index_u32(&self) -> Result<u32, MediaError> {
+        u32::try_from(self.stream_index)
+            .map_err(|_| MediaError::Decode("video stream index is negative".to_owned()))
+    }
+
     pub(super) fn hw_name(&self) -> Option<&'static str> {
         self.hw_name
     }
@@ -397,8 +403,7 @@ impl VideoSession {
         // A loaded shared ring can continue forward via its generation cursor even when the
         // target is past the currently fetched packet window; read_packet extends the window
         // without flushing the decoder. Only require that a ring window is actually attached.
-        let ring_covers =
-            self.using_owned_demuxer || self.packet_rings.is_none() || self.packet_ring.is_some();
+        let ring_covers = self.uses_direct_demux() || self.packet_ring.is_some();
         let can_continue = ring_covers
             && self.cursor_pts_us.is_some_and(|cursor| {
                 self.pts_index.as_ref().map_or_else(
@@ -440,7 +445,7 @@ impl VideoSession {
     }
 
     fn read_packet(&mut self, stats: &mut DecodeStats) -> Result<Option<AVPacket>, MediaError> {
-        if self.using_owned_demuxer || self.packet_rings.is_none() {
+        if self.uses_direct_demux() {
             return self
                 .owned_format()?
                 .read_packet()
@@ -455,8 +460,7 @@ impl VideoSession {
         let Some(ring) = self.packet_ring.clone() else {
             return Ok(None);
         };
-        let stream_index = u32::try_from(self.stream_index)
-            .map_err(|_| MediaError::Decode("video stream index is negative".to_owned()))?;
+        let stream_index = self.stream_index_u32()?;
         for _ in 0..4 {
             let Some(cursor) = self.ring_cursor else {
                 return Ok(None);
@@ -516,8 +520,7 @@ impl VideoSession {
             return Ok(None);
         };
         let ring = rings.ring_for(&self.asset_id, &self.path, target_us)?;
-        let stream_index = u32::try_from(self.stream_index)
-            .map_err(|_| MediaError::Decode("video stream index is negative".to_owned()))?;
+        let stream_index = self.stream_index_u32()?;
         let result = ring.read_session_window(
             stream_index,
             target_us.max(0),
@@ -565,7 +568,7 @@ impl VideoSession {
         keyframe_only: bool,
         stats: &mut DecodeStats,
     ) -> Result<bool, MediaError> {
-        if self.using_owned_demuxer || self.packet_rings.is_none() {
+        if self.uses_direct_demux() {
             return Ok(false);
         }
         match self.load_shared_window(target_us, span_us, keyframe_only, stats) {
@@ -1013,7 +1016,7 @@ impl VideoSession {
                 break;
             };
             if packet.stream_index == self.stream_index {
-                let key = i64::from(packet.flags) & i64::from(ffi::AV_PKT_FLAG_KEY) != 0;
+                let key = packet_is_keyframe(packet.flags);
                 if key {
                     found = Some(packet);
                     break;
@@ -1313,11 +1316,7 @@ fn frame_pts_us(
     fallback_pts_us: &mut i64,
     fps_fallback_us: i64,
 ) -> TimeUs {
-    let raw = if frame.best_effort_timestamp != ffi::AV_NOPTS_VALUE {
-        frame.best_effort_timestamp
-    } else {
-        frame.pts
-    };
+    let raw = frame_raw_pts(frame);
     let duration_us = if frame.duration > 0 {
         stream_ts_to_us(frame.duration, time_base).max(1)
     } else {
@@ -1332,16 +1331,5 @@ fn frame_pts_us(
         let us = *fallback_pts_us;
         *fallback_pts_us = us.saturating_add(duration_us);
         us
-    }
-}
-
-fn sane_time_base(time_base: AVRational) -> AVRational {
-    if time_base.num <= 0 || time_base.den <= 0 {
-        AVRational {
-            num: 1,
-            den: 1_000_000,
-        }
-    } else {
-        time_base
     }
 }

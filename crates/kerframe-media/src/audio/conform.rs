@@ -23,7 +23,7 @@ use crate::audio::peaks::{
 };
 use crate::audio::{PcmFrame, decode_audio_chunk_in};
 use crate::contract::MediaError;
-use crate::paths::{SourceFingerprint, ensure_online, fingerprint_file, resolve_asset_file_in};
+use crate::paths::{SourceFingerprint, ensure_online, fingerprint_file, resolve_asset_or_offline};
 
 const MAGIC: [u8; 4] = *b"KFCF";
 const VERSION: u16 = 1;
@@ -779,8 +779,7 @@ fn make_header(
 
 fn source_path(asset: &Asset, project_dir: Option<&Path>) -> Result<PathBuf, MediaError> {
     ensure_online(asset)?;
-    resolve_asset_file_in(asset, project_dir)
-        .ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))
+    resolve_asset_or_offline(asset, project_dir)
 }
 
 fn fingerprint_key(source: &Path) -> Result<[u8; 32], MediaError> {

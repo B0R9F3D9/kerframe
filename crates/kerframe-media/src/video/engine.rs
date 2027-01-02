@@ -41,7 +41,9 @@ use crate::audio::peaks::load_or_compute_peaks_in;
 use crate::audio::peaks::load_or_compute_peaks_in_cache_dir;
 use crate::audio::peaks::peaks_cache_path_in;
 use crate::audio::peaks::spawn_peaks_generation_in;
+use crate::ffmpeg_util::check_cancel;
 use crate::paths::asset_path_candidates;
+use crate::paths::parent_dir;
 use crate::video::hwaccel::merge_fallback_reason;
 use crate::video::parallelism::available_cpus;
 use std::borrow::Borrow;
@@ -842,9 +844,7 @@ impl MediaEngine {
         mode: VideoDecodeMode,
         cancel: Option<&AtomicBool>,
     ) -> Result<VideoFrame, MediaError> {
-        if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
-            return Err(MediaError::Cancelled("video decode cancelled".to_owned()));
-        }
+        check_cancel(cancel)?;
         let clamped = source_time_us.max(0);
         let target = match resolution.index.as_ref() {
             Some(index) => index.resolve_pts(clamped).unwrap_or(clamped),
@@ -1278,9 +1278,7 @@ impl MediaEngine {
             let clock = self.next_clock();
             let mut stats = self.stats.get();
             let buffer_pool = &self.buffer_pool;
-            if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
-                return Err(MediaError::Cancelled("video decode cancelled".to_owned()));
-            }
+            check_cancel(cancel)?;
             let cpu_permit = matches!(
                 self.sessions.get(&key).map(|entry| entry.session.hw_name()),
                 Some(None)
@@ -1434,8 +1432,7 @@ impl MediaEngine {
             &mut self.hw_devices,
             excluded,
         )?;
-        let stream_index = u32::try_from(session.stream_index)
-            .map_err(|_| MediaError::Decode("video stream index is negative".to_owned()))?;
+        let stream_index = session.stream_index_u32()?;
         let key = VideoSessionKey {
             asset: asset.id.clone(),
             stream_index,
@@ -1668,13 +1665,6 @@ fn is_input_or_cancel_error(error: &MediaError) -> bool {
         }
         MediaError::AssetOffline(_) | MediaError::Io(_) | MediaError::InvalidData(_) => true,
         _ => false,
-    }
-}
-
-fn parent_dir(path: &Path) -> &Path {
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
     }
 }
 

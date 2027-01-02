@@ -16,6 +16,8 @@
     reason = "AVFrame plane access, pixel-format descriptors and swscale colorspace configuration require FFmpeg FFI isolated in kerframe-media"
 )]
 
+use crate::ffmpeg_util::corrupt_frame;
+use crate::ffmpeg_util::is_hwaccel_descriptor;
 use crate::util::within_frame_budget;
 use kerframe_core::{
     ColorMatrix, ColorMetadata, ColorPrimaries, ColorRange, PixelFormat, TimeUs, TransferFunction,
@@ -42,7 +44,7 @@ pub(crate) fn video_frame_from_av_frame(
             "decoded dimensions exceed the frame budget".to_owned(),
         ));
     }
-    if frame.flags & (ffi::AV_FRAME_FLAG_CORRUPT as i32) != 0 || frame.decode_error_flags != 0 {
+    if corrupt_frame(frame) {
         tracing::warn!(
             pts_us,
             corrupt = frame.flags & (ffi::AV_FRAME_FLAG_CORRUPT as i32) != 0,
@@ -91,8 +93,7 @@ fn software_or_none(is_hardware: bool, source: &AVFrame) -> Option<&AVFrame> {
 }
 
 fn frame_is_hardware(frame: &AVFrame) -> bool {
-    pixfmt_descriptor(frame.format)
-        .is_some_and(|descriptor| descriptor.flags & u64::from(ffi::AV_PIX_FMT_FLAG_HWACCEL) != 0)
+    pixfmt_descriptor(frame.format).is_some_and(is_hwaccel_descriptor)
 }
 
 fn pixfmt_descriptor(format: ffi::AVPixelFormat) -> Option<&'static ffi::AVPixFmtDescriptor> {
@@ -222,7 +223,7 @@ fn is_yuv_source_format(format: ffi::AVPixelFormat) -> bool {
         return false;
     };
     if descriptor.flags & u64::from(ffi::AV_PIX_FMT_FLAG_RGB) != 0
-        || descriptor.flags & u64::from(ffi::AV_PIX_FMT_FLAG_HWACCEL) != 0
+        || is_hwaccel_descriptor(descriptor)
     {
         return false;
     }

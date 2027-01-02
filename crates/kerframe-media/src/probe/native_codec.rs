@@ -5,6 +5,7 @@
     reason = "FFmpeg codec and video frame setup are isolated in kerframe-media"
 )]
 
+use crate::ffmpeg_util::export_pixel_format;
 use std::ffi::{CStr, CString};
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -156,16 +157,6 @@ fn base_encoder_options(id: &str) -> Option<AVDictionary> {
         ),
         _ if id.ends_with("_videotoolbox") => Some(AVDictionary::new(c"allow_sw", c"0", 0)),
         _ => None,
-    }
-}
-
-fn export_pixel_format(format: ExportPixelFormat) -> ffi::AVPixelFormat {
-    match format {
-        ExportPixelFormat::Nv12 => ffi::AV_PIX_FMT_NV12,
-        ExportPixelFormat::P010le => ffi::AV_PIX_FMT_P010LE,
-        ExportPixelFormat::Yuv420p => ffi::AV_PIX_FMT_YUV420P,
-        ExportPixelFormat::Yuv420p10le => ffi::AV_PIX_FMT_YUV420P10LE,
-        ExportPixelFormat::Yuv422p10le => ffi::AV_PIX_FMT_YUV422P10LE,
     }
 }
 

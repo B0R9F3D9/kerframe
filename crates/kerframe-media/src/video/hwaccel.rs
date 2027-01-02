@@ -18,6 +18,7 @@
     reason = "hardware decoder negotiation requires FFmpeg get_format/device FFI isolated in kerframe-media"
 )]
 
+use crate::ffmpeg_util::is_hwaccel_descriptor;
 use crate::util::within_frame_budget;
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -733,7 +734,7 @@ fn is_hwaccel_format(format: ffi::AVPixelFormat) -> bool {
     }
     // SAFETY: `descriptor` is non-null and points to a valid static descriptor.
     let descriptor = unsafe { &*descriptor };
-    descriptor.flags & u64::from(ffi::AV_PIX_FMT_FLAG_HWACCEL) != 0
+    is_hwaccel_descriptor(descriptor)
 }
 
 #[cfg(all(
