@@ -46,7 +46,7 @@ def check_gate():
     )
     gate = workflow["jobs"]["ci-gate"]["steps"][0]["run"]
     static = {"static-checks"}
-    workspace = static | {"workspace", "msrv"}
+    workspace = static | {"workspace", "windows-clippy", "msrv"}
     full = workspace | {"dist"}
 
     for event, draft, code, package, required in [

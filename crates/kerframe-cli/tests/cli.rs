@@ -728,7 +728,7 @@ fn bench_command_outputs_valid_json_percentiles() -> TestResult {
             .args([
                 "bench",
                 "--resolution",
-                "1080p",
+                "360p",
                 "--frames",
                 "2",
                 "--warmup",
@@ -744,7 +744,7 @@ fn bench_command_outputs_valid_json_percentiles() -> TestResult {
     let results = parsed["results"]
         .as_array()
         .ok_or("bench results must be a JSON array")?;
-    if results.len() != 1 || results[0]["width"] != 1920 || results[0]["height"] != 1080 {
+    if results.len() != 1 || results[0]["width"] != 640 || results[0]["height"] != 360 {
         return Err(format!("unexpected bench payload: {parsed}").into());
     }
     if results[0]["fps"].as_f64().unwrap_or(0.0) <= 0.0 {

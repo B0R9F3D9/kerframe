@@ -128,6 +128,33 @@ jobs:
           cargo deny --locked check
           cargo machete
 
+  windows-clippy:
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && !github.event.pull_request.draft
+    name: Clippy (Windows)
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_OPT_LEVEL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Normalize vendor file timestamps
+        shell: bash
+        run: TZ=UTC find vendor -type f -exec touch -t 202601010000 {} +
+      - uses: ./.github/actions/setup-ffmpeg
+      - name: Verify Rust toolchain
+        run: rustc -Vv
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: clippy-ffmpeg-${{ env.FFMPEG_BUILD }}-${{ hashFiles('vendor/**') }}
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
   workspace:
     needs: changes
     if: needs.changes.outputs.code == 'true' && !github.event.pull_request.draft
@@ -165,6 +192,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           key: nodebug-ffmpeg-${{ env.FFMPEG_BUILD }}-${{ hashFiles('vendor/**') }}
       - name: Clippy
+        if: runner.os != 'Windows'
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: Default and minimal feature checks
         if: runner.os == 'Linux'
@@ -306,7 +334,7 @@ jobs:
 
   ci-gate:
     if: always()
-    needs: [changes, static-checks, workspace, msrv, dist]
+    needs: [changes, static-checks, workspace, windows-clippy, msrv, dist]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -322,11 +350,12 @@ jobs:
             (.changes.outputs.package | . == "true" or . == "false") and
             (.["static-checks"].result == (if .changes.outputs.code == "true" then "success" else "skipped" end)) and
             (if .changes.outputs.code == "true" and ($draft | not) then
+               .["windows-clippy"].result == "success" and
                .workspace.result == "success" and
                .msrv.result == "success" and
                (.dist.result == (if $event == "pull_request" and .changes.outputs.package != "true"
                                  then "skipped" else "success" end))
              else
-               all((.workspace, .msrv, .dist); .result == "skipped")
+               all((.workspace, .["windows-clippy"], .msrv, .dist); .result == "skipped")
              end)
           ' <<< "$JOBS"

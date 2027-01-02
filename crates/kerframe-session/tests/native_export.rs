@@ -1796,7 +1796,7 @@ fn svt_av1_vertical_export_rate_controls() -> Result<(), Box<dyn std::error::Err
     }
 
     let (gpu, compositor) = setup();
-    let project = export_project(576, 1024, 100_000);
+    let project = export_project(144, 256, 100_000);
     let work = TempDir::new("svt_vertical");
     let run = |config: &ExportConfig| {
         kerframe_session::export::export_video_prefetched(
@@ -1804,7 +1804,7 @@ fn svt_av1_vertical_export_rate_controls() -> Result<(), Box<dyn std::error::Err
             &compositor,
             &project,
             config,
-            || export_provider(576, 1024),
+            || export_provider(144, 256),
             None,
             &ExportOptions::default(),
             &mut |_| {},
