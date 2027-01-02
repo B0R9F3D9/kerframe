@@ -35,6 +35,15 @@
 //! # Ok::<(), kerframe_media::MediaError>(())
 //! ```
 use super::cache::SharedFrameCache;
+use crate::audio::decode_audio_chunk_in_with_stats;
+use crate::audio::peaks::compute_peaks_in;
+use crate::audio::peaks::load_or_compute_peaks_in;
+use crate::audio::peaks::load_or_compute_peaks_in_cache_dir;
+use crate::audio::peaks::peaks_cache_path_in;
+use crate::audio::peaks::spawn_peaks_generation_in;
+use crate::paths::asset_path_candidates;
+use crate::video::hwaccel::merge_fallback_reason;
+use crate::video::parallelism::available_cpus;
 use std::borrow::Borrow;
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -254,9 +263,7 @@ impl MediaEngine {
             allow_hw: true,
             hardware: HardwareSettings::default(),
             hw_limiter: Arc::new(HwDecodeLimiter::from_settings(&HardwareSettings::default())),
-            cpu_limiter: Arc::new(CpuDecodeLimiter::from_cpus(
-                crate::video::parallelism::available_cpus(),
-            )),
+            cpu_limiter: Arc::new(CpuDecodeLimiter::from_cpus(available_cpus())),
             packet_rings: None,
             project_dir: None,
             peaks_cache_dir: None,
@@ -380,7 +387,7 @@ impl MediaEngine {
         duration_us: TimeUs,
     ) -> Result<crate::audio::AudioChunk, MediaError> {
         let mut stats = self.stats.get();
-        let result = crate::audio::decode_audio_chunk_in_with_stats(
+        let result = decode_audio_chunk_in_with_stats(
             asset,
             self.project_dir.as_deref(),
             stream_index,
@@ -399,12 +406,7 @@ impl MediaEngine {
         stream_index: u32,
         step_ms: u32,
     ) -> Result<kerframe_core::frames::AudioPeaks, MediaError> {
-        crate::audio::peaks::compute_peaks_in(
-            asset,
-            self.project_dir.as_deref(),
-            stream_index,
-            step_ms,
-        )
+        compute_peaks_in(asset, self.project_dir.as_deref(), stream_index, step_ms)
     }
 
     /// Loads or computes waveform peaks using this engine's project and optional cache directory.
@@ -415,25 +417,22 @@ impl MediaEngine {
         step_ms: u32,
     ) -> Result<kerframe_core::frames::AudioPeaks, MediaError> {
         match self.peaks_cache_dir.as_deref() {
-            Some(cache_dir) => crate::audio::peaks::load_or_compute_peaks_in_cache_dir(
+            Some(cache_dir) => load_or_compute_peaks_in_cache_dir(
                 asset,
                 self.project_dir.as_deref(),
                 cache_dir,
                 stream_index,
                 step_ms,
             ),
-            None => crate::audio::peaks::load_or_compute_peaks_in(
-                asset,
-                self.project_dir.as_deref(),
-                stream_index,
-                step_ms,
-            ),
+            None => {
+                load_or_compute_peaks_in(asset, self.project_dir.as_deref(), stream_index, step_ms)
+            }
         }
     }
 
     /// Resolves the `.peaks` cache path for an asset using this engine's project directory.
     pub fn peaks_cache_path(&self, asset: &Asset, stream_index: u32) -> Option<PathBuf> {
-        crate::audio::peaks::peaks_cache_path_in(asset, self.project_dir.as_deref(), stream_index)
+        peaks_cache_path_in(asset, self.project_dir.as_deref(), stream_index)
     }
 
     /// Spawns background peaks generation using this engine's project directory.
@@ -443,12 +442,7 @@ impl MediaEngine {
         stream_index: u32,
         step_ms: u32,
     ) -> crossbeam_channel::Receiver<Result<kerframe_core::frames::AudioPeaks, MediaError>> {
-        crate::audio::peaks::spawn_peaks_generation_in(
-            asset,
-            self.project_dir.clone(),
-            stream_index,
-            step_ms,
-        )
+        spawn_peaks_generation_in(asset, self.project_dir.clone(), stream_index, step_ms)
     }
 
     /// Persists expensive packet-header PTS indexes in the caller's cache dir.
@@ -1045,7 +1039,7 @@ impl MediaEngine {
         asset: &Asset,
         frame_number: i64,
     ) -> Result<SequenceResolution, MediaError> {
-        for candidate in crate::paths::asset_path_candidates(asset, self.project_dir.as_deref()) {
+        for candidate in asset_path_candidates(asset, self.project_dir.as_deref()) {
             let parent = parent_dir(&candidate).to_path_buf();
             if candidate.is_dir() {
                 let key = SequenceKey::Directory(candidate.clone());
@@ -1656,7 +1650,7 @@ fn record_video_decode_success(
     if hw_name.is_none()
         && let Some(candidate) = runtime_failure_reason.or(fallback_reason)
     {
-        stats.decoder_fallback_reason = Some(crate::video::hwaccel::merge_fallback_reason(
+        stats.decoder_fallback_reason = Some(merge_fallback_reason(
             stats.decoder_fallback_reason,
             candidate,
         ));

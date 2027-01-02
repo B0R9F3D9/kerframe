@@ -1,4 +1,8 @@
 use super::*;
+use crate::clamp_layout_values;
+use crate::panes::timeline::RULER_HEIGHT;
+use crate::panes::timeline::TrackLayout;
+use crate::panes::timeline::display_order;
 use iced::advanced::layout;
 use iced::advanced::widget::Tree;
 use kerframe_core::AssetId;
@@ -505,10 +509,8 @@ fn compact_layout_keeps_whole_track_meter_ticks_and_elided_title()
         (1440.0, 1000.0, 1.0),
     ] {
         let metrics = editor_layout_metrics(iced::Size::new(width, height), scale, panel_gap);
-        let min_timeline = (crate::panes::timeline::RULER_HEIGHT
-            + crate::panes::timeline::DEFAULT_TRACK_HEIGHT
-            + 28.0)
-            * scale;
+        let min_timeline =
+            (RULER_HEIGHT + crate::panes::timeline::DEFAULT_TRACK_HEIGHT + 28.0) * scale;
         assert!(
             metrics.timeline_height + 0.01 >= min_timeline,
             "{width}x{height}@{scale}: timeline {} < {min_timeline}",
@@ -669,7 +671,7 @@ fn splitter_commit_uses_the_same_viewport_clamp_as_drag_limits()
     let mut app = test_app_with_project(Project::new(CanvasSettings::default()))?;
     let _ = app.update(Message::WindowResized(iced::Size::new(1280.0, 900.0)));
     let scale = app.tokens.ui_scale.max(0.01);
-    let (_, _, expected_max) = crate::clamp_layout_values(
+    let (_, _, expected_max) = clamp_layout_values(
         1280.0 / scale,
         900.0 / scale,
         app.ui_layout().left_width_px,
@@ -681,7 +683,7 @@ fn splitter_commit_uses_the_same_viewport_clamp_as_drag_limits()
         10_000.0,
     ));
     assert_eq!(app.ui_layout().timeline_height_px, expected_max);
-    let (_, _, after) = crate::clamp_layout_values(
+    let (_, _, after) = clamp_layout_values(
         1280.0 / scale,
         900.0 / scale,
         app.ui_layout().left_width_px,
@@ -722,14 +724,11 @@ fn visual_tracks_follow_strict_z_order_and_new_text_tracks_append_on_top()
         "T1",
     ));
     project.push_track(Track::new(TrackId::from("v2"), TrackKind::Video, "V2"));
-    assert_eq!(
-        crate::panes::timeline::display_order(&project),
-        vec![3, 2, 0, 1]
-    );
+    assert_eq!(display_order(&project), vec![3, 2, 0, 1]);
     let mut app = test_app_with_project(project)?;
     let _ = app.update(Message::AddTrack(TrackKind::OverlayText));
     let snapshot = app.snapshot();
-    let order = crate::panes::timeline::display_order(snapshot.project());
+    let order = display_order(snapshot.project());
     assert_eq!(order.first().copied(), Some(4));
     let tracks = &snapshot.project().timeline.tracks;
     let audio_row = order
@@ -791,7 +790,7 @@ fn track_height_resize_is_session_only_and_clamped() -> Result<(), Box<dyn std::
     assert!(!app.can_undo());
     // Higher visual layers appear above the resized base layer.
     let viewport = app.timeline_viewport(800.0);
-    let geometry = crate::panes::timeline::TrackLayout::new(&viewport, 1.0);
+    let geometry = TrackLayout::new(&viewport, 1.0);
     assert_eq!(geometry.track_height_at(0), 84.0);
     assert_eq!(geometry.track_top(0), geometry.ruler_height + 56.0);
     assert_eq!(geometry.track_index_at_y(geometry.ruler_height + 70.0), 0);
@@ -838,7 +837,7 @@ fn compact_36px_header_fits_and_headers_share_geometry_beyond_32_tracks()
     assert!(app.set_track_height(TrackId::from("track-39"), 36.0));
     assert!(app.set_track_height(TrackId::from("track-0"), 84.0));
     let viewport = app.timeline_viewport(800.0);
-    let geometry = crate::panes::timeline::TrackLayout::new(&viewport, 1.0);
+    let geometry = TrackLayout::new(&viewport, 1.0);
     assert_eq!(geometry.track_height_at(39), 36.0);
     assert_eq!(geometry.track_height_at(0), 84.0);
     let expected_top = 22.0 + 36.0 + 38.0 * 56.0;
@@ -879,7 +878,7 @@ fn compact_36px_header_fits_and_headers_share_geometry_beyond_32_tracks()
             "compact 36px header text {text} clipped: {bounds:?}"
         );
     }
-    let header_last_top = expected_top - crate::panes::timeline::RULER_HEIGHT;
+    let header_last_top = expected_top - RULER_HEIGHT;
     let last_text = probe
         .texts
         .iter()

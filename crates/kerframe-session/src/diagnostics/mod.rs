@@ -1,5 +1,7 @@
 //! Session logging, log rotation, startup banner, lock-free crash recovery and Diagnostic Bundle export.
 
+use crate::settings_io::config_dir;
+use crate::settings_io::load_from;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs::{self, File};
@@ -48,8 +50,8 @@ impl DiagnosticPaths {
     /// falling back to `temp_dir`.
     pub fn system() -> Self {
         Self {
-            settings: crate::settings_io::config_dir().map(|dir| dir.join("settings.json")),
-            layout: crate::settings_io::config_dir().map(|dir| dir.join("ui_layout.json")),
+            settings: config_dir().map(|dir| dir.join("settings.json")),
+            layout: config_dir().map(|dir| dir.join("ui_layout.json")),
             codec_cache: Some(codec_cache_path()),
             ..Self::system_directories()
         }
@@ -651,7 +653,7 @@ fn write_bundle_settings(
     if let Some(mut settings) = paths
         .settings
         .as_deref()
-        .and_then(|path| crate::settings_io::load_from(path).ok())
+        .and_then(|path| load_from(path).ok())
     {
         settings.recent_projects.clear();
         settings.hardware.l3_cache_dir = None;

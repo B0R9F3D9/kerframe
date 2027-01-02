@@ -6,6 +6,9 @@ use super::{
     ThemeTokens, TrackId, TrackKind, button, button_ghost, canvas, container, fonts, mouse,
     panel_container, row, space, style, text, text_input,
 };
+use crate::app::controls::scrolled_right_click_area;
+use crate::panes::timeline::TrackLayout;
+use crate::panes::timeline::display_order;
 use iced::widget::column;
 use kerframe_design::icons::Icon;
 use kerframe_design::widgets::controls::add_button;
@@ -614,7 +617,7 @@ impl App {
         let viewport = self
             .with_track_heights(&self.timeline_view.viewport(1.0))
             .without_ruler();
-        let layout = crate::panes::timeline::TrackLayout::new(&viewport, self.tokens.ui_scale);
+        let layout = TrackLayout::new(&viewport, self.tokens.ui_scale);
         let s = layout.scale;
         let mut rows = column![];
         let palette = [
@@ -628,7 +631,7 @@ impl App {
             (C::Gray, self.tokens.nle.track_color(PaletteColor::Gray)),
         ];
         let project = self.snapshot.project();
-        for track_index in crate::panes::timeline::display_order(project) {
+        for track_index in display_order(project) {
             rows = rows.push(self.track_header_row(track_index, &layout, &palette, s));
         }
         container(rows)
@@ -645,7 +648,7 @@ impl App {
     fn track_header_row<'a>(
         &'a self,
         track_index: usize,
-        layout: &crate::panes::timeline::TrackLayout,
+        layout: &TrackLayout,
         palette: &[(C, HexColor); 8],
         s: f32,
     ) -> Element<'a, Message> {
@@ -734,11 +737,9 @@ impl App {
         .width(Fill)
         .height(Length::Fixed(row_height));
         let menu_id = t.id.clone();
-        crate::app::controls::scrolled_right_click_area(
-            layout.track_top(track_index),
-            row_content,
-            move |point| Message::Menu(point, None, Some(menu_id.clone()), 0),
-        )
+        scrolled_right_click_area(layout.track_top(track_index), row_content, move |point| {
+            Message::Menu(point, None, Some(menu_id.clone()), 0)
+        })
     }
 
     fn track_height_handle<'a>(

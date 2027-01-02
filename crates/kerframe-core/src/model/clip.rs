@@ -1,5 +1,6 @@
 //! Clip content, time remapping, text and audio parameters.
 
+use crate::animation::trim_audio_volume_end;
 use serde::{Deserialize, Serialize};
 
 use crate::animation::Animated;
@@ -239,7 +240,7 @@ impl AudioParams {
     #[must_use]
     pub fn trimmed_end(&self, new_duration_us: TimeUs) -> Self {
         Self {
-            volume: crate::animation::trim_audio_volume_end(&self.volume, new_duration_us),
+            volume: trim_audio_volume_end(&self.volume, new_duration_us),
             ..self.clone()
         }
     }

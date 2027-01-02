@@ -1,3 +1,5 @@
+use super::format_f32;
+use super::format_field;
 use super::{SettingsField as F, SettingsMessage as M, SettingsModalState as State};
 use iced::{
     Alignment, Element, Fill,
@@ -199,13 +201,13 @@ pub(crate) fn numeric_stepper<'a>(
                 if f == F::UiScale {
                     rounded.to_string()
                 } else {
-                    super::format_f32(rounded)
+                    format_f32(rounded)
                 }
             }
             _ => {
                 let memory = matches!(f, F::L1VramLimit | F::L2RamLimit);
                 let (min, delta) = if memory { (128, 128) } else { (0, 512) };
-                let v = super::format_field(&a.draft, f)?.parse::<u64>().ok()?;
+                let v = format_field(&a.draft, f)?.parse::<u64>().ok()?;
                 let result = if up {
                     v.saturating_add(delta)
                 } else {

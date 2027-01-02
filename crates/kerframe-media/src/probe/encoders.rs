@@ -1,5 +1,6 @@
 //! Native one-frame encoder probes, isolated per candidate by the app process.
 
+use crate::util::summarize_stderr;
 use std::ffi::{CStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -696,7 +697,7 @@ fn unavailable(candidate: Candidate, reason: &str, measured_ms: Option<f32>) -> 
         codec: candidate.codec.to_owned(),
         kind: candidate.kind,
         available: false,
-        reason: Some(crate::util::summarize_stderr(reason, "encoder unavailable")),
+        reason: Some(summarize_stderr(reason, "encoder unavailable")),
         measured_ms,
         capabilities: candidate.capabilities(),
     }
@@ -784,6 +785,8 @@ pub fn ffmpeg_runtime_info() -> FfmpegRuntimeInfo {
 
 #[cfg(test)]
 mod tests {
+    use super::probe_encoders_with_timeout;
+    use crate::probe::encoders::detect_encoder_candidate;
     use std::collections::BTreeSet;
     use std::path::Path;
     use std::time::Duration;
@@ -917,7 +920,7 @@ mod tests {
             );
         }
         for (id, expected_profile) in [("h264_nvenc", "main"), ("hevc_nvenc", "main10")] {
-            if let Some(info) = crate::probe::encoders::detect_encoder_candidate(id)
+            if let Some(info) = detect_encoder_candidate(id)
                 && info.available
             {
                 assert!(
@@ -1015,7 +1018,7 @@ mod tests {
         );
         std::fs::write(&worker, script)?;
         std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700))?;
-        let results = super::probe_encoders_with_timeout(&worker, Duration::from_secs(3));
+        let results = probe_encoders_with_timeout(&worker, Duration::from_secs(3));
         assert_eq!(results.len(), CANDIDATES.len());
         assert!(!marker.exists(), "NVENC probes overlapped");
         Ok(())

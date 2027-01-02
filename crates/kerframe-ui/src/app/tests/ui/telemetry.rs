@@ -1,5 +1,7 @@
 use crate::app::App;
 use crate::app::view::telemetry as drawer;
+use crate::commands::Action;
+use crate::modals::export::ExportBridge;
 use crate::panes::telemetry::*;
 use crate::protocol::Message;
 use crate::protocol::jobs::{BackgroundJobsState, JobKind, JobStatus};
@@ -53,7 +55,7 @@ fn idle_and_exclusive_panels() {
     let _ = a.update(Message::ToggleJobs);
 
     assert_eq!(a.hud.panel, Some(Panel::Jobs));
-    let _ = a.update(Message::Action(crate::commands::Action::Close));
+    let _ = a.update(Message::Action(Action::Close));
 
     assert!(a.hud.panel.is_none());
 
@@ -112,7 +114,7 @@ fn export_status_syncs_job_cancel_uses_bridge_and_action_opens_modal()
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(8);
     let (_status_tx, status_rx) = tokio::sync::mpsc::unbounded_channel();
     let snapshot = Arc::new(ArcSwapOption::empty());
-    let bridge = crate::modals::export::ExportBridge::new(cmd_tx, status_rx, snapshot);
+    let bridge = ExportBridge::new(cmd_tx, status_rx, snapshot);
     let mut app = App::from_settings(Settings::default(), ThemeRegistry::builtin());
     app.attach_export_bridge_for_test(bridge);
     let status = ExportStatus {
@@ -132,7 +134,7 @@ fn export_status_syncs_job_cancel_uses_bridge_and_action_opens_modal()
     assert!(
         matches!(cmd_rx.try_recv(), Ok(kerframe_session::export::ExportRequest::Command { command, .. }) if matches!(*command, ExportCommand::CancelExport))
     );
-    let _ = app.update(Message::Action(crate::commands::Action::Export));
+    let _ = app.update(Message::Action(Action::Export));
     assert!(app.export_modal.is_some());
     Ok(())
 }

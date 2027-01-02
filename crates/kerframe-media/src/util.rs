@@ -1,6 +1,7 @@
 //! Small internal helpers for isolated native codec/import probes: compact stderr
 //! summaries for diagnostics and a bounded-timeout child-process runner with concurrent, capped
 //! pipe draining and clean kill/reap on timeout.
+use crate::INTERNAL_WORKER_JSON_PREFIX;
 use std::ffi::OsStr;
 use std::io::Read;
 use std::path::Path;
@@ -412,7 +413,7 @@ pub(crate) fn parse_isolated_json<T: serde::de::DeserializeOwned>(
     if let Ok(value) = serde_json::from_slice::<T>(trimmed) {
         return Ok(value);
     }
-    let prefix = crate::INTERNAL_WORKER_JSON_PREFIX.as_bytes();
+    let prefix = INTERNAL_WORKER_JSON_PREFIX.as_bytes();
     let mut marker_error = None;
     for line in trimmed.split(|&byte| byte == b'\n').rev() {
         let line = line.trim_ascii();

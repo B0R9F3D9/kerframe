@@ -734,6 +734,8 @@ fn fingerprint_from_metadata(path: &Path, metadata: &std::fs::Metadata) -> Sourc
 
 #[cfg(test)]
 mod tests {
+    use super::asset_path_candidates;
+    use super::concrete_sequence_frames;
     use super::{
         PrintfPattern, SEEK_SET, media_file_url_string, natural_cmp_names, parse_printf_pattern,
         seek_media_file, sequence_frame_paths, split_trailing_number,
@@ -901,7 +903,7 @@ mod tests {
 
     #[test]
     fn unicode_filenames_do_not_panic_in_sequence_helpers() {
-        assert!(super::concrete_sequence_frames(Path::new("фото.png")).is_empty());
+        assert!(concrete_sequence_frames(Path::new("фото.png")).is_empty());
         assert_eq!(
             split_trailing_number(Path::new("кадр1.png")),
             Some(("кадр", "1", ".png"))
@@ -1018,10 +1020,10 @@ mod tests {
         );
 
         assert_eq!(
-            super::asset_path_candidates(&asset, Some(Path::new("/project"))),
+            asset_path_candidates(&asset, Some(Path::new("/project"))),
             vec![PathBuf::from("/project/clip.mp4"), fallback.clone()]
         );
-        assert_eq!(super::asset_path_candidates(&asset, None), vec![fallback]);
+        assert_eq!(asset_path_candidates(&asset, None), vec![fallback]);
         Ok(())
     }
 }

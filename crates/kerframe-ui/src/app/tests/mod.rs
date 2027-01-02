@@ -2,6 +2,7 @@
 
 pub(crate) use super::*;
 pub(crate) use crate::boot::gpu_runtime::DeviceLostInfo;
+use crate::test_support::pause;
 use iced::time::Instant;
 use kerframe_session::PreviewRenderer;
 
@@ -420,7 +421,7 @@ fn wait_logged_request(
         if Instant::now() >= deadline {
             return Err("preview worker did not receive the expected request".into());
         }
-        crate::test_support::pause(Duration::from_millis(1));
+        pause(Duration::from_millis(1));
     }
 }
 
@@ -434,7 +435,7 @@ fn wait_rendered_at_least(
         if Instant::now() >= deadline {
             return Err("preview worker did not render the expected frame".into());
         }
-        crate::test_support::pause(Duration::from_millis(1));
+        pause(Duration::from_millis(1));
     }
     Ok(())
 }

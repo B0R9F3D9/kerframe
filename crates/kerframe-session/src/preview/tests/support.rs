@@ -1,3 +1,4 @@
+use crate::test_support::deadline;
 pub(crate) use std::collections::VecDeque;
 pub(crate) use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 pub(crate) use std::sync::{Arc, Condvar, Mutex};
@@ -255,7 +256,7 @@ impl GateClock {
     }
 
     pub(super) fn wait_entered(&self, call: usize, timeout: Duration) -> bool {
-        let budget = crate::test_support::deadline(timeout);
+        let budget = deadline(timeout);
         let mut state = self
             .state
             .lock()

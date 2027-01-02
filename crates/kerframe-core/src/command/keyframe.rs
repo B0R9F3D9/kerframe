@@ -202,6 +202,7 @@ fn animated_color_mut<'a>(
 
 #[cfg(test)]
 mod tests {
+    use crate::model::TextClipData;
     use std::sync::Arc;
 
     use super::*;
@@ -217,7 +218,7 @@ mod tests {
         let mut project = Project::new(CanvasSettings::default());
         let mut clip = Clip::new_text(
             ClipId::from("c1"),
-            crate::model::TextClipData::plain("title"),
+            TextClipData::plain("title"),
             0,
             1_000_000,
         );

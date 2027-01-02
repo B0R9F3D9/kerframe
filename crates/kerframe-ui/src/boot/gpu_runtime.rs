@@ -341,29 +341,26 @@ fn editor_backends() -> wgpu::Backends {
 
 #[cfg(test)]
 mod tests {
+    use super::display_interval;
+    use super::editor_backends;
+    use crate::test_support::gpu_test_guard;
     #[test]
     fn display_interval_preserves_fractional_refresh_and_defaults_to_sixty_hz() {
+        assert_eq!(display_interval(None), Duration::from_nanos(16_666_667));
+        assert_eq!(display_interval(Some(0)), display_interval(None));
         assert_eq!(
-            super::display_interval(None),
-            Duration::from_nanos(16_666_667)
-        );
-        assert_eq!(
-            super::display_interval(Some(0)),
-            super::display_interval(None)
-        );
-        assert_eq!(
-            super::display_interval(Some(59_940)),
+            display_interval(Some(59_940)),
             Duration::from_nanos(16_683_351)
         );
         assert_eq!(
-            super::display_interval(Some(360_000)),
+            display_interval(Some(360_000)),
             Duration::from_nanos(2_777_778)
         );
     }
 
     #[test]
     fn editor_uses_native_backend_only() {
-        let backends = super::editor_backends();
+        let backends = editor_backends();
         #[cfg(target_os = "linux")]
         assert_eq!(backends, wgpu::Backends::VULKAN);
         #[cfg(target_os = "windows")]
@@ -472,7 +469,7 @@ mod tests {
     fn install_gpu_hooks_calls_factory_and_post_present_then_clears_guard()
     -> Result<(), Box<dyn std::error::Error>> {
         let backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY);
-        let _gpu_guard = crate::test_support::gpu_test_guard();
+        let _gpu_guard = gpu_test_guard();
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends,
             #[cfg(windows)]

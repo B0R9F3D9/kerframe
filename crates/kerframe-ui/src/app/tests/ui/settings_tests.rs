@@ -1,5 +1,6 @@
 //! Task 3.10a end-to-end Settings coverage.
 
+use crate::app::tests::TextProbe;
 use SettingsMessage as M;
 use kerframe_design::icons::Icon;
 use kerframe_session::control::{McpBridgeStatus, UiEvent};
@@ -692,7 +693,7 @@ fn settings_modal_layout_contract_and_eleven_tabs() -> Result<(), Box<dyn std::e
         &renderer,
         &iced::advanced::layout::Limits::new(Size::ZERO, Size::new(1280.0, 800.0)),
     );
-    let mut probe = crate::app::tests::TextProbe::default();
+    let mut probe = TextProbe::default();
     element.as_widget_mut().operate(
         &mut tree,
         iced::advanced::layout::Layout::new(&node),

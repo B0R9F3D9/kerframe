@@ -1,5 +1,11 @@
 //! Media Pool bins UI, virtualized asset list, cached usage counts and batch Relink.
 
+use super::list::asset_icon;
+use super::list::asset_path;
+use super::list::draw_text_line;
+use super::list::file_size;
+use super::list::grid_border;
+use super::list::thumbnail_box;
 use kerframe_design::icons::Icon;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -115,7 +121,7 @@ impl MediaListModel<'_> {
                 self.tokens.ui.text_secondary.to_iced(),
             );
         }
-        super::list::draw_text_line(
+        draw_text_line(
             frame,
             name,
             Point::new(18. * s + indent, row_top + 5. * s),
@@ -160,7 +166,7 @@ impl MediaListModel<'_> {
             );
         }
         if cell.selected && cell.grid {
-            super::list::grid_border(
+            grid_border(
                 frame,
                 Rectangle {
                     x: cell.x,
@@ -189,7 +195,7 @@ impl MediaListModel<'_> {
         let Some(box_rect) = self.asset_box(cell.row, cell.col, cell.row_width) else {
             return;
         };
-        super::list::thumbnail_box(frame, box_rect, cell.y, self.tokens);
+        thumbnail_box(frame, box_rect, cell.y, self.tokens);
         let show_icon = if asset.kind.is_visual() {
             !self
                 .cell_ref(cell.row, cell.col)
@@ -206,7 +212,7 @@ impl MediaListModel<'_> {
             16.0 * s
         };
         let scale = icon_size / 16.0;
-        super::list::asset_icon(
+        asset_icon(
             frame,
             asset.kind,
             Point::new(
@@ -261,7 +267,7 @@ impl MediaListModel<'_> {
         let s = self.tokens.ui_scale;
         let label = self.media_caption_text(asset);
         let missing = asset.status == kerframe_core::AssetStatus::MissingMedia;
-        super::list::draw_text_line(
+        draw_text_line(
             frame,
             &label,
             Point::new(cell.x + 4.0 * s, cell.y + cell.height - 21.0 * s),
@@ -282,7 +288,7 @@ impl MediaListModel<'_> {
         let missing = asset.status == kerframe_core::AssetStatus::MissingMedia;
         let color = self.media_caption_color(cell, missing);
         let label = self.media_caption_text(asset);
-        super::list::draw_text_line(
+        draw_text_line(
             frame,
             &label,
             Point::new(cell.x + 66.0 * s, cell.y + 4.0 * s),
@@ -300,7 +306,7 @@ impl MediaListModel<'_> {
             .to_uppercase();
         let mut parts = Vec::new();
         if !missing && stats.0 > 0 {
-            parts.push(super::list::file_size(stats.0));
+            parts.push(file_size(stats.0));
         }
         if !ext.is_empty() {
             parts.push(ext);
@@ -324,7 +330,7 @@ impl MediaListModel<'_> {
             }
             AssetKind::Lut => {}
         }
-        super::list::draw_text_line(
+        draw_text_line(
             frame,
             &parts.join(" | "),
             Point::new(cell.x + 66.0 * s, cell.y + 18.0 * s),
@@ -345,7 +351,7 @@ impl MediaListModel<'_> {
         let (name, count, proxy, vfr, missing) = self.media_caption_parts(asset);
         let color = self.media_caption_color(cell, missing);
         let name_width = (MEDIA_TABLE_COLUMNS[0].0 * cell.row_width - 38.0 * s).max(0.0);
-        super::list::draw_text_line(
+        draw_text_line(
             frame,
             &format!("{name}{proxy}{vfr}"),
             Point::new(cell.x + 36.0 * s, cell.y + 4.0 * s),
@@ -358,7 +364,7 @@ impl MediaListModel<'_> {
         let size = if missing || stats.0 == 0 {
             "—".to_owned()
         } else {
-            super::list::file_size(stats.0)
+            file_size(stats.0)
         };
         let info = match asset.kind {
             AssetKind::Image => {
@@ -380,7 +386,7 @@ impl MediaListModel<'_> {
         let mut offset = MEDIA_TABLE_COLUMNS[0].0;
         for (index, label) in cells.into_iter().enumerate() {
             let span = MEDIA_TABLE_COLUMNS[index + 1].0;
-            super::list::draw_text_line(
+            draw_text_line(
                 frame,
                 &label,
                 Point::new(offset * cell.row_width + 4.0 * s, cell.y + 5.0 * s),
@@ -401,7 +407,7 @@ impl MediaListModel<'_> {
             .get(&asset.id)
             .copied()
             .or_else(|| {
-                let path = super::list::asset_path(asset, self.dir);
+                let path = asset_path(asset, self.dir);
                 self.cards.details(&path).and_then(|details| details.stats)
             })
             .unwrap_or((0, 0))

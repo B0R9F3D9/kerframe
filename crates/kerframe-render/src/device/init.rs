@@ -589,6 +589,8 @@ fn preferred_backends() -> wgpu::Backends {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::deadline as test_deadline;
+    use crate::test_support::pause;
 
     #[test]
     fn dx12_instances_never_enable_process_wide_validation() {
@@ -676,13 +678,13 @@ mod tests {
         );
         // Trigger a real device-lost notification through the wgpu device callback.
         render_device.device.destroy();
-        let deadline = crate::test_support::deadline(std::time::Duration::from_secs(3));
+        let deadline = test_deadline(std::time::Duration::from_secs(3));
         while calls.load(Ordering::Relaxed) == 0 {
             let _ = render_device.device.poll(wgpu::PollType::Poll);
             if deadline.expired() {
                 return Err("device-lost callback did not fire after destroy".into());
             }
-            crate::test_support::pause(std::time::Duration::from_millis(5));
+            pause(std::time::Duration::from_millis(5));
         }
         assert!(render_device.is_lost());
         assert_eq!(calls.load(Ordering::Relaxed), 1);
@@ -720,13 +722,13 @@ mod tests {
             None,
         )?;
         render_device.device.destroy();
-        let deadline = crate::test_support::deadline(std::time::Duration::from_secs(3));
+        let deadline = test_deadline(std::time::Duration::from_secs(3));
         while !render_device.is_lost() {
             let _ = render_device.device.poll(wgpu::PollType::Poll);
             if deadline.expired() {
                 return Err("isolated device lost flag did not update".into());
             }
-            crate::test_support::pause(std::time::Duration::from_millis(5));
+            pause(std::time::Duration::from_millis(5));
         }
         Ok(())
     }
@@ -834,7 +836,7 @@ mod tests {
         render_device.device.destroy();
         for _ in 0..20 {
             let _ = render_device.device.poll(wgpu::PollType::Poll);
-            crate::test_support::pause(std::time::Duration::from_millis(2));
+            pause(std::time::Duration::from_millis(2));
         }
         assert_eq!(
             calls.load(Ordering::Relaxed),

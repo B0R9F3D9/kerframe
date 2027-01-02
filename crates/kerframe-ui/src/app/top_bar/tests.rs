@@ -1,3 +1,4 @@
+use super::open_recent_metrics;
 use super::{
     OpenRecentMetrics, TopMenuLayout, compute_top_menu_layout, point_in_safe_triangle,
     recent_row_labels,
@@ -110,11 +111,11 @@ fn open_recent_metrics_cap_width_and_scroll_height() {
             )
         })
         .collect();
-    let metrics = super::open_recent_metrics(&rows, 1.0);
+    let metrics = open_recent_metrics(&rows, 1.0);
     assert_eq!(metrics.width, super::SUBMENU_MAX_WIDTH);
     assert_eq!(metrics.scroll_height, super::SUBMENU_MAX_HEIGHT);
     assert_eq!(metrics.height, super::SUBMENU_MAX_HEIGHT + 8.0);
-    let empty = super::open_recent_metrics(&[], 1.0);
+    let empty = open_recent_metrics(&[], 1.0);
     assert!(empty.width >= super::SUBMENU_MIN_WIDTH);
     assert_eq!(empty.scroll_height, super::TOP_MENU_ITEM_HEIGHT);
 }

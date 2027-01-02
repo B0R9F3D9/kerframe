@@ -1,5 +1,7 @@
 //! Edit action planning and gizmo commits.
 
+use crate::modals::export::update;
+use crate::panes::viewport::overlay::canonical_playhead_us;
 use crate::protocol::GizmoEditValue;
 use kerframe_core::{Animated, AnimatedProperty, AnimatedValue, Interpolation, Keyframe, TimeUs};
 use std::collections::{BTreeMap, BTreeSet};
@@ -254,7 +256,7 @@ impl App {
             Action::ExportStill => {}
             Action::Whole => {
                 if let Some(state) = &mut self.export_modal {
-                    crate::modals::export::update(
+                    update(
                         state,
                         crate::modals::export::ExportModalMessage::RangeWhole,
                         self.snapshot.project(),
@@ -649,8 +651,7 @@ impl App {
             .timeline_start
             .saturating_add(edit.local_time_us)
             .max(0);
-        let snapped_global =
-            crate::panes::viewport::overlay::canonical_playhead_us(project, global_time);
+        let snapped_global = canonical_playhead_us(project, global_time);
         let local_time = (snapped_global - clip.timeline_start).clamp(0, clip.duration);
         let clip_id = edit.clip_id.clone();
         let Some((commands, label)) =

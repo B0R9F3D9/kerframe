@@ -1,5 +1,6 @@
 //! Inspector-side color picker integration: previews, commits, targeted edits and overlays.
 
+use crate::protocol::ui_layout::TOP_MENU_BAR_HEIGHT;
 use std::sync::Arc;
 
 use iced::{Element, Fill, Task};
@@ -689,7 +690,7 @@ pub(crate) fn color_picker_overlay<'a>(
         } else {
             size.width - layout.inspector_width_px * tokens.ui_scale
         };
-        let top_inset = (crate::protocol::ui_layout::TOP_MENU_BAR_HEIGHT + 6.0) * tokens.ui_scale;
+        let top_inset = (TOP_MENU_BAR_HEIGHT + 6.0) * tokens.ui_scale;
         let bottom_inset = (22.0 + 6.0) * tokens.ui_scale;
         let (origin, card_size) = popover_geometry(
             size,

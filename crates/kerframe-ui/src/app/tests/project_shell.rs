@@ -1,6 +1,7 @@
 //! Project file shell, unsaved guard, layout persistence, drag-and-drop
 //! import, media bins/relink, match-first-clip and still-frame UI wiring.
 
+use crate::test_support::gpu_test_guard;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -1093,7 +1094,7 @@ fn batch_relink_missing_media_uses_directory_neighbors_and_one_transaction()
 #[test]
 fn still_frame_ui_uses_full_canvas_and_never_mutates_project()
 -> Result<(), Box<dyn std::error::Error>> {
-    let _gpu_guard = crate::test_support::gpu_test_guard();
+    let _gpu_guard = gpu_test_guard();
     let Ok(gpu) = kerframe_render::GpuContext::new() else {
         return Ok(());
     };

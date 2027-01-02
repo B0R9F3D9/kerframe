@@ -1,3 +1,4 @@
+use super::widgets::clear_button;
 use super::{
     SettingsMessage as M, SettingsModalState as State, SettingsTab as Tab, tabs,
     widgets::{View, action, divider},
@@ -47,7 +48,7 @@ fn sidebar_search<'a>(a: &'a State, t: &'a Theme) -> View<'a> {
     ];
     let mut tools = row![search].align_y(Alignment::Center);
     if !a.query.is_empty() {
-        tools = tools.push(super::widgets::clear_button(t, M::Search(String::new())));
+        tools = tools.push(clear_button(t, M::Search(String::new())));
     }
     container(tools).padding(12. * t.ui_scale).into()
 }

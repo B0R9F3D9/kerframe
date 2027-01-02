@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::pause;
 use iced::futures::StreamExt;
 use iced::keyboard::Modifiers;
 use kerframe_core::AssetId;
@@ -366,7 +367,7 @@ fn parameter_edits_do_not_stop_playback() -> Result<(), Box<dyn std::error::Erro
         app.transport().is_playing(),
         "work area edit must keep playing"
     );
-    crate::test_support::pause(Duration::from_millis(8));
+    pause(Duration::from_millis(8));
     assert!(app.transport().playhead_us() >= before);
     assert!(app.transport().is_playing());
     app.transport().pause();

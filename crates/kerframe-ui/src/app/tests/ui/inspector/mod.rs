@@ -1,5 +1,6 @@
 //! Inspector widget, tab and live-preview tests.
 
+use crate::panes::inspector::field_input_id;
 mod color_picker;
 
 use std::sync::Arc;
@@ -161,7 +162,7 @@ fn scrub_element(
     let submit_field = field.clone();
     let tokens = app.tokens.clone();
     let input: Element<'static, Message> = text_input("", &draft)
-        .id(crate::panes::inspector::field_input_id(&field))
+        .id(field_input_id(&field))
         .on_input(move |text| Message::InspectorText {
             field: input_field.clone(),
             text,
@@ -1027,9 +1028,7 @@ fn inspector_reset_slot_does_not_shift_layout() -> Result<(), Box<dyn std::error
             &layout::Limits::new(Size::ZERO, Size::new(1100.0, 760.0)),
         );
         let mut probe = LayoutProbe {
-            target: crate::panes::inspector::field_input_id(&InspectorField::Opacity(
-                ClipId::from("clip"),
-            )),
+            target: field_input_id(&InspectorField::Opacity(ClipId::from("clip"))),
             control: None,
             label: None,
         };

@@ -165,6 +165,8 @@ impl SystemFontLoader {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::deadline as test_deadline;
+    use crate::test_support::pause;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -291,13 +293,13 @@ mod tests {
             "repeated start must not spawn a second worker"
         );
         release_tx.send(()).expect("release controlled scan");
-        let deadline = crate::test_support::deadline(Duration::from_secs(2));
+        let deadline = test_deadline(Duration::from_secs(2));
         loop {
             if loader.take_done() {
                 break;
             }
             assert!(!deadline.expired(), "controlled scan did not complete");
-            crate::test_support::pause(Duration::from_millis(1));
+            pause(Duration::from_millis(1));
         }
         assert_eq!(runs.load(Ordering::Acquire), 1);
     }

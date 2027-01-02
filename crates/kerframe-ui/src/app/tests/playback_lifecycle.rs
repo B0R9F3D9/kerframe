@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::pause;
 
 #[test]
 fn editor_options_connect_engine_transport_scales_and_reset_on_seek()
@@ -339,7 +340,7 @@ fn deferred_playback_error_keeps_current_snapshot_and_silent_position()
     let _ = app.update(Message::Seek(400_000));
     let _ = app.update(Message::TogglePlayback);
     assert!(app.transport().is_playing());
-    crate::test_support::pause(Duration::from_millis(15));
+    pause(Duration::from_millis(15));
     let before = app.transport().playhead_us();
     let snapshot_before = app.snapshot();
     *app.playback_slot

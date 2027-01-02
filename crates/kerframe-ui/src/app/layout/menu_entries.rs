@@ -3,6 +3,7 @@
 use crate::app::Action;
 use crate::app::App;
 use crate::app::Message;
+use crate::modals::export::view;
 use iced::widget::column;
 use iced::widget::{
     button, container, mouse_area, opaque, pin, responsive, row, space, stack, text,
@@ -174,13 +175,8 @@ impl App {
             return stack![base].width(Fill).height(Fill).into();
         }
         if let Some(modal) = &self.export_modal {
-            let view = crate::modals::export::view(
-                modal,
-                &self.tokens,
-                self.snapshot.project(),
-                &self.encoders,
-            )
-            .map(Message::ExportModal);
+            let view = view(modal, &self.tokens, self.snapshot.project(), &self.encoders)
+                .map(Message::ExportModal);
             return stack![base, view].width(Fill).height(Fill).into();
         }
         let close = Message::Action(Action::Close);

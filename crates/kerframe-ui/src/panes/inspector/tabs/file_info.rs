@@ -1,6 +1,8 @@
 //! File Info inspector tab: asset metadata, stream details, cache state and project summary.
 
 use super::super::InspectorHost;
+use crate::format::fps;
+use crate::format::sample_rate_khz;
 use std::path::{Path, PathBuf};
 
 use iced::widget::{button, column, container, row, text};
@@ -112,18 +114,8 @@ fn project_info<'a>(
             format!("{}×{}", c.width, c.height),
             None,
         ),
-        info_row(
-            host,
-            "Frame rate",
-            format!("{} fps", crate::format::fps(c.fps)),
-            None,
-        ),
-        info_row(
-            host,
-            "Audio",
-            crate::format::sample_rate_khz(c.sample_rate),
-            None,
-        ),
+        info_row(host, "Frame rate", format!("{} fps", fps(c.fps)), None),
+        info_row(host, "Audio", sample_rate_khz(c.sample_rate), None),
         info_row(host, "Color space", format!("{:?}", c.color_space), None),
         info_row(host, "Assets", project.assets.len().to_string(), None),
         info_row(
@@ -242,9 +234,7 @@ fn asset_video_format_rows<'a>(
     rows.push(info_row(
         host,
         "Frame rate",
-        metadata
-            .fps
-            .map_or_else(|| "—".to_owned(), crate::format::fps),
+        metadata.fps.map_or_else(|| "—".to_owned(), fps),
         None,
     ));
     rows.push(info_row(

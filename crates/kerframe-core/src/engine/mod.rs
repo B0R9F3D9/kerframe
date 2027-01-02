@@ -24,6 +24,9 @@
 //! assert!(snapshot.timeline.tracks.is_empty());
 //! # Ok::<(), kerframe_core::CoreError>(())
 //! ```
+use crate::command::FreshInsertGroups;
+use crate::model::normalize_link_groups;
+use crate::time::TimeUs;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Deref;
 use std::sync::Arc;
@@ -1262,7 +1265,7 @@ fn execute_commands(
             .collect();
         apply_move_clips_group(&mut working, &moves)?;
     } else {
-        let mut fresh_groups = crate::command::FreshInsertGroups::default();
+        let mut fresh_groups = FreshInsertGroups::default();
         fresh_groups.reserve_commands(commands);
         let insert_links = prepare_insert_links(base, commands, &mut fresh_groups);
         let split_links = prepare_split_links(base, commands, &mut fresh_groups);
@@ -1290,7 +1293,7 @@ fn execute_commands(
                 | EditCommand::UnlinkClips { .. }
         )
     }) {
-        crate::model::normalize_link_groups(&mut working);
+        normalize_link_groups(&mut working);
     }
     working.validate()?;
     Ok(working)
@@ -1299,7 +1302,7 @@ fn execute_commands(
 fn prepare_insert_links(
     base: &Project,
     commands: &[EditCommand],
-    fresh_groups: &mut crate::command::FreshInsertGroups,
+    fresh_groups: &mut FreshInsertGroups,
 ) -> BTreeMap<usize, Option<LinkGroupId>> {
     let mut counts = BTreeMap::<LinkGroupId, usize>::new();
     for command in commands {
@@ -1348,7 +1351,7 @@ fn prepare_insert_links(
 fn prepare_split_links(
     base: &Project,
     commands: &[EditCommand],
-    fresh_groups: &mut crate::command::FreshInsertGroups,
+    fresh_groups: &mut FreshInsertGroups,
 ) -> BTreeMap<usize, LinkGroupId> {
     let mut group_members: BTreeMap<LinkGroupId, BTreeSet<ClipId>> = BTreeMap::new();
     for timeline in std::iter::once(&base.timeline).chain(base.compounds.values()) {
@@ -1363,7 +1366,7 @@ fn prepare_split_links(
             }
         }
     }
-    let mut splits_by_clip: BTreeMap<ClipId, Vec<(crate::time::TimeUs, usize)>> = BTreeMap::new();
+    let mut splits_by_clip: BTreeMap<ClipId, Vec<(TimeUs, usize)>> = BTreeMap::new();
     for (index, command) in commands.iter().enumerate() {
         if let EditCommand::SplitClip { clip_id, at_us } = command {
             splits_by_clip
@@ -1408,7 +1411,7 @@ fn prepare_split_links(
             }
             continue;
         }
-        let mut cut_times: BTreeSet<crate::time::TimeUs> = BTreeSet::new();
+        let mut cut_times: BTreeSet<TimeUs> = BTreeSet::new();
         for id in members {
             if let Some(splits) = splits_by_clip.get(id) {
                 for &(at_us, _) in splits {

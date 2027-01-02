@@ -3,6 +3,7 @@
 use crate::app::tests::test_app_with_project;
 use crate::commands::Action;
 use crate::panes::browser::Event;
+use crate::panes::timeline::display_order;
 use crate::protocol::Message;
 use kerframe_core::{
     Asset, AssetId, AssetKind, AssetMetadata, AudioStreamInfo, CanvasSettings, Clip, ClipId,
@@ -288,7 +289,7 @@ fn source_preview_multitrack_insert_and_overwrite_ripple_non_empty_timeline_once
                 .ok_or("missing video clip")?;
             assert_eq!(new_video_clip.timeline_start, 2_000_000);
             assert_eq!(new_video_clip.audio.stream_index, 1);
-            let audio_streams: Vec<_> = crate::panes::timeline::display_order(project)
+            let audio_streams: Vec<_> = display_order(project)
                 .into_iter()
                 .map(|index| &project.timeline.tracks[index])
                 .filter(|track| track.kind == TrackKind::Audio)

@@ -1,3 +1,4 @@
+use crate::app::resolve_theme_for;
 use crate::app::{App, Message};
 use iced::Task;
 use kerframe_core::frames::{CachePurgeReport, CacheScope, L3Category};
@@ -126,7 +127,7 @@ impl App {
             || old.theme_overrides != new.theme_overrides
             || (old.appearance.ui_scale - new.appearance.ui_scale).abs() > f32::EPSILON;
         if theme_changed
-            && let Some(tokens) = crate::app::resolve_theme_for(
+            && let Some(tokens) = resolve_theme_for(
                 &self.theme_registry,
                 &new.theme,
                 &new.theme_overrides,

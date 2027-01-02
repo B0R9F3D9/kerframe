@@ -1,5 +1,6 @@
 //! Structural validation of projects, timelines, tracks, clips and audio routing.
 
+use crate::audio_dsp::dynamics;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -1080,7 +1081,7 @@ pub(crate) fn audio_dsp_levels_in_tracks(
         let Some(duck) = &tracks[index].ducking else {
             continue;
         };
-        crate::audio_dsp::dynamics(
+        dynamics(
             duck.threshold_db,
             duck.ratio,
             duck.attack_ms,

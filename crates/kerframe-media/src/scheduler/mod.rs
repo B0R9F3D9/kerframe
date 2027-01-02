@@ -1,5 +1,9 @@
 //! Video decode queues for active viewport streams, keyed by asset, stream, lane and slot.
 //! Workers share the decoded frame budget, hardware leases and packet readers.
+use crate::packet_ring::l2_bytes;
+use crate::paths::asset_path_candidates;
+use crate::paths::fingerprint_file;
+use crate::video::parallelism::available_cpus;
 mod types;
 pub use types::*;
 
@@ -280,14 +284,12 @@ impl MediaScheduler {
         shared_rings: Arc<SharedPacketRingCache>,
     ) -> Self {
         let hw_limiter = Arc::new(HwDecodeLimiter::from_settings(&config.hardware));
-        let cpu_limiter = Arc::new(CpuDecodeLimiter::from_cpus(
-            crate::video::parallelism::available_cpus(),
-        ));
+        let cpu_limiter = Arc::new(CpuDecodeLimiter::from_cpus(available_cpus()));
         let mut limits = config.frame_cache;
         let available = if config.shared_packet_rings {
             shared_rings.apply_hardware_limit(&config.hardware)
         } else {
-            crate::packet_ring::l2_bytes(&config.hardware)
+            l2_bytes(&config.hardware)
         };
         let byte_budget = available.max(1);
         if limits.max_bytes == 0 || limits.max_bytes > byte_budget {
@@ -396,12 +398,10 @@ impl MediaScheduler {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .candidate(&request.asset.id, cache_target(request))?;
-        let current = crate::paths::asset_path_candidates(
-            &request.asset,
-            self.inner.config.project_dir.as_deref(),
-        )
-        .iter()
-        .find_map(|path| crate::paths::fingerprint_file(path))?;
+        let current =
+            asset_path_candidates(&request.asset, self.inner.config.project_dir.as_deref())
+                .iter()
+                .find_map(|path| fingerprint_file(path))?;
         if current != source {
             return None;
         }

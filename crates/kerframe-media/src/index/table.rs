@@ -653,6 +653,8 @@ mod tests {
         FramePtsIndex, IndexStream, PtsIndexSource, decode_index, encode_index, index_error,
         read_cache, write_cache,
     };
+    use crate::paths::SourceFingerprint;
+    use crate::util::stream_ts_to_us;
     use kerframe_core::TimeUs;
     use rsmpeg::avutil::AVRational;
 
@@ -801,7 +803,7 @@ mod tests {
 
     struct CacheFixture {
         dir: tempfile::TempDir,
-        fingerprint: crate::paths::SourceFingerprint,
+        fingerprint: SourceFingerprint,
         stream: IndexStream,
         path: std::path::PathBuf,
         index: FramePtsIndex,
@@ -809,7 +811,7 @@ mod tests {
 
     fn cache_fixture() -> Result<CacheFixture, Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
-        let fingerprint = crate::paths::SourceFingerprint {
+        let fingerprint = SourceFingerprint {
             path: "/virtual/source.mkv".to_owned(),
             size: 42,
             mtime_ns: 100,
@@ -890,7 +892,7 @@ mod tests {
         let mut pts = Vec::new();
         let mut tick: TimeUs = 0;
         for i in 0..30 {
-            let us = crate::util::stream_ts_to_us(
+            let us = stream_ts_to_us(
                 tick,
                 AVRational {
                     num: 1,

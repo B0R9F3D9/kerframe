@@ -961,6 +961,8 @@ fn scrub_timer_loop(weak: &Weak<ControllerInner>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::pause;
+    use crate::test_support::wait_until;
     use crate::{PreviewFrame, PreviewRenderer};
     use kerframe_core::{CanvasSettings, Clip, ClipId, TextClipData, Track, TrackId, TrackKind};
     use kerframe_render::RgbaFrame;
@@ -1132,7 +1134,7 @@ mod tests {
         assert!(controller.is_interactive_scrub());
         assert!(controller.has_pending_scrub_debounce());
         assert!(
-            crate::test_support::wait_until(
+            wait_until(
                 || !controller.is_interactive_scrub(),
                 Duration::from_secs(2)
             ),
@@ -1141,7 +1143,7 @@ mod tests {
         assert!(!controller.is_interactive_scrub());
         assert!(!controller.has_pending_scrub_debounce());
         assert!(
-            crate::test_support::wait_until(
+            wait_until(
                 || renders
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -1178,7 +1180,7 @@ mod tests {
         assert!(!controller.has_pending_scrub_debounce());
         assert!(!controller.is_interactive_scrub());
         assert!(
-            crate::test_support::wait_until(
+            wait_until(
                 || renders
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -1197,7 +1199,7 @@ mod tests {
             1,
             "cancel must submit one exact frame"
         );
-        crate::test_support::pause(Duration::from_millis(80));
+        pause(Duration::from_millis(80));
         let entries = renders
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1370,7 +1372,7 @@ mod tests {
         assert!(!requests[0].interactive_scrub);
         assert_eq!(requests[0].playhead_us, 400_000);
         drop(requests);
-        crate::test_support::pause(Duration::from_millis(10));
+        pause(Duration::from_millis(10));
         assert!(
             transport.take_test_command_log().is_empty(),
             "gate stays closed until the exact frame completes"
@@ -1380,7 +1382,7 @@ mod tests {
             .complete
             .store(true, std::sync::atomic::Ordering::Release);
         assert!(
-            crate::test_support::wait_until(
+            wait_until(
                 || !controller.is_preroll_waiting(),
                 Duration::from_millis(500)
             ),
@@ -1438,7 +1440,7 @@ mod tests {
             "reverse preroll at zero must arm at the normalized end: {commands:?}"
         );
         assert!(
-            crate::test_support::wait_until(
+            wait_until(
                 || renders
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -1483,7 +1485,7 @@ mod tests {
         controller.toggle_playback();
         assert!(controller.is_preroll_waiting());
         assert!(
-            crate::test_support::wait_until(
+            wait_until(
                 || !controller.is_preroll_waiting(),
                 Duration::from_millis(500)
             ),

@@ -1,5 +1,6 @@
 //! Timeline canvas decoration drawing shared by the program and overlay passes.
 
+use super::TimelineMode;
 use kerframe_design::icons::Icon;
 use std::collections::BTreeSet;
 
@@ -452,7 +453,7 @@ pub(crate) fn draw_markers(
     viewport: &TimelineViewport,
     tokens: &ThemeTokens,
     project: &Project,
-    mode: super::TimelineMode,
+    mode: TimelineMode,
     ruler_height: f32,
     size: Size,
 ) {
@@ -460,7 +461,7 @@ pub(crate) fn draw_markers(
     if markers.is_empty() {
         return;
     }
-    let show_ruler = mode != super::TimelineMode::TracksOnly;
+    let show_ruler = mode != TimelineMode::TracksOnly;
     let scale = tokens.ui_scale.max(0.25);
     let width = tokens.metrics.border_width.max(0.5);
     let (ruler_top, flag_width, flag_height) = marker_flag_geometry(tokens);

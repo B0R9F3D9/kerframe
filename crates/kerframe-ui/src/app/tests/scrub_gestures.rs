@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::pause;
 
 fn exact_scrub_request(app: &App, playhead_us: TimeUs) -> kerframe_session::PreviewRequest {
     kerframe_session::PreviewRequest {
@@ -219,7 +220,7 @@ fn widget_scrub_fast_release_requests_exact_frame_without_debounce_rerender()
         .ok_or("release must immediately request exact full-size frame")?;
     assert_eq!(release_frame.dimensions(), (64, 36));
     let rendered_after_release = renderer.rendered_count();
-    crate::test_support::pause(SCRUB_DEBOUNCE + Duration::from_millis(20));
+    pause(SCRUB_DEBOUNCE + Duration::from_millis(20));
     assert_eq!(renderer.rendered_count(), rendered_after_release);
     assert!(!app.preview_controller.has_pending_scrub_debounce());
     Ok(())
@@ -258,7 +259,7 @@ fn widget_scrub_unfocus_cancels_gesture_and_debounce() -> Result<(), Box<dyn std
         .ok_or("cancelled scrub must request exact frame")?;
     assert_eq!(cancel_frame.dimensions(), (64, 36));
     let rendered_after_cancel = renderer.rendered_count();
-    crate::test_support::pause(SCRUB_DEBOUNCE + Duration::from_millis(20));
+    pause(SCRUB_DEBOUNCE + Duration::from_millis(20));
     assert_eq!(renderer.rendered_count(), rendered_after_cancel);
     assert!(!app.preview_controller.has_pending_scrub_debounce());
     Ok(())

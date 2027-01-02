@@ -902,11 +902,13 @@ impl DeviceValidation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::RenderDevice;
     use crate::pipeline::shaders::{
         INPUT_P010_U32_WGSL, INPUT_P010_WGSL, INPUT_RGBA_WGSL, INPUT_YUV8_WGSL, LAYER_WGSL,
         MIPGEN_WGSL, OUTPUT_ATOMIC_WGSL, OUTPUT_PREVIEW_WGSL, OUTPUT_SURFACE_NV12_WGSL,
         OUTPUT_SURFACE_P010_WGSL, OUTPUT_WGSL,
     };
+    use crate::test_support::wait_until;
 
     fn validation_for_test(device: &wgpu::Device) -> Arc<DeviceValidation> {
         device_validation_for(device)
@@ -915,7 +917,7 @@ mod tests {
 
     #[test]
     fn shared_device_leaves_ui_validation_errors_to_the_caller() -> Result<(), RenderError> {
-        let gpu = crate::RenderDevice::new_headless()?;
+        let gpu = RenderDevice::new_headless()?;
         let device = &gpu.device;
         let validation = device_validation_for(device)?;
         validation.share_with_ui();
@@ -937,7 +939,7 @@ mod tests {
 
     #[test]
     fn shared_device_disables_tier1_surface_pipeline_compilation() {
-        let Ok(gpu) = crate::RenderDevice::new_headless() else {
+        let Ok(gpu) = RenderDevice::new_headless() else {
             return;
         };
         let validation = validation_for_test(&gpu.device);
@@ -957,7 +959,7 @@ mod tests {
 
     #[test]
     fn shared_device_bypasses_validation_lock_for_scopes_and_lazy() {
-        let Ok(gpu) = crate::RenderDevice::new_headless() else {
+        let Ok(gpu) = RenderDevice::new_headless() else {
             return;
         };
         let validation = validation_for_test(&gpu.device);
@@ -1082,7 +1084,7 @@ mod tests {
 
     #[test]
     fn device_validation_registry_shares_lock_and_uses_weak_entries() {
-        let Ok(device) = crate::RenderDevice::new_headless() else {
+        let Ok(device) = RenderDevice::new_headless() else {
             return;
         };
         let cloned_device = device.device.clone();
@@ -1104,10 +1106,9 @@ mod tests {
 
     #[test]
     fn independent_devices_do_not_share_validation_scope() {
-        let (Ok(first_device), Ok(second_device)) = (
-            crate::RenderDevice::new_headless(),
-            crate::RenderDevice::new_headless(),
-        ) else {
+        let (Ok(first_device), Ok(second_device)) =
+            (RenderDevice::new_headless(), RenderDevice::new_headless())
+        else {
             return;
         };
         let first = validation_for_test(&first_device.device);
@@ -1120,7 +1121,7 @@ mod tests {
 
     #[test]
     fn destroyed_device_keeps_identity_and_does_not_alias_new_device() {
-        let first = crate::RenderDevice::new_headless().expect("first native device");
+        let first = RenderDevice::new_headless().expect("first native device");
         let identity = hal_device_address(&first.device).expect("native HAL identity");
         let first_validation = validation_for_test(&first.device);
         let cloned = first.device.clone();
@@ -1134,7 +1135,7 @@ mod tests {
             &validation_for_test(&cloned)
         ));
 
-        let second = crate::RenderDevice::new_headless().expect("second native device");
+        let second = RenderDevice::new_headless().expect("second native device");
         let second_identity =
             hal_device_address(&second.device).expect("second native HAL identity");
         assert_ne!(
@@ -1151,7 +1152,7 @@ mod tests {
         use std::sync::mpsc;
         use std::time::Duration;
 
-        let Ok(device) = crate::RenderDevice::new_headless() else {
+        let Ok(device) = RenderDevice::new_headless() else {
             return;
         };
         let validation = validation_for_test(&device.device);
@@ -1201,10 +1202,7 @@ mod tests {
         });
 
         assert!(
-            crate::test_support::wait_until(
-                || validation.lock.waiters() > 0,
-                Duration::from_secs(2)
-            ),
+            wait_until(|| validation.lock.waiters() > 0, Duration::from_secs(2)),
             "cold Lazy contender did not block on the device validation lock"
         );
 
@@ -1227,7 +1225,7 @@ mod tests {
 
     #[test]
     fn panic_unwinds_scope_and_allows_lazy_retry() {
-        let Ok(device) = crate::RenderDevice::new_headless() else {
+        let Ok(device) = RenderDevice::new_headless() else {
             return;
         };
         let validation = validation_for_test(&device.device);
@@ -1266,7 +1264,7 @@ mod tests {
     fn optional_lazy_caches_none_on_validation_error() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let Ok(device) = crate::RenderDevice::new_headless() else {
+        let Ok(device) = RenderDevice::new_headless() else {
             return;
         };
         let validation = validation_for_test(&device.device);

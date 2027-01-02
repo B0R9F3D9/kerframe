@@ -1,4 +1,5 @@
 use super::*;
+use crate::load_project_file;
 use kerframe_core::{Asset, AssetId, AssetKind, AssetMetadata, CanvasSettings, online_asset};
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -69,7 +70,7 @@ fn crash_report_writes_lock_free_recovery_snapshot_and_trace() {
     assert!(crash_text.contains("frame 0: test_fn"));
 
     let recovery_path = recovery_path.expect("recovery snapshot must be written");
-    let loaded = crate::load_project_file(&recovery_path).unwrap();
+    let loaded = load_project_file(&recovery_path).unwrap();
     assert_eq!(loaded.canvas, CanvasSettings::default());
 }
 

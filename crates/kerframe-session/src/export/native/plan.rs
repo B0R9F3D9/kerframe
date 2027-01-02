@@ -1,6 +1,7 @@
 //! Export planning: validates [`ExportConfig`], selects an encoder from functional probe
 //! results and produces the native [`VideoEncodeSpec`] consumed by `MediaEncoder`.
 
+use crate::export::normalize_codec_option_key;
 use std::collections::BTreeMap;
 
 use kerframe_core::export::{
@@ -666,7 +667,7 @@ fn merge_native_options(
 }
 
 fn is_flags_option(key: &str) -> bool {
-    let key = crate::export::normalize_codec_option_key(key);
+    let key = normalize_codec_option_key(key);
     key.eq_ignore_ascii_case("flags")
 }
 
@@ -685,7 +686,7 @@ fn insert_codec_option(
     key: &str,
     value: &str,
 ) -> Result<(), RenderError> {
-    let key = crate::export::normalize_codec_option_key(key);
+    let key = normalize_codec_option_key(key);
     if key.is_empty()
         || !key
             .bytes()

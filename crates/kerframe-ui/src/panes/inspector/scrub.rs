@@ -1,6 +1,7 @@
 //! Drag-to-scrub numeric field. `CursorMoved` stays local to the widget; only
 //! `RedrawRequested` recomputes the transient preview, and release publishes one commit.
 
+use super::format_field_value;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -377,7 +378,7 @@ impl ScrubField<'_> {
         let display = state.display_value(self.value);
         let formatted = format!(
             "{}{}",
-            super::format_field_value(&self.field, display),
+            format_field_value(&self.field, display),
             self.suffix
         );
         let s = self.tokens.ui_scale;

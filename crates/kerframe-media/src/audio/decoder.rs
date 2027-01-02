@@ -32,6 +32,8 @@
     reason = "audio packet/frame decoding and swresample FFI are isolated in kerframe-media"
 )]
 
+use crate::util::normalized_pts_us;
+use crate::util::stream_ts_to_us;
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -1047,14 +1049,8 @@ impl OpenedAudio {
                 packet.dts
             };
             if raw != ffi::AV_NOPTS_VALUE {
-                let pts_us = crate::util::normalized_pts_us(
-                    crate::util::stream_ts_to_us(raw, self.time_base),
-                    self.base_us,
-                )
-                .saturating_add(crate::util::stream_ts_to_us(
-                    packet.duration.max(0),
-                    self.time_base,
-                ));
+                let pts_us = normalized_pts_us(stream_ts_to_us(raw, self.time_base), self.base_us)
+                    .saturating_add(stream_ts_to_us(packet.duration.max(0), self.time_base));
                 end_us = end_us.max(pts_us);
             }
             self.shared_queue.push_back(packet);
@@ -1443,7 +1439,7 @@ impl PacketRing {
         {
             match input.read_packet() {
                 Ok(Some(packet)) if packet.stream_index == stream => {
-                    let packet_us = crate::util::stream_ts_to_us(packet.duration, time_base);
+                    let packet_us = stream_ts_to_us(packet.duration, time_base);
                     duration =
                         duration.saturating_add(if packet_us > 0 { packet_us } else { 10_000 });
                     bytes = bytes.saturating_add(usize::try_from(packet.size).unwrap_or(0));

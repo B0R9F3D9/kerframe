@@ -1,6 +1,7 @@
 //! Interactive `shader::Program` combining safe zones, gizmo drawing and zero-message drag
 //! coalescing with a single preview override publication per redraw.
 
+use super::gizmos::length;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -291,7 +292,7 @@ impl<Message> PlayerOverlayProgram<Message> {
                 cursor_canvas.x - drag.start.start_cursor_canvas.x,
                 cursor_canvas.y - drag.start.start_cursor_canvas.y,
             );
-            let distance = super::gizmos::length(delta);
+            let distance = length(delta);
             let threshold = GIZMO_DRAG_THRESHOLD_PX * self.tokens.ui_scale
                 / mapping.canvas_to_screen_scale().max(0.01);
             if distance < threshold {

@@ -1,5 +1,7 @@
 //! GPU preview worker integration tests on the shared `GpuContext`.
 
+use crate::test_support::deadline as test_deadline;
+use crate::test_support::pause;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
@@ -92,12 +94,12 @@ fn spawn_gpu_activity_idle_and_error_do_not_block_background_jobs()
         scrub_min_scale: PreviewScale::Eighth,
     };
     renderer.request(bad_req);
-    let deadline = crate::test_support::deadline(Duration::from_secs(3));
+    let deadline = test_deadline(Duration::from_secs(3));
     while renderer.current_error().is_none() {
         if deadline.expired() {
             return Err("invalid preview request did not fail".into());
         }
-        crate::test_support::pause(Duration::from_millis(2));
+        pause(Duration::from_millis(2));
     }
     let (tx, rx) = mpsc::channel();
     let job_context = Arc::clone(&context);
@@ -315,19 +317,19 @@ fn preview_worker_error_releases_activity_without_credit() -> Result<(), Box<dyn
         blocked_job.join().map_err(|_| "blocked job panicked")?,
         Some(())
     );
-    let deadline = crate::test_support::deadline(Duration::from_secs(2));
+    let deadline = test_deadline(Duration::from_secs(2));
     while renderer.current_error().is_none() {
         if deadline.expired() {
             return Err("invalid preview request did not surface an error".into());
         }
-        crate::test_support::pause(Duration::from_millis(2));
+        pause(Duration::from_millis(2));
     }
-    let deadline = crate::test_support::deadline(Duration::from_secs(2));
+    let deadline = test_deadline(Duration::from_secs(2));
     while context.background_pacing_state().0 {
         if deadline.expired() {
             return Err("worker error did not release foreground activity".into());
         }
-        crate::test_support::pause(Duration::from_millis(1));
+        pause(Duration::from_millis(1));
     }
     let (active, credit) = context.background_pacing_state();
     assert!(!active, "worker error must release foreground activity");
@@ -362,12 +364,12 @@ fn preview_worker_recovered_playback_restores_pacing_and_drop_releases()
     let rendered_before_error = renderer.rendered_count();
     clock.set(100_000, false);
     renderer.request(pacing_request(Arc::clone(&invalid), 100_000));
-    let deadline = crate::test_support::deadline(Duration::from_secs(2));
+    let deadline = test_deadline(Duration::from_secs(2));
     while renderer.current_error().is_none() || context.background_pacing_state().0 {
         if deadline.expired() {
             return Err("invalid preview request did not surface an error".into());
         }
-        crate::test_support::pause(Duration::from_millis(2));
+        pause(Duration::from_millis(2));
     }
 
     // A subsequent valid request restores active playback pacing and credits one job.

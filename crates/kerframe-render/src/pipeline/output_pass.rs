@@ -27,6 +27,7 @@
 //! `PollType::Poll` so pipelined callers (export) usually drain completed frames without
 //! blocking, and only falls back to a submission-scoped `PollType::Wait` with timeout.
 
+use crate::pipeline::common::uniform_buffer;
 use std::sync::mpsc;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -316,12 +317,7 @@ impl OutputPassPipelines {
         };
         output_format.validate_dimensions(width, height)?;
         let params = build_output_params(width, height, output_format, range, 0, 0);
-        let params_buf = crate::pipeline::common::uniform_buffer(
-            device,
-            queue,
-            "kerframe-output-surface-params",
-            &params,
-        );
+        let params_buf = uniform_buffer(device, queue, "kerframe-output-surface-params", &params);
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("kerframe-output-surface-bind-group"),
             layout: &surface_gpu.layout,
@@ -1218,6 +1214,7 @@ pub(crate) fn unpack_p010le(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::device::RenderDevice;
 
     #[test]
     fn dense_output_sizes_match_ffmpeg_rawvideo_layouts() {
@@ -1306,8 +1303,8 @@ mod tests {
         assert!(align_up_4(u64::MAX).is_err());
     }
 
-    fn headless_gpu() -> crate::device::RenderDevice {
-        match crate::device::RenderDevice::new_headless() {
+    fn headless_gpu() -> RenderDevice {
+        match RenderDevice::new_headless() {
             Ok(gpu) => gpu,
             Err(error) => panic!("headless GPU must be available for output_pass tests: {error}"),
         }

@@ -6,6 +6,7 @@
     reason = "FFmpeg native encoder frame setup/copies are isolated in kerframe-media"
 )]
 
+use crate::probe::native_codec::vaapi_nodes;
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
@@ -690,7 +691,7 @@ impl NativeVideo {
                 (context, None)
             }
             Some(HardwareTarget::Vaapi) => {
-                let nodes = crate::probe::native_codec::vaapi_nodes();
+                let nodes = vaapi_nodes();
                 if nodes.is_empty() {
                     return Err(MediaError::Unsupported(
                         "no VAAPI render device is available".to_owned(),

@@ -7,6 +7,7 @@ use super::{
 };
 use super::{BrowserFilmstripPrimitive, FilmstripInstance, FilmstripPipeline};
 use super::{PeakInstance, PeaksPipeline};
+use crate::test_support::gpu_test_guard;
 use iced::Color;
 use iced::Rectangle;
 use iced::Size;
@@ -516,7 +517,7 @@ fn atlas_clear_keeps_generation_floor_monotonic_across_project_switch() {
 #[test]
 fn browser_slot_rewrites_instances_and_clears_count() -> Result<(), Box<dyn std::error::Error>> {
     use super::{BrowserFilmstripPrimitive, FilmstripInstance, SlotBuffers};
-    let _gpu_guard = crate::test_support::gpu_test_guard();
+    let _gpu_guard = gpu_test_guard();
     let Ok(gpu) = kerframe_render::GpuContext::new() else {
         return Ok(());
     };
@@ -614,7 +615,7 @@ fn texture_target(
 
 #[test]
 fn peaks_primitive_prepares_draws_and_reuses_buffer_on_headless_device() {
-    let _gpu_guard = crate::test_support::gpu_test_guard();
+    let _gpu_guard = gpu_test_guard();
     let Ok(gpu) = kerframe_render::GpuContext::new() else {
         return;
     };
@@ -681,7 +682,7 @@ fn peaks_primitive_prepares_draws_and_reuses_buffer_on_headless_device() {
 
 #[test]
 fn filmstrip_primitive_prepares_draws_and_uploads_atlas_on_headless_device() {
-    let _gpu_guard = crate::test_support::gpu_test_guard();
+    let _gpu_guard = gpu_test_guard();
     let Ok(gpu) = kerframe_render::GpuContext::new() else {
         return;
     };
@@ -970,7 +971,7 @@ fn render_peaks_pixel(
 #[test]
 fn peaks_decode_clamps_zero_and_out_of_range_colors_without_nan()
 -> Result<(), Box<dyn std::error::Error>> {
-    let _gpu_guard = crate::test_support::gpu_test_guard();
+    let _gpu_guard = gpu_test_guard();
     let Ok(gpu) = kerframe_render::GpuContext::new() else {
         return Ok(());
     };
@@ -1012,7 +1013,7 @@ fn peaks_decode_clamps_zero_and_out_of_range_colors_without_nan()
 fn filmstrip_encode_guards_zero_and_encodes_low_and_midtones_once()
 -> Result<(), Box<dyn std::error::Error>> {
     use kerframe_render::color::{linear_to_srgb, srgb_to_linear};
-    let _gpu_guard = crate::test_support::gpu_test_guard();
+    let _gpu_guard = gpu_test_guard();
     let Ok(gpu) = kerframe_render::GpuContext::new() else {
         return Ok(());
     };
@@ -1065,7 +1066,7 @@ fn filmstrip_encode_guards_zero_and_encodes_low_and_midtones_once()
 }
 #[test]
 fn timeline_and_browser_filmstrip_atlases_are_independent() {
-    let _gpu_guard = crate::test_support::gpu_test_guard();
+    let _gpu_guard = gpu_test_guard();
     let Ok(gpu) = kerframe_render::GpuContext::new() else {
         return;
     };

@@ -1,5 +1,8 @@
 //! Central message coordinator for the application.
 
+use crate::panes::inspector::handle_inspector_message;
+use crate::panes::inspector::pre_update;
+use crate::panes::inspector::reset_inspector_editing;
 mod actions;
 mod browser;
 mod command_palette;
@@ -88,7 +91,7 @@ impl App {
         }
 
         let was_hidden = self.toast_hidden();
-        if crate::panes::inspector::pre_update(self, &message) {
+        if pre_update(self, &message) {
             return Task::none();
         }
 
@@ -300,7 +303,7 @@ impl App {
                 | Message::SelectMany(..)
                 | Message::SetInspectorTab(_)
         ) {
-            crate::panes::inspector::reset_inspector_editing(self);
+            reset_inspector_editing(self);
         }
     }
 
@@ -456,7 +459,7 @@ impl App {
     }
 
     fn handle_inspector(&mut self, message: M) -> Task<Message> {
-        crate::panes::inspector::handle_inspector_message(self, message)
+        handle_inspector_message(self, message)
     }
 }
 

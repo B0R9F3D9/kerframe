@@ -1,3 +1,4 @@
+use crate::test_support::pause;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -193,7 +194,7 @@ struct SlowProvider {
 
 impl FrameProvider for SlowProvider {
     fn frames(&mut self, _request: &FrameRequest<'_>) -> Result<FrameSet, FrameError> {
-        crate::test_support::pause(self.delay);
+        pause(self.delay);
         Err(FrameError::Decode("slow failure".to_owned()))
     }
 }

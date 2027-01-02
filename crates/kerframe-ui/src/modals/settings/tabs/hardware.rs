@@ -1,3 +1,4 @@
+use super::super::widgets::busy;
 use super::super::widgets::loading;
 use super::{
     F, Fill, M, Page, View, action, choices, container, divider, fonts, input, pick, reset, row,
@@ -311,7 +312,7 @@ fn encoders(p: &mut Page<'_>) {
     let s = t.ui_scale;
     p.group("Detected Encoders");
     let run = if a.probes_running {
-        super::super::widgets::busy(t, a, "Probing…")
+        busy(t, a, "Probing…")
     } else {
         action(t, "Re-run Probes", Some(M::RerunCodecProbes), false)
     };
@@ -365,7 +366,7 @@ fn encoders(p: &mut Page<'_>) {
         encoder_row(p, e, s);
     }
     if a.probes_running && a.codec_probes.is_empty() && p.query.is_empty() {
-        p.push(super::super::widgets::busy(t, a, "Loading…"));
+        p.push(busy(t, a, "Loading…"));
     }
 }
 

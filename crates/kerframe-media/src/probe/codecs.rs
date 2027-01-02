@@ -1,6 +1,10 @@
 //! App-side codec smoke-probe cache. All driver calls occur in self-spawned
 //! short-lived workers, not in this background coordinator.
 
+use crate::probe::encoders::encoder_candidate_ids;
+use crate::probe::encoders::encoder_capabilities;
+use crate::video::hwaccel::install_decoder_rejections;
+use crate::video::hwaccel::probe_hardware_decoder;
 use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -86,7 +90,7 @@ impl CodecProbeIdentity {
 
 fn candidate_catalog_digest() -> String {
     let mut content = String::new();
-    for id in crate::probe::encoders::encoder_candidate_ids() {
+    for id in encoder_candidate_ids() {
         content.push_str(id);
         content.push('\0');
     }
@@ -126,7 +130,7 @@ pub fn detect_decoder_candidate(id: &str) -> Option<DecoderProbeInfo> {
         .copied()
         .find(|known| known.eq_ignore_ascii_case(id.trim()))?;
     let started = Instant::now();
-    let result = crate::video::hwaccel::probe_hardware_decoder(id);
+    let result = probe_hardware_decoder(id);
     Some(DecoderProbeInfo {
         id: id.to_owned(),
         available: result.is_ok(),
@@ -289,7 +293,7 @@ pub fn preload_codec_cache(identity: &CodecProbeIdentity, cache_path: &Path) -> 
         return false;
     };
     install_encoder_snapshot(&report.encoders);
-    crate::video::hwaccel::install_decoder_rejections(
+    install_decoder_rejections(
         report
             .decoders
             .iter()
@@ -357,7 +361,7 @@ pub fn spawn_codec_probe_with_refresh(
                 return;
             }
             install_encoder_snapshot(&report.encoders);
-            crate::video::hwaccel::install_decoder_rejections(
+            install_decoder_rejections(
                 report
                     .decoders
                     .iter()
@@ -447,15 +451,14 @@ fn read_entry(path: &Path) -> Option<CacheEntry> {
 }
 
 fn report_matches_catalog(report: &CodecProbeReport) -> bool {
-    let encoder_ids: Vec<&str> = crate::probe::encoders::encoder_candidate_ids().collect();
+    let encoder_ids: Vec<&str> = encoder_candidate_ids().collect();
     let encoders_match = report.encoders.len() == encoder_ids.len()
         && report
             .encoders
             .iter()
             .zip(encoder_ids)
             .all(|(info, expected)| {
-                let Some(mut static_caps) = crate::probe::encoders::encoder_capabilities(expected)
-                else {
+                let Some(mut static_caps) = encoder_capabilities(expected) else {
                     return false;
                 };
                 let mut actual = info.capabilities.clone();
@@ -500,6 +503,12 @@ fn write_cache(
 
 #[cfg(test)]
 mod tests {
+    use super::cached_or_probe_cancellable;
+    use super::preload_codec_cache;
+    use super::spawn_codec_probe;
+    use crate::probe::encoders::detect_encoders;
+    use crate::probe::encoders::encoder_candidate_ids;
+    use crate::probe::encoders::encoder_capabilities;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     #[cfg(unix)]
@@ -517,7 +526,7 @@ mod tests {
 
     fn valid_report() -> CodecProbeReport {
         CodecProbeReport {
-            encoders: crate::probe::encoders::encoder_candidate_ids()
+            encoders: encoder_candidate_ids()
                 .map(|id| EncoderInfo {
                     id: id.to_owned(),
                     codec: "h264".to_owned(),
@@ -525,7 +534,7 @@ mod tests {
                     available: false,
                     reason: Some("test".to_owned()),
                     measured_ms: Some(0.0),
-                    capabilities: crate::probe::encoders::encoder_capabilities(id).unwrap(),
+                    capabilities: encoder_capabilities(id).unwrap(),
                 })
                 .collect(),
             decoders: decoder_candidate_ids()
@@ -566,7 +575,7 @@ mod tests {
         let path = dir.path().join("encoder_cache.json");
         let id = CodecProbeIdentity::new("0.1.0", "gpu", "driver");
         write_cache(&path, id.clone(), &valid_report())?;
-        let result = super::cached_or_probe_cancellable(&path, id.clone(), true, None, || {
+        let result = cached_or_probe_cancellable(&path, id.clone(), true, None, || {
             let mut report = valid_report();
             report.encoders[0].measured_ms = Some(42.);
             report
@@ -708,8 +717,8 @@ mod tests {
         report.encoders[0].available = true;
         report.encoders[0].reason = None;
         write_cache(&cache, identity.clone(), &report)?;
-        assert!(super::preload_codec_cache(&identity, &cache));
-        let detected = crate::probe::encoders::detect_encoders();
+        assert!(preload_codec_cache(&identity, &cache));
+        let detected = detect_encoders();
         assert_eq!(detected[0].id, report.encoders[0].id);
         assert!(detected[0].available);
         let other = CodecProbeIdentity {
@@ -717,7 +726,7 @@ mod tests {
             ..identity
         };
         let missing = work.path().join("missing.json");
-        assert!(!super::preload_codec_cache(&other, &missing));
+        assert!(!preload_codec_cache(&other, &missing));
         Ok(())
     }
 
@@ -753,7 +762,7 @@ mod tests {
         std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755))?;
         let cache = work.path().join("encoder_cache.json");
         let identity = CodecProbeIdentity::new("0.1.0", "gpu", "driver");
-        let task = super::spawn_codec_probe(worker, identity, cache.clone())?;
+        let task = spawn_codec_probe(worker, identity, cache.clone())?;
         drop(task);
         assert!(!cache.exists());
         Ok(())

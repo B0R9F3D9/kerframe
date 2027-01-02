@@ -4,6 +4,7 @@
 //! This module also owns animation trimming across all clip properties, word-level subtitle
 //! splitting/rebuilding and deterministic generation of fresh clip/effect identifiers for
 //! split halves.
+use super::locate_track;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -783,7 +784,7 @@ pub(super) fn duplicate(
         let (source, _, original) = project
             .find_clip(id)
             .ok_or_else(|| CoreError::UnknownClip(id.clone()))?;
-        let index = super::locate_track(project, &source.id)?;
+        let index = locate_track(project, &source.id)?;
         let target = index
             .checked_add_signed(offset as isize)
             .and_then(|i| project.timeline.tracks.get(i))

@@ -2,6 +2,7 @@
 
 use super::stacked;
 use crate::app::{App, Message, TopMenu};
+use crate::modals::settings::view;
 
 use crate::app::layout::TopMenuGroup;
 use crate::app::layout::{
@@ -206,8 +207,7 @@ impl App {
             result = self.recovery_overlay(result);
         }
         if let Some(modal) = self.settings_modal.as_ref() {
-            let view = crate::modals::settings::view(modal, &self.tokens, self.viewport_size)
-                .map(Message::Settings);
+            let view = view(modal, &self.tokens, self.viewport_size).map(Message::Settings);
             result = stacked(
                 result,
                 self.modal_layer(

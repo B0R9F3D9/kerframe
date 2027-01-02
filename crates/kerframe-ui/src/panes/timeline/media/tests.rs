@@ -2,6 +2,8 @@
 
 #![expect(clippy::disallowed_methods, reason = "test fixture invokes ffmpeg CLI")]
 
+use crate::test_support::deadline as test_deadline;
+use crate::test_support::pause;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -177,7 +179,7 @@ fn pump_until(
         if ready() {
             return true;
         }
-        crate::test_support::pause(Duration::from_millis(5));
+        pause(Duration::from_millis(5));
     }
     false
 }
@@ -291,7 +293,7 @@ fn real_media_peaks_and_filmstrip_populate_frame_cache_and_invalidate() {
     let tokens = &fixture.tokens;
     let viewport = &fixture.viewport;
     let service = TimelineMediaService::with_cache_root(cache_root, 1);
-    let deadline = crate::test_support::deadline(Duration::from_secs(30));
+    let deadline = test_deadline(Duration::from_secs(30));
     let ready = pump_until(&service, project, viewport, &deadline, || {
         let frame = service.build_gpu_frame(snapshot, tokens, viewport, 800.0, 300.0);
         frame.peaks.as_ref().is_some_and(|peaks| peaks.count() > 0) && filmstrip_ready(&frame)
@@ -318,7 +320,7 @@ fn real_media_peaks_and_filmstrip_populate_frame_cache_and_invalidate() {
     // fresh fingerprint discovery/load; stale results cannot populate the new session.
     let service_b = TimelineMediaService::with_cache_root(cache_root, 2);
     service_b.reset_project(2);
-    let deadline = crate::test_support::deadline(Duration::from_secs(30));
+    let deadline = test_deadline(Duration::from_secs(30));
     let ready_b = pump_until(&service_b, project, viewport, &deadline, || {
         let frame = service_b.build_gpu_frame(snapshot, tokens, viewport, 800.0, 300.0);
         filmstrip_ready(&frame)
@@ -346,7 +348,7 @@ fn real_media_peaks_and_filmstrip_populate_frame_cache_and_invalidate() {
         .assets
         .insert(replacement_asset.id.clone(), Arc::new(replacement_asset));
     let replaced_snapshot = kerframe_core::ProjectSnapshot::new(1, replaced.clone());
-    let deadline = crate::test_support::deadline(Duration::from_secs(30));
+    let deadline = test_deadline(Duration::from_secs(30));
     let ready_replaced = pump_until(&service_b, &replaced, viewport, &deadline, || {
         let frame = service_b.build_gpu_frame(&replaced_snapshot, tokens, viewport, 800.0, 300.0);
         filmstrip_ready(&frame)
@@ -933,9 +935,9 @@ fn reset_project_discards_late_results_from_old_session() {
     assert_eq!(service.session(), 2);
     assert_eq!(service.pending_counts(), (0, 0));
     // Wait for the old worker to finish and try to publish; the event must be ignored.
-    let deadline = crate::test_support::deadline(Duration::from_secs(20));
+    let deadline = test_deadline(Duration::from_secs(20));
     while !deadline.expired() && !service.has_events() {
-        crate::test_support::pause(Duration::from_millis(5));
+        pause(Duration::from_millis(5));
     }
     let _ = service.process_ready_events();
     let snapshot = kerframe_core::ProjectSnapshot::new(0, project.clone());

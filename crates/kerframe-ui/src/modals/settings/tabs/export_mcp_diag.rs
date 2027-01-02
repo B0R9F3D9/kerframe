@@ -1,3 +1,4 @@
+use super::super::widgets::clear_button;
 use super::{
     Alignment, F, Fill, M, Page, action, choices, input, path, reset, row, segments, text, toggle,
     unit,
@@ -91,10 +92,7 @@ pub(crate) fn export(p: &mut Page<'_>) {
             p.push(
                 row![
                     text(&item.name).width(Fill).size(13. * t.ui_scale),
-                    super::super::widgets::clear_button(
-                        t,
-                        M::DeleteExportTemplate(item.path.clone())
-                    )
+                    clear_button(t, M::DeleteExportTemplate(item.path.clone()))
                 ]
                 .align_y(Alignment::Center)
                 .into(),

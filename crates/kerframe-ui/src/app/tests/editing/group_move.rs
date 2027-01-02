@@ -1,4 +1,5 @@
 use super::*;
+use crate::panes::timeline::TrackLayout;
 use kerframe_core::PropertyChange;
 
 fn group_move_fixture() -> Result<(App, canvas::Cache, Rectangle), Box<dyn std::error::Error>> {
@@ -42,8 +43,7 @@ fn ui_group_move_adjacent_clips_moves_and_undo_redo() -> Result<(), Box<dyn std:
     let (mut app, cache, bounds) = group_move_fixture()?;
     let viewport = app.timeline_view().viewport(bounds.width);
     let x_at = |time_us: TimeUs| bounds.x + viewport.time_to_x(time_us);
-    let geometry =
-        crate::panes::timeline::TrackLayout::new(&app.timeline_viewport(bounds.width), 1.);
+    let geometry = TrackLayout::new(&app.timeline_viewport(bounds.width), 1.);
     let y_track = |index: usize| bounds.y + geometry.track_top(index) + 50.;
     let message = drive_group_drag(
         &mut app,
@@ -96,8 +96,7 @@ fn ui_group_move_moves_selection_across_tracks_and_undo() -> Result<(), Box<dyn 
     let (mut app, cache, bounds) = group_move_fixture()?;
     let viewport = app.timeline_view().viewport(bounds.width);
     let x_at = |time_us: TimeUs| bounds.x + viewport.time_to_x(time_us);
-    let geometry =
-        crate::panes::timeline::TrackLayout::new(&app.timeline_viewport(bounds.width), 1.);
+    let geometry = TrackLayout::new(&app.timeline_viewport(bounds.width), 1.);
     let y_track = |index: usize| bounds.y + geometry.track_top(index) + 50.;
     drive_group_drag(
         &mut app,
@@ -404,8 +403,7 @@ fn drag_overwrite_splits_underlying_clip_and_is_one_undo_step()
     let bounds = widget_bounds();
     let viewport = app.timeline_view().viewport(bounds.width);
     let x_at = |time_us: TimeUs| bounds.x + viewport.time_to_x(time_us);
-    let geometry =
-        crate::panes::timeline::TrackLayout::new(&app.timeline_viewport(bounds.width), 1.);
+    let geometry = TrackLayout::new(&app.timeline_viewport(bounds.width), 1.);
     let y_track = bounds.y + geometry.track_top(0) + 30.0;
     let message = drive_group_drag(
         &mut app,
@@ -490,8 +488,7 @@ fn dragging_beyond_top_video_or_bottom_audio_track_creates_track_atomically()
     let bounds = widget_bounds();
     let viewport = app.timeline_view().viewport(bounds.width);
     let x_at = |time_us: TimeUs| bounds.x + viewport.time_to_x(time_us);
-    let geometry =
-        crate::panes::timeline::TrackLayout::new(&app.timeline_viewport(bounds.width), 1.);
+    let geometry = TrackLayout::new(&app.timeline_viewport(bounds.width), 1.);
     let y_track = bounds.y + geometry.track_top(0) + 30.0;
     let message = drive_group_drag(
         &mut app,
@@ -539,8 +536,7 @@ fn dragging_audio_clip_below_bottom_track_creates_audio_track()
     let bounds = widget_bounds();
     let viewport = app.timeline_view().viewport(bounds.width);
     let x_at = |time_us: TimeUs| bounds.x + viewport.time_to_x(time_us);
-    let geometry =
-        crate::panes::timeline::TrackLayout::new(&app.timeline_viewport(bounds.width), 1.);
+    let geometry = TrackLayout::new(&app.timeline_viewport(bounds.width), 1.);
     let audio_track_index = app
         .snapshot()
         .project()

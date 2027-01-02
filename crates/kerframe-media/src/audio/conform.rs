@@ -1,6 +1,8 @@
 //! Fingerprinted, chunk-addressable planar audio cache. Reads use positional
 //! I/O; the decoder and all writes stay on audio preparation workers.
 
+use super::peaks::cached_waveform;
+use crate::util::panic_message;
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Seek as _, SeekFrom, Write as _};
@@ -410,9 +412,7 @@ impl AudioConformCache {
         let source = source_path(asset, project_dir)?;
         let path = peaks_cache_path_in_cache_dir(&self.root.join("peaks"), &source, stream);
 
-        Ok(super::peaks::cached_waveform(
-            &path, &source, &asset.id, step_ms, select,
-        ))
+        Ok(cached_waveform(&path, &source, &asset.id, step_ms, select))
     }
 
     /// No decoder is opened for a cache hit.
@@ -656,7 +656,7 @@ pub fn spawn_audio_prepare(
             Ok(result) => result,
             Err(payload) => Err(MediaError::Other(format!(
                 "audio preparation worker panicked: {}",
-                crate::util::panic_message(payload.as_ref())
+                panic_message(payload.as_ref())
             ))),
         };
         let _ = send.send(result);

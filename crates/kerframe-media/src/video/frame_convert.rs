@@ -16,6 +16,7 @@
     reason = "AVFrame plane access, pixel-format descriptors and swscale colorspace configuration require FFmpeg FFI isolated in kerframe-media"
 )]
 
+use crate::util::within_frame_budget;
 use kerframe_core::{
     ColorMatrix, ColorMetadata, ColorPrimaries, ColorRange, PixelFormat, TimeUs, TransferFunction,
 };
@@ -36,7 +37,7 @@ pub(crate) fn video_frame_from_av_frame(
     pts_us: TimeUs,
     pool: &ByteBufferPool,
 ) -> Result<VideoFrame, MediaError> {
-    if !crate::util::within_frame_budget(i64::from(frame.width), i64::from(frame.height)) {
+    if !within_frame_budget(i64::from(frame.width), i64::from(frame.height)) {
         return Err(MediaError::Decode(
             "decoded dimensions exceed the frame budget".to_owned(),
         ));
@@ -55,10 +56,7 @@ pub(crate) fn video_frame_from_av_frame(
         transferred
             .hwframe_transfer_data(frame)
             .map_err(|err| MediaError::Decode(format!("hardware frame transfer failed: {err}")))?;
-        if !crate::util::within_frame_budget(
-            i64::from(transferred.width),
-            i64::from(transferred.height),
-        ) {
+        if !within_frame_budget(i64::from(transferred.width), i64::from(transferred.height)) {
             return Err(MediaError::Decode(
                 "transferred hardware frame exceeds the frame budget".to_owned(),
             ));
@@ -666,7 +664,7 @@ impl RgbaScaler {
                 "thumbnail destination dimensions must be positive".to_owned(),
             ));
         }
-        if !crate::util::within_frame_budget(i64::from(dst_width), i64::from(dst_height)) {
+        if !within_frame_budget(i64::from(dst_width), i64::from(dst_height)) {
             return Err(MediaError::Decode(
                 "thumbnail dimensions exceed the frame budget".to_owned(),
             ));
@@ -687,7 +685,7 @@ impl RgbaScaler {
                 "decoded frame has invalid dimensions".to_owned(),
             ));
         }
-        if !crate::util::within_frame_budget(i64::from(source.width), i64::from(source.height)) {
+        if !within_frame_budget(i64::from(source.width), i64::from(source.height)) {
             return Err(MediaError::Decode(
                 "decoded frame dimensions exceed the frame budget".to_owned(),
             ));

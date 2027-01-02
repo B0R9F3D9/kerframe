@@ -1,4 +1,5 @@
 use super::*;
+use crate::panes::timeline::RULER_HEIGHT;
 use iced::advanced::layout;
 use iced::advanced::widget::Tree;
 use kerframe_design::widgets::menu;
@@ -235,9 +236,8 @@ fn transient_action_errors_do_not_reserve_editor_layout_space() {
         iced::Size::new(440.0, 400.0),
     ] {
         let metrics = editor_layout_metrics(size, 1.0, 1.0);
-        let min_timeline = crate::panes::timeline::RULER_HEIGHT
-            + crate::panes::timeline::DEFAULT_TRACK_HEIGHT
-            + top_bar::FOOTER_HEIGHT;
+        let min_timeline =
+            RULER_HEIGHT + crate::panes::timeline::DEFAULT_TRACK_HEIGHT + top_bar::FOOTER_HEIGHT;
         assert!(
             metrics.timeline_height + 0.01 >= min_timeline,
             "{size:?}: timeline {} < {min_timeline}",

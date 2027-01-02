@@ -1,3 +1,5 @@
+use crate::panes::timeline::TrackLayout;
+use crate::panes::timeline::geometry::apply_track_heights;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -56,7 +58,7 @@ pub(crate) struct TimelineDropTarget<'a> {
 
 impl TimelineDropTarget<'_> {
     fn viewport(&self, width: f32) -> TimelineViewport {
-        crate::panes::timeline::geometry::apply_track_heights(
+        apply_track_heights(
             &self.view.viewport(width),
             self.project,
             self.track_heights,
@@ -134,8 +136,7 @@ impl canvas::Program<Message> for DropTarget<'_> {
                 DropTargetKind::Pool => Destination::Pool,
                 DropTargetKind::Timeline(target) => {
                     let viewport = target.viewport(bounds.width);
-                    let geometry =
-                        crate::panes::timeline::TrackLayout::new(&viewport, self.tokens.ui_scale);
+                    let geometry = TrackLayout::new(&viewport, self.tokens.ui_scale);
                     let track = target
                         .project
                         .timeline
@@ -199,7 +200,7 @@ impl canvas::Program<Message> for DropTarget<'_> {
             }
             DropTargetKind::Timeline(target) => {
                 let viewport = target.viewport(bounds.width);
-                let layout = crate::panes::timeline::TrackLayout::new(&viewport, tokens.ui_scale);
+                let layout = TrackLayout::new(&viewport, tokens.ui_scale);
                 let index = layout.track_index_at_y(pos.y);
                 frame.fill_rectangle(
                     Point::new(0.0, layout.track_top(index)),

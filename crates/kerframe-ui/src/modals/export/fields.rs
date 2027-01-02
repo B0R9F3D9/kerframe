@@ -2,6 +2,7 @@ use super::{
     ExportField, ExportModalMessage as M, ExportModalState as State, ExportTab,
     controls::{View, action, fps_label, heading},
 };
+use crate::panes::timeline::format_timecode_us;
 use kerframe_design::icons::Icon;
 use kerframe_design::{
     fonts,
@@ -242,12 +243,10 @@ impl<'a> Form<'a> {
                 }
             },
         );
-        let duration = text(crate::panes::timeline::format_timecode_us(
-            self.state.duration_us(self.project),
-        ))
-        .size(11. * s)
-        .font(fonts::GEIST_MONO)
-        .color(t.ui.text_secondary.to_iced());
+        let duration = text(format_timecode_us(self.state.duration_us(self.project)))
+            .size(11. * s)
+            .font(fonts::GEIST_MONO)
+            .color(t.ui.text_secondary.to_iced());
 
         let format = self.line().push(self.unit("Format")).push(formats);
         let range = self

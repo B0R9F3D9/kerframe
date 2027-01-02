@@ -345,12 +345,14 @@ impl Drop for PreviewSlotLease {
 #[cfg(test)]
 mod tests {
     use super::{PreviewSlotLease, SlotShared, Wake};
+    use crate::GpuContext;
+    use crate::test_support::deadline as test_deadline;
     use std::sync::Arc;
     use std::time::Duration;
 
     #[test]
     fn slot_is_free_only_after_last_lease_drop() {
-        let Ok(gpu) = crate::GpuContext::new() else {
+        let Ok(gpu) = GpuContext::new() else {
             return;
         };
         let tracker = gpu.present_tracker_for_test();
@@ -371,7 +373,7 @@ mod tests {
 
     #[test]
     fn present_epoch_waits_for_gpu_completion_callback() {
-        let Ok(gpu) = crate::GpuContext::new() else {
+        let Ok(gpu) = GpuContext::new() else {
             return;
         };
         let tracker = gpu.present_tracker_for_test();
@@ -387,7 +389,7 @@ mod tests {
         // Simulate the UI submit + post-present hook.
         let _ = gpu.queue().submit(std::iter::empty());
         tracker.record_presented();
-        let deadline = crate::test_support::deadline(Duration::from_secs(2));
+        let deadline = test_deadline(Duration::from_secs(2));
         while !shared.is_free(0) {
             tracker.poll();
             assert!(!deadline.expired(), "GPU completion stalled");
@@ -414,7 +416,7 @@ mod tests {
 
     #[test]
     fn tracker_wake_after_observed_sequence_is_not_lost() {
-        let Ok(gpu) = crate::GpuContext::new() else {
+        let Ok(gpu) = GpuContext::new() else {
             return;
         };
         let tracker = gpu.present_tracker_for_test();
@@ -426,7 +428,7 @@ mod tests {
 
     #[test]
     fn ui_present_without_sampled_lease_skips_work_done_registration() {
-        let Ok(gpu) = crate::GpuContext::new() else {
+        let Ok(gpu) = GpuContext::new() else {
             return;
         };
         let tracker = gpu.present_tracker_for_test();
@@ -452,7 +454,7 @@ mod tests {
             1,
             "sampled UI present registers exactly one completion hook after submit"
         );
-        let deadline = crate::test_support::deadline(Duration::from_secs(2));
+        let deadline = test_deadline(Duration::from_secs(2));
         while tracker.completed_present_epoch() < 2 {
             tracker.poll();
             assert!(
@@ -466,7 +468,7 @@ mod tests {
 
     #[test]
     fn skipped_present_does_not_stick_and_repeated_same_slot_present_tracks_last_submit() {
-        let Ok(gpu) = crate::GpuContext::new() else {
+        let Ok(gpu) = GpuContext::new() else {
             return;
         };
         let tracker = gpu.present_tracker_for_test();
@@ -489,7 +491,7 @@ mod tests {
         tracker.record_presented();
         assert_eq!(tracker.presented_epoch(), 1);
         assert_eq!(tracker.present_callbacks_registered(), 1);
-        let deadline = crate::test_support::deadline(Duration::from_secs(2));
+        let deadline = test_deadline(Duration::from_secs(2));
         while !shared.is_free(0) {
             tracker.poll();
             assert!(!deadline.expired(), "first present completion stalled");
@@ -511,7 +513,7 @@ mod tests {
             2,
             "same-slot repeated present must register its own completion hook"
         );
-        let deadline = crate::test_support::deadline(Duration::from_secs(2));
+        let deadline = test_deadline(Duration::from_secs(2));
         while tracker.completed_present_epoch() < 2 {
             tracker.poll();
             assert!(!deadline.expired(), "second present completion stalled");

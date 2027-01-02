@@ -1,5 +1,10 @@
 //! Unified render context shared by preview, export, MCP renders and headless tests.
 
+use super::diagnostics::gpu_details;
+use crate::SceneRenderOptions;
+use crate::pipeline::common::device_validation_for;
+use crate::scene::prepare_scene_with_override_and_options;
+use crate::still::export_still_frame as still_export_still_frame;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -75,7 +80,7 @@ pub struct GpuContext {
 
 impl GpuContext {
     pub fn diagnostics(&self) -> super::GpuDiagnosticDetails {
-        super::diagnostics::gpu_details(
+        gpu_details(
             &self.device,
             &self.info,
             self.nv12_storage_supported,
@@ -114,7 +119,7 @@ impl GpuContext {
             device_lost_handler,
         )?;
         let context = Self::from_render_device(device)?;
-        crate::pipeline::common::device_validation_for(context.device())?.share_with_ui();
+        device_validation_for(context.device())?.share_with_ui();
         Ok(context)
     }
 
@@ -262,7 +267,7 @@ impl GpuContext {
         width: u32,
         height: u32,
         preview_override: Option<&PreviewOverride>,
-        options: crate::SceneRenderOptions,
+        options: SceneRenderOptions,
         target_view: &wgpu::TextureView,
     ) -> Result<(u64, FrameTimings), RenderError> {
         if self.is_lost() {
@@ -275,7 +280,7 @@ impl GpuContext {
         let PreparedScene {
             layers,
             decode_time,
-        } = crate::scene::prepare_scene_with_override_and_options(
+        } = prepare_scene_with_override_and_options(
             project,
             time_us,
             provider,
@@ -504,7 +509,7 @@ impl GpuContext {
         }
         let job = || {
             let compositor = Compositor::new(&self.device)?;
-            crate::still::export_still_frame(
+            still_export_still_frame(
                 &self.device,
                 &self.queue,
                 &compositor,
@@ -552,7 +557,7 @@ impl GpuContext {
             width,
             height,
             preview_override,
-            crate::SceneRenderOptions::default(),
+            SceneRenderOptions::default(),
         )
     }
 
@@ -565,7 +570,7 @@ impl GpuContext {
         width: u32,
         height: u32,
         preview_override: Option<&PreviewOverride>,
-        options: crate::SceneRenderOptions,
+        options: SceneRenderOptions,
     ) -> Result<RgbaFrame, RenderError> {
         let compositor = self
             .compositor

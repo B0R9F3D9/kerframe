@@ -9,6 +9,7 @@ use super::{
     handle_color_picker_message, handle_inspector_command, inspector_effect_kind, parse_field_text,
     reset_effect_commands, set_ducking, text_content_command, text_content_key,
 };
+use crate::boot::platform::reveal;
 
 pub(crate) fn handle_inspector_begin_text(
     host: &mut impl InspectorHost,
@@ -547,7 +548,7 @@ pub(crate) fn handle_inspector_message(
         }
         Message::InspectorReveal(path) => Task::perform(
             async move {
-                tokio::task::spawn_blocking(move || crate::boot::platform::reveal(&path))
+                tokio::task::spawn_blocking(move || reveal(&path))
                     .await
                     .map_err(|error| error.to_string())?
                     .map_err(|error| error.to_string())

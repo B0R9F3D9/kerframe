@@ -1,5 +1,6 @@
 //! Waveform style golden-pixel and encoding tests.
 
+use crate::test_support::gpu_test_guard;
 use std::time::Duration;
 
 use iced::widget::shader::{Pipeline, Primitive, Viewport};
@@ -139,7 +140,7 @@ fn render_center_alpha(
 #[test]
 fn bipolar_and_rectified_waveforms_render_distinct_golden_pixels()
 -> Result<(), Box<dyn std::error::Error>> {
-    let _gpu_guard = crate::test_support::gpu_test_guard();
+    let _gpu_guard = gpu_test_guard();
     let Ok(gpu) = kerframe_render::GpuContext::new() else {
         return Ok(());
     };

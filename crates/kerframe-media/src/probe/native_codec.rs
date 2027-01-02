@@ -456,7 +456,9 @@ pub(crate) fn vaapi_nodes() -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use super::probe_encoder;
     use super::vaapi_nodes;
+    use crate::probe::encoders::encoder_capabilities;
     use crate::video::hwaccel::{HwDeviceCache, h264_reference, open_video_decoder};
     use rsmpeg::avcodec::AVCodec;
     use rsmpeg::ffi;
@@ -513,10 +515,10 @@ mod tests {
             ("h264_vulkan", "h264"),
             ("hevc_vulkan", "hevc"),
         ] {
-            let Some(caps) = crate::probe::encoders::encoder_capabilities(id) else {
+            let Some(caps) = encoder_capabilities(id) else {
                 panic!("{id}: missing catalog capabilities");
             };
-            match super::probe_encoder(id, codec, &caps.supported_pixel_formats, None) {
+            match probe_encoder(id, codec, &caps.supported_pixel_formats, None) {
                 Ok(probed) => {
                     assert!(!probed.supported_profiles.is_empty(), "{id}: profiles");
                 }

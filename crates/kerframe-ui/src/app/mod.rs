@@ -1,5 +1,8 @@
 //! Native `iced` application shell wiring themes, fonts, timeline, player and meters.
 
+use crate::commands::paste_attribute_commands;
+use crate::panes::timeline::display_order;
+use crate::panes::timeline::geometry::apply_track_heights;
 mod boot;
 mod keymap;
 mod lifecycle;
@@ -436,7 +439,7 @@ impl App {
     }
 
     pub(crate) fn with_track_heights(&self, viewport: &TimelineViewport) -> TimelineViewport {
-        crate::panes::timeline::geometry::apply_track_heights(
+        apply_track_heights(
             viewport,
             self.snapshot.project(),
             &self.track_heights,
@@ -632,7 +635,7 @@ impl App {
 
     pub(crate) fn select_clip_range(&mut self, id: ClipId) {
         let project = self.snapshot.project();
-        let ordered: Vec<ClipId> = crate::panes::timeline::display_order(project)
+        let ordered: Vec<ClipId> = display_order(project)
             .into_iter()
             .map(|i| &project.timeline.tracks[i])
             .filter(|track| !track.locked)
@@ -709,7 +712,7 @@ impl App {
                 let Some((track, _, clip)) = project.find_clip(&id) else {
                     continue;
                 };
-                commands.extend(crate::commands::paste_attribute_commands(
+                commands.extend(paste_attribute_commands(
                     &clipboard,
                     project,
                     &self.engine,

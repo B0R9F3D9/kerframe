@@ -1,3 +1,4 @@
+use super::View;
 use super::{
     Alignment, AppSettings, F, Fill, M, Page, action, container, divider, fonts, input, reset, row,
     segments, style, text,
@@ -175,7 +176,7 @@ fn keymap_search_row(p: &mut Page<'_>) {
     let (a, t) = (p.a, p.t);
     let s = t.ui_scale;
     let recording = a.keymap_search_recording;
-    let field: super::View<'_> = if recording {
+    let field: View<'_> = if recording {
         iced::widget::text_input("Press shortcut…", "")
             .size(12. * s)
             .width(300. * s)

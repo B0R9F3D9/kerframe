@@ -6,13 +6,22 @@ use crate::app::EditorOptions;
 use crate::app::MAX_COLOR_SPACE_ATTEMPTS;
 use crate::app::Message;
 use crate::app::PlaybackFactory;
+use crate::app::mcp_control::subscription::subscription as subscription_subscription;
 use crate::app::update;
 use crate::boot::gpu_runtime::DeviceLostHandler;
 use crate::boot::gpu_runtime::DeviceLostInfo;
 use crate::boot::gpu_runtime::DeviceLostMonitor;
 use crate::boot::gpu_runtime::GpuContextSlot;
 use crate::boot::gpu_runtime::install_gpu_hooks;
+#[cfg(target_os = "macos")]
+use crate::boot::platform::clear_shutdown;
+#[cfg(target_os = "macos")]
+use crate::boot::platform::install_shutdown;
+use crate::modals::command_palette::key;
 use crate::modals::export::ExportBridge;
+use crate::modals::settings::SettingsMessage;
+use crate::modals::settings::key_event;
+use crate::modals::settings::tabs::keymaps::effective_chord;
 use crate::panes::browser;
 use crate::panes::timeline::media::TimelineMediaService;
 use iced::Subscription;
@@ -369,7 +378,7 @@ pub(crate) fn run_application(
                 let layout = app.layout_writer.clone();
                 let settings = app.settings_writer.clone();
                 let slot = Arc::clone(&boot_gpu_slot);
-                crate::boot::platform::install_shutdown(move || {
+                install_shutdown(move || {
                     // A user-requested exit must never dispatch a pending recovery restart.
                     if let Some(context) = slot.current() {
                         context.begin_shutdown();
@@ -400,7 +409,7 @@ pub(crate) fn run_application(
         service.shutdown_thread();
     }
     #[cfg(target_os = "macos")]
-    crate::boot::platform::clear_shutdown();
+    clear_shutdown();
     finish_application_run(&gpu_slot, &device_lost_monitor, device_lost_handler);
     drop(hooks_guard);
     result
@@ -682,7 +691,7 @@ impl App {
             self.mcp_bridge
                 .as_ref()
                 .map_or_else(Subscription::none, |bridge| {
-                    crate::app::mcp_control::subscription::subscription(bridge).map(Message::Mcp)
+                    subscription_subscription(bridge).map(Message::Mcp)
                 }),
             self.hud_subscription(),
         ];
@@ -701,9 +710,8 @@ impl App {
                 .as_ref()
                 .is_some_and(|a| a.probes_running || a.cache_loading)
             {
-                iced::time::every(Duration::from_millis(100)).map(|_| {
-                    Message::Settings(crate::modals::settings::SettingsMessage::LoadingFrame)
-                })
+                iced::time::every(Duration::from_millis(100))
+                    .map(|_| Message::Settings(SettingsMessage::LoadingFrame))
             } else {
                 Subscription::none()
             },
@@ -723,27 +731,17 @@ impl App {
                     None
                 }
             })
-            .with(
-                crate::modals::settings::tabs::keymaps::effective_chord(
-                    &self.settings,
-                    "command_palette",
-                )
-                .unwrap_or_default(),
-            )
-            .filter_map(|(toggle, event)| {
-                crate::modals::command_palette::key(event, &toggle).map(Message::Palette)
-            })
+            .with(effective_chord(&self.settings, "command_palette").unwrap_or_default())
+            .filter_map(|(toggle, event)| key(event, &toggle).map(Message::Palette))
         } else if let Some(modal) = &self.settings_modal {
             if modal.keymap_editing.is_some() || modal.keymap_search_recording {
                 iced::event::listen_with(|event, _, _| {
-                    crate::modals::settings::key_event(event, false).map(Message::Settings)
+                    key_event(event, false).map(Message::Settings)
                 })
             } else {
-                iced::event::listen_with(|event, _, _| {
-                    match crate::modals::settings::key_event(event, true)? {
-                        crate::modals::settings::SettingsMessage::Record(_) => None,
-                        msg => Some(Message::Settings(msg)),
-                    }
+                iced::event::listen_with(|event, _, _| match key_event(event, true)? {
+                    SettingsMessage::Record(_) => None,
+                    msg => Some(Message::Settings(msg)),
                 })
             }
         } else {
@@ -763,8 +761,7 @@ impl App {
                 self.settings.keymap_overrides.clone(),
             ))
             .filter_map(|((vegas, bindings), (event, status, window))| {
-                if let Some(crate::modals::settings::SettingsMessage::Record(chord)) =
-                    crate::modals::settings::key_event(event.clone(), false)
+                if let Some(SettingsMessage::Record(chord)) = key_event(event.clone(), false)
                     && let Some(mapped) = update::custom_shortcut(&chord, vegas, &bindings)
                 {
                     return mapped;

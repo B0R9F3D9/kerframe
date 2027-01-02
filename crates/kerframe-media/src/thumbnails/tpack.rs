@@ -1,5 +1,6 @@
 //! Dedicated `.tpack` thumbnail cache and strict I-frame thumbnail batch decoding.
 
+use crate::util::panic_message;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Read as _, Write as _};
@@ -541,7 +542,7 @@ where
         .unwrap_or_else(|payload| {
             Err(MediaError::Other(format!(
                 "thumbnail worker panicked: {}",
-                crate::util::panic_message(payload.as_ref())
+                panic_message(payload.as_ref())
             )))
         });
         on_complete(result);
@@ -992,11 +993,12 @@ pub fn decode_thumbnail_tile(
 mod tests {
     use super::{TPACK_HEADER_SIZE, TpackHeader, crc32};
     use crate::paths::AssetFingerprint;
+    use crate::paths::SourceFingerprint;
     use crate::thumbnails::{THUMBNAIL_BYTES, THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH};
 
     #[test]
     fn tpack_header_roundtrip_and_crc_detect_corruption() {
-        let source = crate::paths::SourceFingerprint {
+        let source = SourceFingerprint {
             path: "/virtual/clip.mp4".to_owned(),
             size: 99,
             mtime_ns: 123,

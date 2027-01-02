@@ -1,5 +1,7 @@
 //! Pure parsing, formatting and background task builders for the Settings modal.
 
+use crate::protocol::export_presets::delete_export_template;
+use crate::protocol::export_presets::load_export_templates;
 use std::path::PathBuf;
 
 use iced::Task;
@@ -407,7 +409,7 @@ pub(crate) fn refresh_export_templates_task() -> Task<Message> {
     Task::perform(
         async move {
             tokio::task::spawn_blocking(|| {
-                crate::protocol::export_presets::load_export_templates()
+                load_export_templates()
                     .into_iter()
                     .map(|template| ExportTemplateInfo {
                         name: template.name,
@@ -426,11 +428,9 @@ pub(crate) fn delete_export_template_task(path: PathBuf) -> Task<Message> {
     let message_path = path.clone();
     Task::perform(
         async move {
-            tokio::task::spawn_blocking(move || {
-                crate::protocol::export_presets::delete_export_template(&path)
-            })
-            .await
-            .map_err(|error| error.to_string())?
+            tokio::task::spawn_blocking(move || delete_export_template(&path))
+                .await
+                .map_err(|error| error.to_string())?
         },
         move |result| {
             Message::Settings(SettingsMessage::ExportTemplateDeleted {

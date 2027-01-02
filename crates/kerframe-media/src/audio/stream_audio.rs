@@ -1,6 +1,7 @@
 //! Prepared PCM windows for playback. File and codec work is confined to the
 //! media worker; the transport exchanges requests and results through SPSC queues.
 
+use crate::util::panic_message;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -621,7 +622,7 @@ impl WindowReader {
                 Err(payload) => {
                     tracing::warn!(
                         "background Conform worker panicked: {}",
-                        crate::util::panic_message(payload.as_ref())
+                        panic_message(payload.as_ref())
                     );
                 }
             }

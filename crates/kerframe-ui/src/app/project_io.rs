@@ -1,6 +1,9 @@
 //! Project file lifecycle: Welcome, New/Open/Recent/Save/Save As, Unsaved guard, background
 //! atomic I/O, recent-project history, settings persistence and Project Settings.
+use crate::app::build_preview_renderer;
 use crate::boot::gpu_runtime;
+use crate::boot::platform::reveal as reveal_file;
+use crate::protocol::ui_layout::ui_layout_path;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -96,7 +99,7 @@ impl App {
     pub fn enable_default_persistence(&mut self) {
         self.enable_persistence_paths(
             kerframe_session::settings_io::settings_path(),
-            crate::protocol::ui_layout::ui_layout_path(),
+            ui_layout_path(),
         );
         tracing::info!(since_start_ms=gpu_runtime::since_start_ms(),theme=%self.settings.theme,"config_loaded");
         self.schedule_settings_save();
@@ -652,13 +655,11 @@ impl App {
         Task::perform(
             async move {
                 if reveal {
-                    return tokio::task::spawn_blocking(move || {
-                        crate::boot::platform::reveal(&service.current_log)
-                    })
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .map(|()| None)
-                    .map_err(|e| e.to_string());
+                    return tokio::task::spawn_blocking(move || reveal_file(&service.current_log))
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .map(|()| None)
+                        .map_err(|e| e.to_string());
                 }
                 let stamp = time::OffsetDateTime::now_utc()
                     .format(time::macros::format_description!(
@@ -701,7 +702,7 @@ impl App {
             async move {
                 let result = match gpu_slot.wait().await {
                     Ok(gpu) => tokio::task::spawn_blocking(move || {
-                        crate::app::build_preview_renderer(
+                        build_preview_renderer(
                             reason,
                             &gpu,
                             project_dir,

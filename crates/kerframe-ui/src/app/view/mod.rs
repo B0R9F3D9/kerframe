@@ -1,5 +1,9 @@
 //! View composition and toolbar rendering.
 
+use crate::clamp_layout_values;
+use crate::panes::inspector::color_picker_overlay;
+use crate::panes::inspector::inspector_panel;
+use crate::panes::timeline::RULER_HEIGHT;
 pub(crate) mod browser;
 pub(crate) mod chrome;
 pub(crate) mod command_palette;
@@ -93,7 +97,7 @@ impl App {
         let base = iced::widget::responsive(move |size| self.editor_view(size));
         let base = self.overlay(base.into());
         let base = self.shell_overlays(base);
-        let editor = crate::panes::inspector::color_picker_overlay(self, base);
+        let editor = color_picker_overlay(self, base);
         let drag_guard = canvas(browser_pane::list::DragOverlay {
             cursor_tracker: Arc::clone(&self.cursor_tracker),
             drag: self.browser.drag_handle(),
@@ -436,7 +440,7 @@ impl App {
                 .color(self.tokens.ui.text_muted.to_iced()),
         )
         .center_x(Fill)
-        .center_y(crate::panes::timeline::RULER_HEIGHT * scale);
+        .center_y(RULER_HEIGHT * scale);
         container(column![
             meter_title,
             canvas(meters).width(Fill).height(Fill)
@@ -648,10 +652,10 @@ impl App {
         .with_mode(TimelineMode::RulerOnly);
         let ruler_widget: Element<'_, Message> = TimelineWidget::new(ruler_program)
             .width(Fill)
-            .height(Length::Fixed(crate::panes::timeline::RULER_HEIGHT * scale))
+            .height(Length::Fixed(RULER_HEIGHT * scale))
             .into();
         let header_width = self.headers_width();
-        let ruler_height = crate::panes::timeline::RULER_HEIGHT * scale;
+        let ruler_height = RULER_HEIGHT * scale;
         let fixed_header_cell: Element<'_, Message> = container(
             canvas(TimecodeProgram::new(
                 self.tokens.clone(),
@@ -799,14 +803,14 @@ impl App {
         let layout = &scene.layout;
         let logical_width = scene.size.width / scale.max(0.01);
         let logical_height = scene.size.height / scale.max(0.01);
-        let (max_left, _, _) = crate::clamp_layout_values(
+        let (max_left, _, _) = clamp_layout_values(
             logical_width,
             logical_height,
             1_000_000.0,
             layout.inspector_width_px,
             layout.timeline_height_px,
         );
-        let (_, max_inspector, _) = crate::clamp_layout_values(
+        let (_, max_inspector, _) = clamp_layout_values(
             logical_width,
             logical_height,
             layout.left_width_px,
@@ -850,7 +854,7 @@ impl App {
                     max_inspector,
                 ))
                 .push(
-                    container(crate::panes::inspector::inspector_panel(self, layout))
+                    container(inspector_panel(self, layout))
                         .clip(true)
                         .width(Length::Fixed(layout.inspector_width_px * scale))
                         .height(Fill),
@@ -868,7 +872,7 @@ impl App {
         let layout = &scene.layout;
         let logical_width = scene.size.width / scale.max(0.01);
         let logical_height = scene.size.height / scale.max(0.01);
-        let (_, _, max_timeline) = crate::clamp_layout_values(
+        let (_, _, max_timeline) = clamp_layout_values(
             logical_width,
             logical_height,
             layout.left_width_px,
