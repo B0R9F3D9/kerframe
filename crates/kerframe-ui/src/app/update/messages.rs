@@ -295,10 +295,7 @@ impl App {
                 Task::none()
             }
             Message::TogglePlayback => {
-                if self.active_interactive_edit().is_some_and(|edit| {
-                    edit.kind == kerframe_session::playback::preview_control::InteractiveEditKind::Gizmo
-                }) && !self.transport.is_playing()
-                {
+                if self.is_gizmo_active() && !self.transport.is_playing() {
                     self.preview_controller.cancel_interactions(true);
                 }
                 self.reset_scrub();
@@ -444,9 +441,7 @@ impl App {
             }
             Message::WindowResized(size) => {
                 self.viewport_size = size;
-                if let Some(state) = self.settings_modal.as_mut() {
-                    state.fit_to_window(&self.tokens, self.viewport_size);
-                }
+                self.refit_settings_modal();
                 match self.window {
                     Some(window) => {
                         iced::window::scale_factor(window).map(Message::WindowScaleFactor)

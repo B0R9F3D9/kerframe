@@ -88,6 +88,10 @@ pub(crate) struct ClipDrag {
 }
 
 impl ClipDrag {
+    fn is_group_move(&self) -> bool {
+        !self.is_duplicate() && !self.independent && self.group_ids.len() > 1
+    }
+
     pub(crate) fn is_duplicate(&self) -> bool {
         self.duplicate
             || self.edit.is_some_and(|e| {
@@ -191,7 +195,7 @@ pub(crate) fn compute_clip_move(
     let raw = i128::from(pointer_time) - i128::from(drag.grab_offset_us);
     let proposed = raw.clamp(0, i128::from(max_start)) as TimeUs;
     let tracks = &project.timeline.tracks;
-    let is_group_move = !drag.is_duplicate() && !drag.independent && drag.group_ids.len() > 1;
+    let is_group_move = drag.is_group_move();
     let source_locked = project
         .find_track(&drag.source_track_id)
         .is_some_and(|(_, track)| track.locked);
@@ -304,7 +308,7 @@ fn resolve_move_validity(
             target_track_index,
             timeline_start,
         )
-    } else if !drag.is_duplicate() && !drag.independent && drag.group_ids.len() > 1 {
+    } else if drag.is_group_move() {
         validate_group_move(project, locked_tracks, &drag.group_ids, delta, offset)
     } else {
         validity
@@ -320,7 +324,7 @@ fn new_track_candidate(
     proposed: TimeUs,
     locked_tracks: &BTreeSet<TrackId>,
 ) -> Option<ClipMoveCandidate> {
-    let is_group_move = !drag.is_duplicate() && !drag.independent && drag.group_ids.len() > 1;
+    let is_group_move = drag.is_group_move();
     let source_locked = project
         .find_track(&drag.source_track_id)
         .is_some_and(|(_, track)| track.locked);

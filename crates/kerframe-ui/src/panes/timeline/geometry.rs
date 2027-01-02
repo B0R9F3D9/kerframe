@@ -344,6 +344,10 @@ pub(crate) fn apply_track_heights(
 }
 
 impl TimelineViewport {
+    pub(crate) fn x_to_clamped_time(&self, x: f32) -> TimeUs {
+        self.x_to_time(x).max(0)
+    }
+
     pub fn new(start_us: TimeUs, end_us: TimeUs, width: f32) -> Result<Self, TimelineError> {
         if start_us < 0 || start_us >= end_us || !width.is_finite() || width <= 0.0 {
             return Err(TimelineError::InvalidViewport);

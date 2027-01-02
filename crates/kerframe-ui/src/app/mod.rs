@@ -3,6 +3,7 @@
 use crate::commands::paste_attribute_commands;
 use crate::panes::timeline::display_order;
 use crate::panes::timeline::geometry::apply_track_heights;
+use kerframe_session::playback::preview_control::InteractiveEditKind;
 mod boot;
 mod keymap;
 mod lifecycle;
@@ -253,6 +254,17 @@ pub struct App {
 }
 
 impl App {
+    fn refit_settings_modal(&mut self) {
+        if let Some(state) = self.settings_modal.as_mut() {
+            state.fit_to_window(&self.tokens, self.viewport_size);
+        }
+    }
+
+    fn is_gizmo_active(&self) -> bool {
+        self.active_interactive_edit()
+            .is_some_and(|edit| edit.kind == InteractiveEditKind::Gizmo)
+    }
+
     pub(crate) fn configure_export_bridge(&mut self) {
         let Some(bridge) = self.export_bridge.clone() else {
             return;
@@ -304,9 +316,7 @@ impl App {
             return false;
         }
         self.tokens = tokens;
-        if let Some(state) = self.settings_modal.as_mut() {
-            state.fit_to_window(&self.tokens, self.viewport_size);
-        }
+        self.refit_settings_modal();
         self.theme_generation = self.theme_generation.wrapping_add(1);
         self.settings.theme = theme_id.to_owned();
         self.schedule_settings_save();

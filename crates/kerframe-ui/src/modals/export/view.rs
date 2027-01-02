@@ -115,12 +115,7 @@ fn scroll<'a>(t: &'a Theme, body: View<'a>) -> View<'a> {
     scrollable(body)
         .height(Fill)
         .width(Fill)
-        .direction(scrollable::Direction::Vertical(
-            scrollable::Scrollbar::new()
-                .width(6. * s)
-                .scroller_width(6. * s)
-                .margin(2. * s),
-        ))
+        .direction(style::vertical_scrollbar(s))
         .style(move |theme, status| style::thin_scrollbar(t, theme, status))
         .into()
 }
@@ -238,9 +233,7 @@ fn sidebar<'a>(state: &'a State, t: &'a Theme) -> View<'a> {
         .size(12. * s)
         .padding([7. * s, 8. * s])
         .on_input(M::CustomPresetName)
-        .style(move |_, status| {
-            style::input_text(t, matches!(status, text_input::Status::Focused { .. }))
-        });
+        .style(style::input_text_fn(t));
     let mut tools = column![
         input,
         row![

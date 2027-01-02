@@ -1,6 +1,8 @@
 //! Media assets, media bins and probe/color metadata types.
 
+use std::ffi::OsStr;
 use std::fmt;
+use std::path::Path;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
@@ -318,6 +320,13 @@ pub struct Asset {
 }
 
 impl Asset {
+    #[must_use]
+    pub fn display_file_name(&self) -> Option<&OsStr> {
+        Path::new(&self.relative_path)
+            .file_name()
+            .or_else(|| Path::new(&self.fallback_absolute_path).file_name())
+    }
+
     pub fn new(
         id: AssetId,
         kind: AssetKind,

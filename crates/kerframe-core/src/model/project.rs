@@ -113,6 +113,10 @@ pub(crate) fn normalize_link_groups(project: &mut Project) {
 }
 
 impl Project {
+    pub(crate) fn clip(&self, track: usize, index: usize) -> Option<&Arc<Clip>> {
+        self.timeline.tracks.get(track)?.clips.get(index)
+    }
+
     pub(crate) fn timelines(&self) -> impl Iterator<Item = &Timeline> {
         std::iter::once(&self.timeline).chain(self.compounds.values())
     }

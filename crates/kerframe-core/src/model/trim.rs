@@ -442,10 +442,7 @@ impl Project {
             }
             let (track_index, clip_index) = self.locate_clip(clip_id)?;
             let clip = self
-                .timeline
-                .tracks
-                .get(track_index)
-                .and_then(|track| track.clips.get(clip_index))
+                .clip(track_index, clip_index)
                 .cloned()
                 .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))?;
             targets.push((clip_id.clone(), track_index, clip));

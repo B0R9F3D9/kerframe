@@ -24,12 +24,7 @@ fn scroll<'a>(t: &'a Theme, body: impl Into<View<'a>>) -> iced::widget::Scrollab
     let s = t.ui_scale;
     scrollable(body)
         .height(Fill)
-        .direction(scrollable::Direction::Vertical(
-            scrollable::Scrollbar::new()
-                .width(6. * s)
-                .scroller_width(6. * s)
-                .margin(2. * s),
-        ))
+        .direction(style::vertical_scrollbar(s))
         .style(move |theme, status| style::thin_scrollbar(t, theme, status))
 }
 fn sidebar_search<'a>(a: &'a State, t: &'a Theme) -> View<'a> {
@@ -39,9 +34,7 @@ fn sidebar_search<'a>(a: &'a State, t: &'a Theme) -> View<'a> {
         .on_input(M::Search)
         .size(12. * s)
         .padding(iced::Padding::from([7. * s, 8. * s]).left(28. * s))
-        .style(move |_, status| {
-            style::input_numeric(t, matches!(status, text_input::Status::Focused { .. }))
-        });
+        .style(style::input_numeric_fn(t));
     let search = iced::widget::stack![
         search,
         container(Icon::Search.view(14. * s).color(t.ui.text_muted.to_iced())).padding(8. * s)

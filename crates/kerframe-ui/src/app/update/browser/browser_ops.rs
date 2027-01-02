@@ -171,9 +171,7 @@ impl App {
             .program_transition(on, self.transport.playhead_us())
         {
             ProgramTransition::Enter => {
-                if self.active_interactive_edit().is_some_and(|edit| {
-                    edit.kind == kerframe_session::playback::preview_control::InteractiveEditKind::Gizmo
-                }) {
+                if self.is_gizmo_active() {
                     self.preview_controller.cancel_interactions(true);
                 }
                 self.enter_source_monitor()

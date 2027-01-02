@@ -19,24 +19,16 @@ impl TimelineProgram<'_> {
         let Some(group) = clip.link_group.clone() else {
             return ids;
         };
-        let boundary = if edge == TrimEdge::Start {
-            clip.timeline_start
-        } else {
-            clip.timeline_end()
-        };
+        let boundary = edge.clip_time(clip);
         for track in &project.timeline.tracks {
-            if track.locked || self.locked_tracks.contains(&track.id) {
+            if self.is_track_locked(track) {
                 continue;
             }
             for other in &track.clips {
                 if &other.id == id || other.link_group.as_ref() != Some(&group) {
                     continue;
                 }
-                let other_boundary = if edge == TrimEdge::Start {
-                    other.timeline_start
-                } else {
-                    other.timeline_end()
-                };
+                let other_boundary = edge.clip_time(other);
                 if other_boundary == boundary {
                     ids.push(other.id.clone());
                 }
@@ -130,11 +122,7 @@ impl TimelineProgram<'_> {
         let Some((t, _, c)) = project.find_clip(id) else {
             return (None, None, Vec::new());
         };
-        let original_boundary = if edge == TrimEdge::Start {
-            c.timeline_start
-        } else {
-            c.timeline_end()
-        };
+        let original_boundary = edge.clip_time(c);
         if clamped == original_boundary {
             return (None, None, Vec::new());
         }
@@ -232,8 +220,7 @@ impl TimelineProgram<'_> {
     ) -> Vec<PreviewOverride> {
         let mut group = Vec::new();
         for track in &project.timeline.tracks {
-            if track.locked
-                || self.locked_tracks.contains(&track.id)
+            if self.is_track_locked(track)
                 || (ripple_scope == RippleScope::TrackOnly && &track.id != primary_track)
             {
                 continue;
@@ -286,11 +273,7 @@ impl TimelineProgram<'_> {
         let Some((t, _, c)) = project.find_clip(id) else {
             return (None, None, Vec::new());
         };
-        let original_boundary = if edge == TrimEdge::Start {
-            c.timeline_start
-        } else {
-            c.timeline_end()
-        };
+        let original_boundary = edge.clip_time(c);
         if clamped == original_boundary {
             return (None, None, Vec::new());
         }
@@ -472,8 +455,7 @@ impl TimelineProgram<'_> {
             .filter_map(|id| project.find_clip(id).map(|(track, _, _)| track.id.clone()))
             .collect();
         for (other_index, track) in project.timeline.tracks.iter().enumerate() {
-            if track.locked
-                || self.locked_tracks.contains(&track.id)
+            if self.is_track_locked(track)
                 || (ripple_scope == RippleScope::TrackOnly && !target_tracks.contains(&track.id))
             {
                 continue;

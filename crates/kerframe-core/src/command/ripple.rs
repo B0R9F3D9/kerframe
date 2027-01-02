@@ -39,10 +39,7 @@ pub(super) fn apply_ripple_delete_clips(
         }
         let (track_index, clip_index) = project.locate_clip(clip_id)?;
         let clip = project
-            .timeline
-            .tracks
-            .get(track_index)
-            .and_then(|track| track.clips.get(clip_index))
+            .clip(track_index, clip_index)
             .cloned()
             .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))?;
         targets.push((track_index, clip));

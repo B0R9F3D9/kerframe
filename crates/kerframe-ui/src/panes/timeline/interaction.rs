@@ -215,7 +215,7 @@ impl<'a> TimelineProgram<'a> {
             && let Some(group) = &clip.link_group
         {
             for other_track in &project.timeline.tracks {
-                if other_track.locked || self.locked_tracks.contains(&other_track.id) {
+                if self.is_track_locked(other_track) {
                     continue;
                 }
                 for other in &other_track.clips {

@@ -144,13 +144,10 @@ fn asset_info<'a>(
 ) -> Element<'a, Message> {
     let metadata = &asset.metadata;
     let path = asset_display_path(host, asset);
-    let name = Path::new(&asset.relative_path)
-        .file_name()
-        .or_else(|| Path::new(&asset.fallback_absolute_path).file_name())
-        .map_or_else(
-            || asset_id.to_string(),
-            |name| name.to_string_lossy().into_owned(),
-        );
+    let name = asset.display_file_name().map_or_else(
+        || asset_id.to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
     let online = asset.status == AssetStatus::Online;
     let status_color = if online {
         host.insp_tokens().ui.success.to_iced()

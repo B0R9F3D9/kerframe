@@ -307,6 +307,11 @@ impl SettingsModalState {
         self.errors.insert(field, message.into());
     }
 
+    pub(crate) fn clear_keymap_errors(&mut self) {
+        self.clear_error(SettingsField::KeymapAction);
+        self.clear_error(SettingsField::KeymapChord);
+    }
+
     pub fn clear_error(&mut self, field: SettingsField) {
         self.errors.remove(&field);
     }

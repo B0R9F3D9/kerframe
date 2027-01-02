@@ -48,6 +48,12 @@ struct CellBox {
 }
 
 impl ExplorerListModel<'_> {
+    fn entry_at(&self, row: usize, col: usize) -> Option<usize> {
+        self.indices
+            .get(row * self.columns + col)
+            .map(|&index| index as usize)
+    }
+
     fn theme_fingerprint(&self) -> u64 {
         let ui = &self.tokens.ui;
         let mut hash = self.tokens.ui_scale.to_bits() as u64;
@@ -367,21 +373,21 @@ impl CardListModel for ExplorerListModel<'_> {
         ))
     }
     fn cell_visual(&self, row: usize, col: usize) -> bool {
-        let Some(&index) = self.indices.get(row * self.columns + col) else {
+        let Some(index) = self.entry_at(row, col) else {
             return false;
         };
-        !self.snapshot.is_folder(index as usize) && self.snapshot.kind(index as usize).is_visual()
+        !self.snapshot.is_folder(index) && self.snapshot.kind(index).is_visual()
     }
 
     fn cell_inspectable(&self, row: usize, col: usize) -> bool {
-        let Some(&index) = self.indices.get(row * self.columns + col) else {
+        let Some(index) = self.entry_at(row, col) else {
             return false;
         };
-        !self.snapshot.is_folder(index as usize)
+        !self.snapshot.is_folder(index)
     }
 
     fn cell_ref(&self, row: usize, col: usize) -> Option<CardRef> {
-        let index = *self.indices.get(row * self.columns + col)? as usize;
+        let index = self.entry_at(row, col)?;
         if self.snapshot.is_folder(index) {
             return None;
         }
@@ -462,7 +468,7 @@ impl CardListModel for ExplorerListModel<'_> {
     }
 
     fn activate(&self, row: usize, col: usize, double: bool, _point: Point) -> Option<Message> {
-        let index = *self.indices.get(row * self.columns + col)? as usize;
+        let index = self.entry_at(row, col)?;
         let path = self.snapshot.path(index);
         if self.snapshot.is_folder(index) {
             return Some(Message::Browser(Event::Browse(path)));
@@ -488,7 +494,7 @@ impl CardListModel for ExplorerListModel<'_> {
     }
 
     fn drag(&self, row: usize, col: usize) -> Option<DragPayload> {
-        let index = *self.indices.get(row * self.columns + col)? as usize;
+        let index = self.entry_at(row, col)?;
         if self.snapshot.is_folder(index) {
             return None;
         }

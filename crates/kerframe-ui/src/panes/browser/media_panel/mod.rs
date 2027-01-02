@@ -47,6 +47,10 @@ pub(crate) struct MediaListModel<'a> {
 }
 
 impl MediaListModel<'_> {
+    fn media_cell(&self, row: usize, col: usize) -> Option<&MediaCell> {
+        self.rows.rows.get(row)?.cells.get(col)
+    }
+
     fn theme_fingerprint(&self) -> u64 {
         let ui = &self.tokens.ui;
         let mut hash = self.tokens.ui_scale.to_bits() as u64;
@@ -596,7 +600,7 @@ impl CardListModel for MediaListModel<'_> {
     }
 
     fn cell_ref(&self, row: usize, col: usize) -> Option<CardRef> {
-        let cell = self.rows.rows.get(row)?.cells.get(col)?;
+        let cell = self.media_cell(row, col)?;
         let MediaCell::Asset(id) = cell else {
             return None;
         };
@@ -670,7 +674,7 @@ impl CardListModel for MediaListModel<'_> {
     }
 
     fn activate(&self, row: usize, col: usize, double: bool, _point: Point) -> Option<Message> {
-        let cell = self.rows.rows.get(row)?.cells.get(col)?;
+        let cell = self.media_cell(row, col)?;
         match cell {
             MediaCell::Bin(id) => (!double).then(|| Message::SelectBin(id.clone())),
             MediaCell::Asset(id) => Some(if double {
@@ -682,7 +686,7 @@ impl CardListModel for MediaListModel<'_> {
     }
 
     fn right_click(&self, row: usize, col: usize, point: Point) -> Option<Message> {
-        let cell = self.rows.rows.get(row)?.cells.get(col)?;
+        let cell = self.media_cell(row, col)?;
         let target = match cell {
             MediaCell::Bin(id) => MediaMenuTarget::Bin(id.clone()),
             MediaCell::Asset(id) => MediaMenuTarget::Asset(id.clone()),
@@ -695,7 +699,7 @@ impl CardListModel for MediaListModel<'_> {
     }
 
     fn drag(&self, row: usize, col: usize) -> Option<DragPayload> {
-        let cell = self.rows.rows.get(row)?.cells.get(col)?;
+        let cell = self.media_cell(row, col)?;
         match cell {
             MediaCell::Asset(id) => Some(DragPayload::Asset(id.clone())),
             MediaCell::Bin(_) => None,
@@ -806,9 +810,8 @@ pub(crate) fn plan_relink(
 }
 
 fn asset_file_name(asset: &Asset) -> String {
-    Path::new(&asset.relative_path)
-        .file_name()
-        .or_else(|| Path::new(&asset.fallback_absolute_path).file_name())
+    asset
+        .display_file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default()
 }

@@ -142,7 +142,7 @@ impl canvas::Program<Message> for DropTarget<'_> {
                         .timeline
                         .tracks
                         .get(geometry.track_index_at_y(pos.y));
-                    let raw_time = viewport.x_to_time(pos.x).max(0);
+                    let raw_time = viewport.x_to_clamped_time(pos.x);
                     Destination::Timeline(
                         snap_drop_time(
                             target.project,
@@ -212,7 +212,7 @@ impl canvas::Program<Message> for DropTarget<'_> {
                     target.playhead_us,
                     &viewport,
                     bounds.width,
-                    viewport.x_to_time(pos.x).max(0),
+                    viewport.x_to_clamped_time(pos.x),
                 );
                 let guide_x = viewport.time_to_x(snapped).clamp(0.0, bounds.width);
                 frame.fill_rectangle(

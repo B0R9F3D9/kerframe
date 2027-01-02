@@ -1,5 +1,6 @@
 //! Pure `iced` style functions driven exclusively by [`ThemeTokens`].
 
+use iced::widget::scrollable;
 use iced::widget::{Row, button, container, pick_list, slider, text, text_input, toggler, tooltip};
 use iced::{Alignment, Background, Border, Element, Fill, Shadow};
 
@@ -347,6 +348,28 @@ pub fn segmented_item(tokens: &ThemeTokens, active: bool) -> container::Style {
     )
 }
 
+pub fn input_numeric_fn(
+    tokens: &ThemeTokens,
+) -> impl Fn(&iced::Theme, text_input::Status) -> text_input::Style + '_ {
+    move |_, status| input_numeric(tokens, matches!(status, text_input::Status::Focused { .. }))
+}
+
+pub fn input_text_fn(
+    tokens: &ThemeTokens,
+) -> impl Fn(&iced::Theme, text_input::Status) -> text_input::Style + '_ {
+    move |_, status| input_text(tokens, matches!(status, text_input::Status::Focused { .. }))
+}
+
+#[must_use]
+pub fn vertical_scrollbar(scale: f32) -> scrollable::Direction {
+    scrollable::Direction::Vertical(
+        scrollable::Scrollbar::new()
+            .width(6. * scale)
+            .scroller_width(6. * scale)
+            .margin(2. * scale),
+    )
+}
+
 #[must_use]
 pub fn input_text(tokens: &ThemeTokens, focused: bool) -> text_input::Style {
     let ui: &UiTokens = &tokens.ui;
@@ -426,9 +449,9 @@ pub fn pick_list_style(tokens: &ThemeTokens, highlighted: bool) -> pick_list::St
 pub fn thin_scrollbar(
     t: &ThemeTokens,
     theme: &iced::Theme,
-    status: iced::widget::scrollable::Status,
-) -> iced::widget::scrollable::Style {
-    use iced::widget::scrollable::{self, Status};
+    status: scrollable::Status,
+) -> scrollable::Style {
+    use scrollable::Status;
     let mut style = scrollable::default(theme, status);
     let background = match status {
         Status::Dragged { .. } => t.ui.text_muted.to_iced(),

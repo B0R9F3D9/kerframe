@@ -19,6 +19,16 @@ pub enum TrimEdge {
     End,
 }
 
+impl TrimEdge {
+    #[must_use]
+    pub fn clip_time(self, clip: &Clip) -> TimeUs {
+        match self {
+            Self::Start => clip.timeline_start,
+            Self::End => clip.timeline_end(),
+        }
+    }
+}
+
 /// Upper bound accepted for `Constant.speed` and `SpeedCurve` knots to keep time arithmetic finite.
 pub const MAX_CLIP_SPEED: f64 = 1000.0;
 

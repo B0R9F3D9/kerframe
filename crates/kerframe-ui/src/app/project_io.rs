@@ -71,6 +71,20 @@ fn load_task(
 }
 
 impl App {
+    fn bump_save_generation(&mut self) {
+        self.save_generation = self.save_generation.wrapping_add(1);
+        self.save_latest
+            .store(self.save_generation, Ordering::SeqCst);
+    }
+
+    fn set_project_path(&mut self, path: &Path) {
+        self.project_path = Some(path.to_path_buf());
+        self.project_dir = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+    }
+
     /// Enables production config persistence for `settings.json` and `ui_layout.json`.
     /// Tests never call this unless they pass isolated temporary paths.
     pub fn enable_persistence_paths(
@@ -177,9 +191,7 @@ impl App {
     }
 
     pub(crate) fn invalidate_in_flight_saves(&mut self) {
-        self.save_generation = self.save_generation.wrapping_add(1);
-        self.save_latest
-            .store(self.save_generation, Ordering::SeqCst);
+        self.bump_save_generation();
     }
 
     pub(crate) fn record_recent(&mut self, path: PathBuf) {
@@ -305,9 +317,8 @@ impl App {
         path: PathBuf,
         pending_intent: Option<DestructiveIntent>,
     ) -> Task<Message> {
-        self.save_generation = self.save_generation.wrapping_add(1);
+        self.bump_save_generation();
         let token = self.save_generation;
-        self.save_latest.store(token, Ordering::SeqCst);
         self.pending_destructive = pending_intent;
         let snapshot = Arc::clone(&self.snapshot);
         let revision = snapshot.revision();
@@ -406,11 +417,7 @@ impl App {
         match result {
             Ok(()) => {
                 let save_as = self.project_path.as_ref() != Some(&path);
-                self.project_path = Some(path.clone());
-                self.project_dir = path
-                    .parent()
-                    .filter(|parent| !parent.as_os_str().is_empty())
-                    .map(Path::to_path_buf);
+                self.set_project_path(&path);
                 self.recovered = false;
                 self.notify_autosave_saved(&project, &path, revision);
                 self.saved_project = Some(*project);
@@ -461,11 +468,7 @@ impl App {
                 let saved = project.clone();
                 match self.load_project(project) {
                     Ok(_snapshot) => {
-                        self.project_path = Some(path.clone());
-                        self.project_dir = path
-                            .parent()
-                            .filter(|parent| !parent.as_os_str().is_empty())
-                            .map(Path::to_path_buf);
+                        self.set_project_path(&path);
                         self.saved_project = Some(saved);
                         self.show_welcome = false;
                         self.action_error = None;

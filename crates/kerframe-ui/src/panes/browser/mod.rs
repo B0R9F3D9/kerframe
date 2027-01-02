@@ -590,7 +590,7 @@ impl Browser {
         if !self.source_scrubbing.load(Ordering::Acquire) {
             self.resume_after_scrub = playing;
         }
-        src.pos = time.clamp(0, src.len.saturating_sub(1).max(0));
+        src.pos = src.clamp_time(time);
         self.source_scrubbing.store(true, Ordering::Release);
         Some(src.pos)
     }
@@ -618,7 +618,7 @@ impl Browser {
     pub(crate) fn step_source(&mut self, delta: i64, playhead: TimeUs) -> Option<i64> {
         let src = self.source.as_mut()?;
         if self.active {
-            src.pos = playhead.clamp(0, src.len.saturating_sub(1).max(0));
+            src.pos = src.clamp_time(playhead);
         }
         let frame_us = src
             .snapshot
@@ -694,7 +694,7 @@ impl Browser {
     pub(crate) fn prepare_source_monitor(&mut self) -> Option<(Arc<ProjectSnapshot>, i64, i64)> {
         let src = self.source.as_mut()?;
         let snapshot = Arc::clone(&src.snapshot);
-        let pos = src.pos.clamp(0, src.len.saturating_sub(1).max(0));
+        let pos = src.clamp_time(src.pos);
         src.pos = pos;
         let len = src.len;
         self.resume_after_scrub = false;
@@ -703,7 +703,7 @@ impl Browser {
 
     pub(crate) fn finish_program_monitor(&mut self, playhead: TimeUs) -> TimeUs {
         if let Some(src) = &mut self.source {
-            src.pos = playhead.clamp(0, src.len.saturating_sub(1).max(0));
+            src.pos = src.clamp_time(playhead);
         }
         self.active = false;
         self.source_scrubbing.store(false, Ordering::Release);
@@ -920,7 +920,7 @@ impl Browser {
         if self.active
             && let Some(src) = &mut self.source
         {
-            src.pos = playhead.clamp(0, src.len.saturating_sub(1).max(0));
+            src.pos = src.clamp_time(playhead);
         }
     }
 
@@ -940,7 +940,7 @@ impl Browser {
         let Some(src) = &mut self.source else {
             return false;
         };
-        src.pos = playhead.clamp(0, src.len.saturating_sub(1).max(0));
+        src.pos = src.clamp_time(playhead);
         src.mark(action);
         true
     }
@@ -979,6 +979,10 @@ fn browser_source_len(source: &Source) -> i64 {
 }
 
 impl Source {
+    fn clamp_time(&self, time: i64) -> i64 {
+        time.clamp(0, self.len.saturating_sub(1).max(0))
+    }
+
     pub(crate) fn still(&self) -> bool {
         self.asset.kind == AssetKind::Image
     }

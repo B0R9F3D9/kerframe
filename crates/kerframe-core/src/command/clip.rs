@@ -495,10 +495,7 @@ pub(super) fn apply_trim_clip(
 ) -> Result<(), CoreError> {
     let (track_index, clip_index) = project.locate_clip(clip_id)?;
     let original = project
-        .timeline
-        .tracks
-        .get(track_index)
-        .and_then(|track| track.clips.get(clip_index))
+        .clip(track_index, clip_index)
         .cloned()
         .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))?;
     let trimmed = project.trim_clip_preview(&original, edge, new_boundary)?;
@@ -646,10 +643,7 @@ pub(super) fn apply_add_effect(
     ensure_effect_id_unique(project, &effect.id)?;
     let (track_index, clip_index) = project.locate_clip(clip_id)?;
     let clip = project
-        .timeline
-        .tracks
-        .get(track_index)
-        .and_then(|track| track.clips.get(clip_index))
+        .clip(track_index, clip_index)
         .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))?;
     effect.validate(clip.duration)?;
     let insert_at = index.unwrap_or(clip.effects.len());

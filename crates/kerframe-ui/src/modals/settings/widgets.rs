@@ -118,9 +118,7 @@ pub(crate) fn input<'a>(a: &'a State, t: &'a Theme, f: F, hint: &str, width: f32
         .padding([6. * s, 8. * s])
         .width(width * s)
         .on_input(move |v| M::TextChanged(f, v))
-        .style(move |_, status| {
-            style::input_numeric(t, matches!(status, text_input::Status::Focused { .. }))
-        });
+        .style(style::input_numeric_fn(t));
     let field = if f == F::McpLoopbackPort {
         field.on_submit(M::CommitMcpPort(a.text(f).to_owned()))
     } else {
@@ -237,9 +235,7 @@ pub(crate) fn numeric_stepper<'a>(
         .font(fonts::GEIST_MONO)
         .align_x(iced::alignment::Horizontal::Center)
         .on_input(move |v| M::TextChanged(f, v))
-        .style(move |_, status| {
-            style::input_numeric(t, matches!(status, text_input::Status::Focused { .. }))
-        });
+        .style(style::input_numeric_fn(t));
     let controls = row![
         key(Icon::Minus, false),
         field,

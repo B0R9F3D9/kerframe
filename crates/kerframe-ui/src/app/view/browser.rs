@@ -758,9 +758,8 @@ impl App {
         if asset.kind.is_visual() {
             return None;
         }
-        let name = Path::new(&asset.relative_path)
-            .file_name()
-            .or_else(|| Path::new(&asset.fallback_absolute_path).file_name())
+        let name = asset
+            .display_file_name()
             .unwrap_or_default()
             .to_string_lossy();
         let info = asset

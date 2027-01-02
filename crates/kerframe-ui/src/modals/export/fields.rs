@@ -274,9 +274,7 @@ impl<'a> Form<'a> {
             text_input(placeholder, value)
                 .size(12. * s)
                 .padding([6. * s, 8. * s])
-                .style(move |_, status| {
-                    style::input_text(t, matches!(status, text_input::Status::Focused { .. }))
-                })
+                .style(style::input_text_fn(t))
         };
         let file = self
             .line()

@@ -55,7 +55,7 @@ pub(crate) fn handle_inspector_submit_text(
 }
 
 pub(crate) fn handle_inspector_cancel_text(host: &mut impl InspectorHost, field: &InspectorField) {
-    host.insp_inspector_mut().cancel_edit(&field.key());
+    host.insp_inspector_mut().clear_edit(&field.key());
 }
 
 pub(crate) fn handle_inspector_commit(
@@ -67,7 +67,7 @@ pub(crate) fn handle_inspector_commit(
     let Some(command) = field.command(host.insp_snapshot().project(), value) else {
         clear_inspector_live_preview(host, field);
         host.insp_preview_controller().cancel_interactions(true);
-        host.insp_inspector_mut().finish_edit(&field.key());
+        host.insp_inspector_mut().clear_edit(&field.key());
         return;
     };
     let transaction = Transaction::new(field.label(), EditSource::Human, vec![command]);
@@ -78,9 +78,9 @@ pub(crate) fn handle_inspector_commit(
     };
     clear_inspector_live_preview(host, field);
     if result.is_ok() {
-        host.insp_inspector_mut().finish_edit(&field.key());
+        host.insp_inspector_mut().clear_edit(&field.key());
     } else {
-        host.insp_inspector_mut().finish_edit(&field.key());
+        host.insp_inspector_mut().clear_edit(&field.key());
         host.insp_preview_controller().cancel_interactions(true);
     }
 }

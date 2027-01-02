@@ -119,9 +119,7 @@ pub fn color_field_row<'a, M: 'a + Clone, Target: PickerTarget>(
         .on_submit((on_event)(ColorPickerEvent::HexFieldSubmit {
             target: submit_target,
         }))
-        .style(move |_, status| {
-            style::input_numeric(tokens, matches!(status, text_input::Status::Focused { .. }))
-        });
+        .style(style::input_numeric_fn(tokens));
     let reset: Element<'a, M> = if rgba_differs(color, target.default_color()) {
         let reset_events = Arc::clone(&on_event);
         let reset_target = target.clone();
@@ -302,9 +300,7 @@ fn picker_compare_row<'a, M: 'a + Clone, Target: PickerTarget, Token>(
         .padding([2. * s, 5. * s])
         .on_input(move |text| (hex_events)(ColorPickerEvent::HexInput(text)))
         .on_submit((on_event)(ColorPickerEvent::HexSubmit))
-        .style(move |_, status| {
-            style::input_numeric(tokens, matches!(status, text_input::Status::Focused { .. }))
-        });
+        .style(style::input_numeric_fn(tokens));
     let mode_events = Arc::clone(&on_event);
     let mode_button = button(
         text(picker.channel_mode.label())
@@ -357,9 +353,7 @@ fn picker_channel_row<'a, M: 'a + Clone, Target: PickerTarget, Token>(
                 })
             })
             .on_submit((on_event)(ColorPickerEvent::ChannelTextSubmit { channel }))
-            .style(move |_, status| {
-                style::input_numeric(tokens, matches!(status, text_input::Status::Focused { .. }))
-            })
+            .style(style::input_numeric_fn(tokens))
             .into();
         let field: Element<'a, M> = Element::new(ChannelField::new(
             tokens,
