@@ -791,10 +791,7 @@ fn fingerprint_key(source: &Path) -> Result<[u8; 32], MediaError> {
 
 fn hash_fingerprint(identity: &SourceFingerprint) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
-    h.update(&identity.size.to_le_bytes());
-    h.update(&identity.mtime_ns.to_le_bytes());
-    h.update(&identity.dev.to_le_bytes());
-    h.update(&identity.ino.to_le_bytes());
+    identity.hash_metadata(&mut h);
     *h.finalize().as_bytes()
 }
 

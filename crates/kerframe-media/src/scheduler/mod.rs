@@ -130,6 +130,12 @@ struct QueuedRequest {
     reply: Sender<Result<FrameSet, MediaError>>,
 }
 
+impl QueuedRequest {
+    fn is_preemptible(&self) -> bool {
+        self.request.latest_wins || self.request.priority == MediaPriority::PlaybackPrefetch
+    }
+}
+
 struct ActiveRequest {
     id: u64,
     priority: MediaPriority,
@@ -148,8 +154,7 @@ struct WorkerQueue {
 impl WorkerQueue {
     fn preempt(&mut self, id: u64, priority: MediaPriority, counters: &Counters) {
         self.pending.retain(|old| {
-            let cancellable =
-                old.request.latest_wins || old.request.priority == MediaPriority::PlaybackPrefetch;
+            let cancellable = old.is_preemptible();
             if old.id >= id || !cancellable || old.request.priority > priority {
                 return true;
             }
@@ -437,20 +442,24 @@ impl MediaScheduler {
         // and cancel its waiter so callers observe the newest submission. Independent
         // non-cancellable waiters keep their own queued entry.
         if let Some(existing_index) = queue.pending.iter().position(|old| {
-            (old.request.latest_wins || old.request.priority == MediaPriority::PlaybackPrefetch)
+            old.is_preemptible()
                 && old.request.target_pts_us == request.target_pts_us
                 && old.request.mode == request.mode
                 && old.request.offsets == request.offsets
                 && old.request.priority == request.priority
         }) && let Some(old) = queue.pending.remove(existing_index)
         {
-            old.cancel.store(true, Ordering::Release);
-            Counters::inc(&self.inner.counters.superseded);
-            Counters::inc(&self.inner.counters.cancelled);
-            let _ = old.reply.try_send(Err(MediaError::Cancelled(
-                "superseded duplicate".to_owned(),
-            )));
+            self.cancel_pending(&old, "superseded duplicate");
         }
+    }
+
+    fn cancel_pending(&self, queued: &QueuedRequest, reason: &str) {
+        queued.cancel.store(true, Ordering::Release);
+        Counters::inc(&self.inner.counters.superseded);
+        Counters::inc(&self.inner.counters.cancelled);
+        let _ = queued
+            .reply
+            .try_send(Err(MediaError::Cancelled(reason.to_owned())));
     }
 
     fn evict_stale_prefetch(&self, queue: &mut WorkerQueue, request: &MediaRequest) {
@@ -478,12 +487,7 @@ impl MediaScheduler {
                     old.request.target_pts_us > cutoff
                 };
             if stale {
-                old.cancel.store(true, Ordering::Release);
-                Counters::inc(&self.inner.counters.superseded);
-                Counters::inc(&self.inner.counters.cancelled);
-                let _ = old.reply.try_send(Err(MediaError::Cancelled(
-                    "stale playback prefetch behind foreground frame".to_owned(),
-                )));
+                self.cancel_pending(&old, "stale playback prefetch behind foreground frame");
             } else {
                 retained.push_back(old);
             }
@@ -497,12 +501,7 @@ impl MediaScheduler {
                 break;
             };
             if let Some(evicted) = queue.pending.remove(evict_index) {
-                evicted.cancel.store(true, Ordering::Release);
-                Counters::inc(&self.inner.counters.superseded);
-                Counters::inc(&self.inner.counters.cancelled);
-                let _ = evicted.reply.try_send(Err(MediaError::Cancelled(
-                    "evicted by bounded per-stream queue".to_owned(),
-                )));
+                self.cancel_pending(&evicted, "evicted by bounded per-stream queue");
             }
         }
     }
@@ -1118,8 +1117,7 @@ fn worker_loop(
             queue.current = Some(ActiveRequest {
                 id: queued.id,
                 priority: queued.request.priority,
-                cancel_on_preempt: queued.request.latest_wins
-                    || queued.request.priority == MediaPriority::PlaybackPrefetch,
+                cancel_on_preempt: queued.is_preemptible(),
                 cancel: Arc::clone(&queued.cancel),
             });
             queued

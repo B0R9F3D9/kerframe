@@ -292,14 +292,7 @@ pub fn preload_codec_cache(identity: &CodecProbeIdentity, cache_path: &Path) -> 
     let Some(report) = read_cache(cache_path, identity) else {
         return false;
     };
-    install_encoder_snapshot(&report.encoders);
-    install_decoder_rejections(
-        report
-            .decoders
-            .iter()
-            .filter(|decoder| !decoder.available)
-            .map(|decoder| decoder.id.clone()),
-    );
+    apply_codec_report(&report);
     true
 }
 
@@ -360,14 +353,7 @@ pub fn spawn_codec_probe_with_refresh(
             if thread_cancel.load(Ordering::Relaxed) {
                 return;
             }
-            install_encoder_snapshot(&report.encoders);
-            install_decoder_rejections(
-                report
-                    .decoders
-                    .iter()
-                    .filter(|decoder| !decoder.available)
-                    .map(|decoder| decoder.id.clone()),
-            );
+            apply_codec_report(&report);
             tracing::debug!(
                 from_cache = report.from_cache,
                 encoders = ?report.encoders,
@@ -448,6 +434,17 @@ fn read_entry(path: &Path) -> Option<CacheEntry> {
         return None;
     }
     Some(entry)
+}
+
+fn apply_codec_report(report: &CodecProbeReport) {
+    install_encoder_snapshot(&report.encoders);
+    install_decoder_rejections(
+        report
+            .decoders
+            .iter()
+            .filter(|decoder| !decoder.available)
+            .map(|decoder| decoder.id.clone()),
+    );
 }
 
 fn report_matches_catalog(report: &CodecProbeReport) -> bool {

@@ -276,9 +276,7 @@ impl FrameCache {
             return;
         }
         let size = frame_payload_bytes(&frame);
-        if let Some(index) = self.map.get(&key).copied() {
-            self.remove_entry(index, false);
-        }
+        self.remove(&key);
         if self.config.max_bytes > 0 && size > self.config.max_bytes {
             return;
         }
@@ -317,9 +315,7 @@ impl FrameCache {
             .cloned()
             .collect();
         for key in keys {
-            if let Some(index) = self.map.get(&key).copied() {
-                self.remove_entry(index, false);
-            }
+            self.remove(&key);
         }
     }
 

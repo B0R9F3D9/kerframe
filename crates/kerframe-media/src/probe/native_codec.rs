@@ -231,13 +231,12 @@ fn validate_profile(
     open_profile_context(codec, id, profile, format, hardware)
 }
 
-fn open_profile_context(
+fn create_probe_encoder(
     codec: &AVCodec,
     id: &str,
-    profile: &str,
     sw_format: ffi::AVPixelFormat,
     hardware: Option<HwProbe<'_>>,
-) -> Result<(), String> {
+) -> AVCodecContext {
     let mut encoder = AVCodecContext::new(codec);
     encoder.set_width(SIZE);
     encoder.set_height(SIZE);
@@ -251,6 +250,17 @@ fn open_profile_context(
     unsafe {
         (*encoder.as_mut_ptr()).thread_count = 1;
     }
+    encoder
+}
+
+fn open_profile_context(
+    codec: &AVCodec,
+    id: &str,
+    profile: &str,
+    sw_format: ffi::AVPixelFormat,
+    hardware: Option<HwProbe<'_>>,
+) -> Result<(), String> {
+    let mut encoder = create_probe_encoder(codec, id, sw_format, hardware);
     if let Some((device, hw_format, name)) = hardware {
         let device = AVHWDeviceContext::create(device, name, None, 0)
             .map_err(|error| format!("device creation failed: {error}"))?;
@@ -289,19 +299,7 @@ fn encode_sample(
     sw_format: ffi::AVPixelFormat,
     hardware: Option<HwProbe<'_>>,
 ) -> Result<AVCodecParameters, String> {
-    let mut encoder = AVCodecContext::new(codec);
-    encoder.set_width(SIZE);
-    encoder.set_height(SIZE);
-    encoder.set_framerate(AVRational { num: 30, den: 1 });
-    encoder.set_time_base(SMOKE_TIME_BASE);
-    encoder.set_bit_rate(if id == "libsvtav1" { 0 } else { 800_000 });
-    encoder.set_gop_size(30);
-    encoder.set_max_b_frames(0);
-    encoder.set_pix_fmt(hardware.map_or(sw_format, |(_, format, _)| format));
-    // SAFETY: this is a fresh, exclusive context before avcodec_open2.
-    unsafe {
-        (*encoder.as_mut_ptr()).thread_count = 1;
-    }
+    let mut encoder = create_probe_encoder(codec, id, sw_format, hardware);
     let mut frame =
         black_frame(sw_format).map_err(|error| format!("frame preparation failed: {error}"))?;
     if let Some((device, hw_format, name)) = hardware {

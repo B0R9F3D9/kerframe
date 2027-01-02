@@ -673,10 +673,7 @@ pub(crate) fn source_fingerprint_id(fingerprint: &SourceFingerprint) -> AssetFin
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"kerframe-asset-fingerprint-v1");
     hasher.update(fingerprint.path.as_bytes());
-    hasher.update(&fingerprint.size.to_le_bytes());
-    hasher.update(&fingerprint.mtime_ns.to_le_bytes());
-    hasher.update(&fingerprint.dev.to_le_bytes());
-    hasher.update(&fingerprint.ino.to_le_bytes());
+    fingerprint.hash_metadata(&mut hasher);
     let digest = hasher.finalize();
     let mut bytes = [0u8; 8];
     bytes.copy_from_slice(&digest.as_bytes()[..8]);
@@ -704,12 +701,21 @@ impl SourceFingerprint {
 }
 
 /// Reads filesystem metadata for `path` into a [`SourceFingerprint`].
+impl SourceFingerprint {
+    pub(crate) fn hash_metadata(&self, hasher: &mut blake3::Hasher) {
+        hasher.update(&self.size.to_le_bytes());
+        hasher.update(&self.mtime_ns.to_le_bytes());
+        hasher.update(&self.dev.to_le_bytes());
+        hasher.update(&self.ino.to_le_bytes());
+    }
+}
+
 pub(crate) fn fingerprint_file(path: &Path) -> Option<SourceFingerprint> {
     let metadata = std::fs::metadata(path).ok()?;
     Some(fingerprint_from_metadata(path, &metadata))
 }
 
-fn fingerprint_from_metadata(path: &Path, metadata: &std::fs::Metadata) -> SourceFingerprint {
+pub(crate) fn metadata_stamp(metadata: &std::fs::Metadata) -> (i64, u64, u64) {
     #[cfg(unix)]
     let (mtime_ns, dev, ino) = {
         use std::os::unix::fs::MetadataExt as _;
@@ -731,6 +737,11 @@ fn fingerprint_from_metadata(path: &Path, metadata: &std::fs::Metadata) -> Sourc
             .unwrap_or(0);
         (nanos, 0u64, 0u64)
     };
+    (mtime_ns, dev, ino)
+}
+
+fn fingerprint_from_metadata(path: &Path, metadata: &std::fs::Metadata) -> SourceFingerprint {
+    let (mtime_ns, dev, ino) = metadata_stamp(metadata);
     SourceFingerprint {
         path: path.to_string_lossy().into_owned(),
         size: metadata.len(),

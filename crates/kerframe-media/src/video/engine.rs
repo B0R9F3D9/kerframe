@@ -43,6 +43,7 @@ use crate::audio::peaks::peaks_cache_path_in;
 use crate::audio::peaks::spawn_peaks_generation_in;
 use crate::ffmpeg_util::check_cancel;
 use crate::paths::asset_path_candidates;
+use crate::paths::metadata_stamp;
 use crate::paths::parent_dir;
 use crate::video::hwaccel::merge_fallback_reason;
 use crate::video::parallelism::available_cpus;
@@ -125,28 +126,7 @@ struct DirStamp {
 
 fn dir_stamp(path: &Path) -> Option<DirStamp> {
     let metadata = std::fs::metadata(path).ok()?;
-    #[cfg(unix)]
-    let (mtime_ns, dev, ino) = {
-        use std::os::unix::fs::MetadataExt as _;
-        (
-            metadata
-                .mtime()
-                .saturating_mul(1_000_000_000)
-                .saturating_add(metadata.mtime_nsec()),
-            metadata.dev(),
-            metadata.ino(),
-        )
-    };
-    #[cfg(not(unix))]
-    let (mtime_ns, dev, ino) = {
-        let nanos = metadata
-            .modified()
-            .ok()
-            .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|duration| i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX))
-            .unwrap_or(0);
-        (nanos, 0u64, 0u64)
-    };
+    let (mtime_ns, dev, ino) = metadata_stamp(&metadata);
     Some(DirStamp {
         mtime_ns,
         len: metadata.len(),
@@ -515,11 +495,7 @@ impl MediaEngine {
             AssetKind::Image => {
                 let path = resolve_asset_file_in(asset, self.project_dir.as_deref())
                     .ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))?;
-                let fingerprint = fingerprint_file(&path)
-                    .ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))?;
-                if self.update_source_stamp(&asset.id, SourceStamp::File(fingerprint.clone())) {
-                    self.invalidate_asset_media(&asset.id);
-                }
+                let fingerprint = self.refresh_fingerprint(&asset.id, &path)?;
                 let key: FrameCacheKey = (asset.id.clone(), 0);
                 if let Some(frame) = self
                     .cache
@@ -585,12 +561,21 @@ impl MediaEngine {
     ) -> Result<(PathBuf, SourceFingerprint), MediaError> {
         let path = resolve_asset_file_in(asset, self.project_dir.as_deref())
             .ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))?;
-        let fingerprint =
-            fingerprint_file(&path).ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))?;
-        if self.update_source_stamp(&asset.id, SourceStamp::File(fingerprint.clone())) {
-            self.invalidate_asset_media(&asset.id);
-        }
+        let fingerprint = self.refresh_fingerprint(&asset.id, &path)?;
         Ok((path, fingerprint))
+    }
+
+    fn refresh_fingerprint(
+        &mut self,
+        asset: &AssetId,
+        path: &Path,
+    ) -> Result<SourceFingerprint, MediaError> {
+        let fingerprint =
+            fingerprint_file(path).ok_or_else(|| MediaError::AssetOffline(asset.clone()))?;
+        if self.update_source_stamp(asset, SourceStamp::File(fingerprint.clone())) {
+            self.invalidate_asset_media(asset);
+        }
+        Ok(fingerprint)
     }
 
     fn invalidate_asset_media(&mut self, asset_id: &AssetId) {

@@ -7,6 +7,8 @@ use crate::ffmpeg_util::check_cancel;
 use crate::ffmpeg_util::frame_raw_pts;
 use crate::ffmpeg_util::packet_is_keyframe;
 use crate::ffmpeg_util::sane_time_base;
+use crate::ffmpeg_util::stream_base_us;
+use crate::ffmpeg_util::video_stream;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -29,10 +31,7 @@ use crate::packet_ring::{
     PACKET_RING_WINDOW_US, PacketRingCursor, SharedPacketRing, SharedPacketRingCache,
 };
 use crate::paths::{SourceFingerprint, open_media_input};
-use crate::util::{
-    base_stream_ts, container_base_us, normalized_pts_us, seek_target_ts, stream_start_us,
-    stream_ts_to_us,
-};
+use crate::util::{base_stream_ts, normalized_pts_us, seek_target_ts, stream_ts_to_us};
 use crate::video::frame_convert::video_frame_from_av_frame;
 use crate::video::hwaccel::{
     HwDecodeLease, HwDecodeLimiter, HwDeviceCache, open_video_decoder, resolve_hw_policy,
@@ -154,13 +153,7 @@ fn resolve_session_streams(
     let primary_stream_index = select_video_stream(streams)
         .map(|stream| stream.index)
         .unwrap_or(-1);
-    let picked = match requested_stream {
-        Some(index) => streams.iter().find(|stream| {
-            u32::try_from(stream.index).ok() == Some(index)
-                && stream.codecpar().codec_type == ffi::AVMEDIA_TYPE_VIDEO
-        }),
-        None => select_video_stream(streams),
-    };
+    let picked = video_stream(streams, requested_stream);
     let Some(stream) = picked else {
         return Err(MediaError::Decode(format!(
             "{} has no video stream",
@@ -168,11 +161,7 @@ fn resolve_session_streams(
         )));
     };
     let time_base = sane_time_base(stream.time_base);
-    let starts_us: Vec<Option<TimeUs>> = streams
-        .iter()
-        .map(|candidate| stream_start_us(candidate.start_time, sane_time_base(candidate.time_base)))
-        .collect();
-    let base_us = container_base_us(format_start_time, starts_us);
+    let base_us = stream_base_us(format_start_time, streams);
     let base_ts = base_stream_ts(base_us, time_base);
     let stream_start_ts = if stream.start_time != ffi::AV_NOPTS_VALUE {
         stream.start_time
@@ -479,23 +468,11 @@ impl VideoSession {
             }
             self.ring_cursor = result.cursor.or(Some(cursor));
             self.ring_eof = result.eof;
-            let mut end_us = self.packet_window_end_us.unwrap_or(fetch_target);
-            let packet_count = result.window.packets.len();
-            for packet in result.window.packets {
-                let raw = if packet.pts != ffi::AV_NOPTS_VALUE {
-                    packet.pts
-                } else {
-                    packet.dts
-                };
-                if raw != ffi::AV_NOPTS_VALUE {
-                    let pts_us =
-                        normalized_pts_us(stream_ts_to_us(raw, self.time_base), self.base_us);
-                    end_us = end_us.max(pts_us);
-                }
-                self.packet_queue.push_back(packet);
-            }
-            self.packet_window_end_us = Some(end_us);
-            self.ring_fetch_target_us = end_us.saturating_add(1);
+            let packet_count = self.enqueue_window_packets(
+                result.window.packets,
+                self.packet_window_end_us.unwrap_or(fetch_target),
+            );
+
             if let Some(packet) = self.packet_queue.pop_front() {
                 return Ok(Some(packet));
             }
@@ -509,6 +486,25 @@ impl VideoSession {
     /// Loads the shared packet-ring window around `target_us` for this stream. Returns
     /// `Ok(None)` when no shared ring is attached (caller uses the owned demuxer), otherwise
     /// the last normalized packet timestamp queued for this stream.
+    fn enqueue_window_packets(&mut self, packets: Vec<AVPacket>, mut end_us: TimeUs) -> usize {
+        let count = packets.len();
+        for packet in packets {
+            let raw = if packet.pts != ffi::AV_NOPTS_VALUE {
+                packet.pts
+            } else {
+                packet.dts
+            };
+            if raw != ffi::AV_NOPTS_VALUE {
+                let pts_us = normalized_pts_us(stream_ts_to_us(raw, self.time_base), self.base_us);
+                end_us = end_us.max(pts_us);
+            }
+            self.packet_queue.push_back(packet);
+        }
+        self.packet_window_end_us = Some(end_us);
+        self.ring_fetch_target_us = end_us.saturating_add(1);
+        count
+    }
+
     fn load_shared_window(
         &mut self,
         target_us: TimeUs,
@@ -533,32 +529,18 @@ impl VideoSession {
             stats.seeks = stats.seeks.saturating_add(1);
         }
         self.packet_queue.clear();
-        let mut end_us = target_us.max(0);
-        let packet_count = result.window.packets.len();
-        for packet in result.window.packets {
-            let raw = if packet.pts != ffi::AV_NOPTS_VALUE {
-                packet.pts
-            } else {
-                packet.dts
-            };
-            if raw != ffi::AV_NOPTS_VALUE {
-                let pts_us = normalized_pts_us(stream_ts_to_us(raw, self.time_base), self.base_us);
-                end_us = end_us.max(pts_us);
-            }
-            self.packet_queue.push_back(packet);
-        }
+        let packet_count = self.enqueue_window_packets(result.window.packets, target_us.max(0));
         self.packet_ring = Some(ring);
         self.ring_cursor = result.cursor;
         self.ring_eof = result.eof;
-        self.packet_window_end_us = Some(end_us);
-        self.ring_fetch_target_us = end_us.saturating_add(1);
+
         if packet_count == 0 {
             return Err(MediaError::Decode(format!(
                 "shared packet ring returned no video packets for stream {} near {target_us}us",
                 self.stream_index
             )));
         }
-        Ok(Some(end_us))
+        Ok(self.packet_window_end_us)
     }
 
     fn try_load_shared_window(
@@ -893,22 +875,7 @@ impl VideoSession {
             self.time_base,
             target_us.saturating_sub(SEEK_MARGIN_US),
         );
-        stats.seeks = stats.seeks.saturating_add(1);
-        let stream_index = self.stream_index;
-        let seek_result = self.owned_format().and_then(|format| {
-            format
-                .seek(stream_index, seek_ts, flags)
-                .map_err(|err| MediaError::Decode(format!("seek to keyframe failed: {err}")))
-        });
-        if let Err(err) = seek_result {
-            tracing::debug!(
-                error = %err,
-                "seek to keyframe failed; rewinding to stream start"
-            );
-            self.seek_to_start(stats);
-            return true;
-        }
-        false
+        self.seek_internal(seek_ts, flags, stats, "keyframe")
     }
 
     fn seek_to_timestamp(
@@ -931,18 +898,25 @@ impl VideoSession {
             self.time_base,
             keyframe_us.max(0).saturating_add(1),
         );
+        self.seek_internal(seek_ts, flags, stats, "exact timestamp")
+    }
+
+    fn seek_internal(
+        &mut self,
+        seek_ts: i64,
+        flags: i32,
+        stats: &mut DecodeStats,
+        target: &str,
+    ) -> bool {
         stats.seeks = stats.seeks.saturating_add(1);
         let stream_index = self.stream_index;
-        let seek_result = self.owned_format().and_then(|format| {
+        let result = self.owned_format().and_then(|format| {
             format
                 .seek(stream_index, seek_ts, flags)
-                .map_err(|err| MediaError::Decode(format!("seek to exact timestamp failed: {err}")))
+                .map_err(|err| MediaError::Decode(format!("seek to {target} failed: {err}")))
         });
-        if let Err(err) = seek_result {
-            tracing::debug!(
-                error = %err,
-                "seek to exact timestamp failed; rewinding to stream start"
-            );
+        if let Err(error) = result {
+            tracing::debug!(%error,target,"seek failed; rewinding to stream start");
             self.seek_to_start(stats);
             return true;
         }

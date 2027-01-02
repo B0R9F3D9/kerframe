@@ -34,6 +34,7 @@
 
 use crate::ffmpeg_util::frame_raw_pts;
 use crate::ffmpeg_util::sane_time_base;
+use crate::ffmpeg_util::stream_base_us;
 use crate::util::normalized_pts_us;
 use crate::util::stream_ts_to_us;
 use std::collections::VecDeque;
@@ -55,7 +56,7 @@ use crate::packet_ring::{
     PACKET_RING_WINDOW_US, PacketRingCursor, SharedPacketRing, SharedPacketRingCache,
 };
 use crate::paths::{ensure_online, open_media_input, resolve_asset_or_offline};
-use crate::util::{base_stream_ts, container_base_us, seek_target_ts, stream_start_us};
+use crate::util::{base_stream_ts, seek_target_ts};
 
 pub use kerframe_core::frames::AudioChunk;
 
@@ -847,13 +848,7 @@ impl OpenedAudio {
                 return Err(MediaError::AudioStreamNotFound(stream_index));
             };
             let time_base = sane_time_base(stream.time_base);
-            let starts_us: Vec<Option<TimeUs>> = streams
-                .iter()
-                .map(|candidate| {
-                    stream_start_us(candidate.start_time, sane_time_base(candidate.time_base))
-                })
-                .collect();
-            let base_us = container_base_us(format_start_time, starts_us);
+            let base_us = stream_base_us(format_start_time, streams);
             let base_ts = base_stream_ts(base_us, time_base);
             let stream_start_ts = if stream.start_time != ffi::AV_NOPTS_VALUE {
                 stream.start_time

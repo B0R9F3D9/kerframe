@@ -4,6 +4,8 @@ use crate::ffmpeg_util::corrupt_frame;
 use crate::ffmpeg_util::frame_raw_pts;
 use crate::ffmpeg_util::packet_is_keyframe;
 use crate::ffmpeg_util::sane_time_base;
+use crate::ffmpeg_util::stream_base_us;
+use crate::ffmpeg_util::video_stream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -15,12 +17,9 @@ use rsmpeg::error::RsmpegError;
 use rsmpeg::ffi;
 
 use crate::contract::MediaError;
-use crate::index::select_video_stream;
+
 use crate::paths::open_media_input;
-use crate::util::{
-    base_stream_ts, container_base_us, normalized_pts_us, seek_target_ts, stream_start_us,
-    stream_ts_to_us, tick_us,
-};
+use crate::util::{base_stream_ts, normalized_pts_us, seek_target_ts, stream_ts_to_us, tick_us};
 use crate::video::frame_convert::RgbaScaler;
 use crate::video::hwaccel::open_cpu_video_decoder_single_thread;
 
@@ -74,13 +73,7 @@ impl KeyframeDecoder {
             video_delay,
         ) = {
             let streams = format.streams();
-            let picked = match requested_stream {
-                Some(wanted) => streams.iter().find(|stream| {
-                    u32::try_from(stream.index).ok() == Some(wanted)
-                        && stream.codecpar().codec_type == ffi::AVMEDIA_TYPE_VIDEO
-                }),
-                None => select_video_stream(streams),
-            };
+            let picked = video_stream(streams, requested_stream);
             let Some(stream) = picked else {
                 return Err(MediaError::Decode(format!(
                     "{} has no matching video stream",
@@ -88,13 +81,7 @@ impl KeyframeDecoder {
                 )));
             };
             let time_base = sane_time_base(stream.time_base);
-            let starts_us: Vec<Option<TimeUs>> = streams
-                .iter()
-                .map(|candidate| {
-                    stream_start_us(candidate.start_time, sane_time_base(candidate.time_base))
-                })
-                .collect();
-            let base_us = container_base_us(format_start_time, starts_us);
+            let base_us = stream_base_us(format_start_time, streams);
             let base_ts = base_stream_ts(base_us, time_base);
             let stream_start_ts = if stream.start_time != ffi::AV_NOPTS_VALUE {
                 stream.start_time

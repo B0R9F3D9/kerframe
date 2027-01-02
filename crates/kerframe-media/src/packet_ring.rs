@@ -233,7 +233,19 @@ impl Drop for RingState {
     }
 }
 
+impl CachedPacket {
+    fn pts_at_or_before(&self, limit: TimeUs) -> bool {
+        self.pts_us.is_some_and(|pts| pts <= limit)
+    }
+}
+
 impl RingState {
+    fn extend_span(spans: &mut FxHashMap<i32, (TimeUs, TimeUs)>, stream: i32, pts: TimeUs) {
+        let span = spans.entry(stream).or_insert((pts, pts));
+        span.0 = span.0.min(pts);
+        span.1 = span.1.max(pts);
+    }
+
     fn clear_cache(&mut self) {
         self.cache.clear();
         self.budget
@@ -249,12 +261,7 @@ impl RingState {
         self.stream_spans.clear();
         for cached in &self.cache {
             if let Some(pts) = cached.pts_us {
-                let span = self
-                    .stream_spans
-                    .entry(cached.stream_index)
-                    .or_insert((pts, pts));
-                span.0 = span.0.min(pts);
-                span.1 = span.1.max(pts);
+                Self::extend_span(&mut self.stream_spans, cached.stream_index, pts);
             }
         }
     }
@@ -286,7 +293,7 @@ impl RingState {
                     .iter()
                     .filter(|cached| {
                         cached.key
-                            && cached.pts_us.is_some_and(|pts| pts <= cutoff)
+                            && cached.pts_at_or_before(cutoff)
                             && self
                                 .streams
                                 .get(&cached.stream_index)
@@ -369,9 +376,7 @@ impl RingState {
             ));
         }
         if let Some(pts) = pts_us {
-            let span = self.stream_spans.entry(stream_index).or_insert((pts, pts));
-            span.0 = span.0.min(pts);
-            span.1 = span.1.max(pts);
+            Self::extend_span(&mut self.stream_spans, stream_index, pts);
         }
         self.cache_bytes = self.cache_bytes.saturating_add(size);
         self.cache.push_back(CachedPacket {
@@ -392,7 +397,7 @@ impl RingState {
             .filter(|cached| {
                 cached.stream_index == stream_index
                     && cached.key
-                    && cached.pts_us.is_some_and(|pts| pts <= ceiling)
+                    && cached.pts_at_or_before(ceiling)
             })
             .filter_map(|cached| cached.pts_us)
             .max()
@@ -1054,7 +1059,7 @@ fn cached_range(
         stream_packets
             .iter()
             .enumerate()
-            .filter(|(_, cached)| cached.key && cached.pts_us.is_some_and(|pts| pts <= ceiling))
+            .filter(|(_, cached)| cached.key && cached.pts_at_or_before(ceiling))
             .max_by_key(|(_, cached)| cached.pts_us)
             .map(|(index, _)| index)
             .or_else(|| stream_packets.iter().position(|cached| cached.key))
@@ -1065,7 +1070,7 @@ fn cached_range(
         stream_packets
             .iter()
             .enumerate()
-            .filter(|(_, cached)| cached.pts_us.is_some_and(|pts| pts <= ceiling))
+            .filter(|(_, cached)| cached.pts_at_or_before(ceiling))
             .max_by_key(|(_, cached)| cached.pts_us)
             .map(|(index, _)| index.saturating_sub(2))
             .unwrap_or(0)
