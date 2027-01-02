@@ -1648,6 +1648,20 @@ fn diff_assets(before: &Project, after: &Project) -> Vec<AssetId> {
     changed.into_iter().collect()
 }
 
+fn changed_keys<K: Ord + Clone, V: PartialEq>(
+    before: &BTreeMap<K, V>,
+    after: &BTreeMap<K, V>,
+) -> Vec<K> {
+    before
+        .keys()
+        .chain(after.keys())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter(|key| before.get(*key) != after.get(*key))
+        .cloned()
+        .collect()
+}
+
 fn diff_tracks_and_clips(before: &Project, after: &Project) -> (Vec<TrackId>, Vec<ClipId>) {
     let mut changed_tracks = BTreeSet::new();
     let mut track_ids = BTreeSet::new();
@@ -1673,15 +1687,9 @@ fn diff_tracks_and_clips(before: &Project, after: &Project) -> (Vec<TrackId>, Ve
 
     let before_clips = clip_contexts(before);
     let after_clips = clip_contexts(after);
-    let mut clip_ids = BTreeSet::new();
-    for clip_id in before_clips.keys().chain(after_clips.keys()) {
-        if before_clips.get(clip_id) != after_clips.get(clip_id) {
-            clip_ids.insert(clip_id.clone());
-        }
-    }
     (
         changed_tracks.into_iter().collect(),
-        clip_ids.into_iter().collect(),
+        changed_keys(&before_clips, &after_clips),
     )
 }
 
@@ -1719,13 +1727,7 @@ fn clip_contexts(project: &Project) -> BTreeMap<ClipId, (TrackId, &Clip)> {
 fn diff_effects(before: &Project, after: &Project) -> Vec<EffectId> {
     let before_effects = effect_map(before);
     let after_effects = effect_map(after);
-    let mut changed = BTreeSet::new();
-    for effect_id in before_effects.keys().chain(after_effects.keys()) {
-        if before_effects.get(effect_id) != after_effects.get(effect_id) {
-            changed.insert(effect_id.clone());
-        }
-    }
-    changed.into_iter().collect()
+    changed_keys(&before_effects, &after_effects)
 }
 
 fn effect_map(project: &Project) -> BTreeMap<EffectId, (&ClipId, usize, &crate::effects::Effect)> {

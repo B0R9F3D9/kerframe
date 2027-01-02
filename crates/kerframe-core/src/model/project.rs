@@ -112,6 +112,17 @@ pub(crate) fn normalize_link_groups(project: &mut Project) {
     }
 }
 
+impl Track {
+    fn reset_audio_gains(&mut self) {
+        self.gain_db = 0.0;
+        for clip in &mut self.clips {
+            if matches!(clip.audio.volume, Animated::Static(_)) {
+                Arc::make_mut(clip).audio.volume = Animated::Static(1.0);
+            }
+        }
+    }
+}
+
 impl Project {
     pub(crate) fn clip(&self, track: usize, index: usize) -> Option<&Arc<Clip>> {
         self.timeline.tracks.get(track)?.clips.get(index)
@@ -277,13 +288,7 @@ pub fn projects_equivalent_ignoring_audio_mix_params(previous: &Project, next: &
     fn normalized(mut project: Project) -> Project {
         for track in &mut project.timeline.tracks {
             let track = Arc::make_mut(track);
-            track.gain_db = 0.0;
-            for clip in &mut track.clips {
-                let clip = Arc::make_mut(clip);
-                if matches!(clip.audio.volume, Animated::Static(_)) {
-                    clip.audio.volume = Animated::Static(1.0);
-                }
-            }
+            track.reset_audio_gains();
         }
         project
     }
@@ -317,13 +322,7 @@ fn audio_project_view(
             });
         }
         if ignore_mix_params {
-            view.gain_db = 0.0;
-            for clip in &mut view.clips {
-                let clip = Arc::make_mut(clip);
-                if matches!(clip.audio.volume, Animated::Static(_)) {
-                    clip.audio.volume = Animated::Static(1.0);
-                }
-            }
+            view.reset_audio_gains();
         }
         for clip in &view.clips {
             if let Some(asset_id) = clip.asset_id()

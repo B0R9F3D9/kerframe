@@ -16,10 +16,7 @@ use crate::RippleScope;
 use crate::effects::Effect;
 use crate::error::CoreError;
 use crate::ids::{AssetId, ClipId, CompoundId, EffectId, LinkGroupId, TrackId};
-use crate::model::trim::{
-    rebuild_text_from_words, split_speed_curve, split_words_left, split_words_right,
-    trim_clip_animations_end, trim_clip_animations_start,
-};
+use crate::model::trim::{split_speed_curve, trim_clip_animations_end, trim_clip_animations_start};
 use crate::model::{
     Asset, AudioCrossfade, Clip, ClipContent, Project, TimeRemap, Timeline, Track, TrackKind,
 };
@@ -456,9 +453,7 @@ fn split_clip(
     left.source_in = split_remap.left_source_in;
     trim_clip_animations_end(&mut left, cut);
     if let Some(text) = left.text_mut() {
-        let had_words = !text.words.is_empty();
-        text.words = split_words_left(&text.words, cut);
-        rebuild_text_from_words(text, had_words);
+        text.retain_words_before(cut);
     }
 
     let mut right = (*original).clone();
@@ -471,9 +466,7 @@ fn split_clip(
     assign_unique_split_effect_ids(project, allocator, &mut right, &right_id)?;
     trim_clip_animations_start(&mut right, cut);
     if let Some(text) = right.text_mut() {
-        let had_words = !text.words.is_empty();
-        text.words = split_words_right(&text.words, cut)?;
-        rebuild_text_from_words(text, had_words);
+        text.retain_words_after(cut)?;
     }
 
     let track = project
@@ -801,6 +794,19 @@ pub(super) fn duplicate(
     Ok(())
 }
 
+fn prepare_clip_insertion(
+    project: &Project,
+    target: &TrackId,
+    clip: &Clip,
+) -> Result<usize, CoreError> {
+    let index = writable_track(project, target)?;
+    ensure_clip_id_unique(project, &clip.id)?;
+    for effect in &clip.effects {
+        ensure_effect_id_unique(project, &effect.id)?;
+    }
+    Ok(index)
+}
+
 pub(super) fn overwrite(
     project: &mut Project,
     target: &TrackId,
@@ -808,11 +814,7 @@ pub(super) fn overwrite(
     allocator: &mut EditIds<'_>,
     link_override: Option<LinkGroupId>,
 ) -> Result<(), CoreError> {
-    let i = writable_track(project, target)?;
-    ensure_clip_id_unique(project, &clip.id)?;
-    for effect in &clip.effects {
-        ensure_effect_id_unique(project, &effect.id)?;
-    }
+    let i = prepare_clip_insertion(project, target, clip)?;
     let start = clip.timeline_start;
     let end = start
         .checked_add(clip.duration)
@@ -980,11 +982,7 @@ pub(super) fn insert(
     link_group: Option<LinkGroupId>,
     fresh_groups: &mut super::FreshInsertGroups,
 ) -> Result<(), CoreError> {
-    let index = writable_track(project, target)?;
-    ensure_clip_id_unique(project, &clip.id)?;
-    for effect in &clip.effects {
-        ensure_effect_id_unique(project, &effect.id)?;
-    }
+    let index = prepare_clip_insertion(project, target, clip)?;
     let at = clip.timeline_start;
     if at < 0 || clip.duration <= 0 || at.checked_add(clip.duration).is_none() {
         return Err(CoreError::validation("invalid insert interval"));

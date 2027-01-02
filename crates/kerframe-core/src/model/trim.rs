@@ -144,9 +144,7 @@ fn trim_clip_start(
     }
     trim_clip_animations_start(trimmed, delta);
     if let Some(text) = trimmed.text_mut() {
-        let had_words = !text.words.is_empty();
-        text.words = split_words_right(&text.words, delta)?;
-        rebuild_text_from_words(text, had_words);
+        text.retain_words_after(delta)?;
     }
     Ok(())
 }
@@ -247,9 +245,7 @@ impl Project {
         trimmed.duration = final_duration;
         trim_clip_animations_end(trimmed, final_duration);
         if let Some(text) = trimmed.text_mut() {
-            let had_words = !text.words.is_empty();
-            text.words = split_words_left(&text.words, final_duration);
-            rebuild_text_from_words(text, had_words);
+            text.retain_words_before(final_duration);
         }
         Ok(())
     }
@@ -795,7 +791,22 @@ pub(crate) fn trim_clip_animations_end(clip: &mut Clip, new_duration_us: TimeUs)
     }
 }
 
-pub(crate) fn rebuild_text_from_words(text: &mut TextClipData, had_words: bool) {
+impl TextClipData {
+    pub(crate) fn retain_words_before(&mut self, cut: TimeUs) {
+        let had_words = !self.words.is_empty();
+        self.words = split_words_left(&self.words, cut);
+        rebuild_text_from_words(self, had_words);
+    }
+
+    pub(crate) fn retain_words_after(&mut self, cut: TimeUs) -> Result<(), CoreError> {
+        let had_words = !self.words.is_empty();
+        self.words = split_words_right(&self.words, cut)?;
+        rebuild_text_from_words(self, had_words);
+        Ok(())
+    }
+}
+
+fn rebuild_text_from_words(text: &mut TextClipData, had_words: bool) {
     if !had_words {
         return;
     }
@@ -807,7 +818,7 @@ pub(crate) fn rebuild_text_from_words(text: &mut TextClipData, had_words: bool) 
         .join(" ");
 }
 
-pub(crate) fn split_words_left(words: &[WordTiming], cut: TimeUs) -> Vec<WordTiming> {
+fn split_words_left(words: &[WordTiming], cut: TimeUs) -> Vec<WordTiming> {
     words
         .iter()
         .filter_map(|word| {
@@ -824,10 +835,7 @@ pub(crate) fn split_words_left(words: &[WordTiming], cut: TimeUs) -> Vec<WordTim
         .collect()
 }
 
-pub(crate) fn split_words_right(
-    words: &[WordTiming],
-    cut: TimeUs,
-) -> Result<Vec<WordTiming>, CoreError> {
+fn split_words_right(words: &[WordTiming], cut: TimeUs) -> Result<Vec<WordTiming>, CoreError> {
     let mut result = Vec::new();
     for word in words {
         if word.end_us <= cut {
@@ -870,17 +878,19 @@ pub(crate) fn split_speed_curve(curve: &SpeedCurve, cut: TimeUs) -> (SpeedCurve,
         time_us: 0,
         speed: value,
     }];
-    right.extend(
-        curve
-            .points
-            .iter()
-            .filter(|point| point.time_us > cut)
-            .map(|point| SpeedPoint {
-                time_us: point.time_us - cut,
-                speed: point.speed,
-            }),
-    );
+    right.extend(speed_curve_tail(curve, cut));
     (SpeedCurve { points: left }, SpeedCurve { points: right })
+}
+
+fn speed_curve_tail(curve: &SpeedCurve, cut: TimeUs) -> impl Iterator<Item = SpeedPoint> {
+    curve
+        .points
+        .iter()
+        .filter(move |point| point.time_us > cut)
+        .map(move |point| SpeedPoint {
+            time_us: point.time_us - cut,
+            speed: point.speed,
+        })
 }
 
 pub(crate) fn rebase_speed_curve(curve: &SpeedCurve, delta: TimeUs) -> SpeedCurve {
@@ -893,16 +903,7 @@ pub(crate) fn rebase_speed_curve(curve: &SpeedCurve, delta: TimeUs) -> SpeedCurv
         speed: value,
     }];
     if delta > 0 {
-        points.extend(
-            curve
-                .points
-                .iter()
-                .filter(|point| point.time_us > delta)
-                .map(|point| SpeedPoint {
-                    time_us: point.time_us - delta,
-                    speed: point.speed,
-                }),
-        );
+        points.extend(speed_curve_tail(curve, delta));
     } else {
         points.extend(curve.points.iter().map(|point| SpeedPoint {
             time_us: point.time_us.saturating_sub(delta),
