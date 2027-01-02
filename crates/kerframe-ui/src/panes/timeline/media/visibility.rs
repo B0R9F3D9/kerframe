@@ -41,8 +41,8 @@ pub(crate) fn visible_timeline_clips<'a>(
         if track_top >= canvas_height {
             continue;
         }
-        let (clip_top, clip_bottom) = geometry.clip_vertical_range(track_index);
-        let (content_top, content_bottom) = geometry.clip_content_range(track_index);
+        let (clip_top, clip_bottom) = geometry.clip_vertical_range_from_top(track_top, track_index);
+        let (content_top, content_bottom) = (clip_top + geometry.clip_header_height(), clip_bottom);
         if clip_bottom <= 0.0 || clip_top >= canvas_height {
             continue;
         }

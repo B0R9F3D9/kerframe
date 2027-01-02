@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use kerframe_core::{
     Animated, Asset, AssetStatus, AudioTimeStretch, Clip, Keyframe, Project, ProjectSnapshot,
-    TimeRemap, TimeUs, Track, TrackId, TrackKind, audio_dsp_levels, us_to_sample,
+    TimeRemap, TimeUs, Track, TrackId, TrackKind, us_to_sample,
 };
 
 use crate::fade::{Envelope, Transition, is_contiguous_source};
@@ -457,7 +457,7 @@ impl<P: AudioSourceProvider> OfflineMixer<P> {
         if position < 0 || end_frame < position {
             return Err(AudioError::InvalidRange);
         }
-        project.validate()?;
+        let mapping = project.validate_for_audio()?;
         let sample_rate = project.canvas.sample_rate;
         let graph_active = (apply_master
             && (project.audio_master.gain_db != 0.0
@@ -483,7 +483,7 @@ impl<P: AudioSourceProvider> OfflineMixer<P> {
         } else {
             1.0
         };
-        let mapping = audio_dsp_levels(project)?;
+
         let mut order = mapping
             .iter()
             .enumerate()

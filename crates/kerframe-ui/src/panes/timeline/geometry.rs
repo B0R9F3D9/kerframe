@@ -522,7 +522,10 @@ impl TrackLayout {
 
     #[must_use]
     pub fn clip_vertical_range(&self, track_index: usize) -> (f32, f32) {
-        let top = self.track_top(track_index);
+        self.clip_vertical_range_from_top(self.track_top(track_index), track_index)
+    }
+
+    pub(super) fn clip_vertical_range_from_top(&self, top: f32, track_index: usize) -> (f32, f32) {
         let height = self.track_height_at(track_index);
         (top + self.clip_inset, top + height - self.clip_inset)
     }

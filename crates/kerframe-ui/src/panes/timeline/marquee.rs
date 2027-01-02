@@ -74,7 +74,7 @@ pub(crate) fn clips_in_marquee(
         if bottom <= top_y || top >= y1 {
             continue;
         }
-        let (clip_top, clip_bottom) = geometry.clip_vertical_range(track_index);
+        let (clip_top, clip_bottom) = geometry.clip_vertical_range_from_top(top, track_index);
         if clip_bottom <= top_y || clip_top >= y1 {
             continue;
         }

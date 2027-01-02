@@ -18,6 +18,11 @@ use super::transition::Transition;
 impl Project {
     /// Validates every structural invariant of the model.
     pub fn validate(&self) -> Result<(), CoreError> {
+        self.validate_for_audio().map(drop)
+    }
+
+    /// Validates the project and returns main timeline tracks in DSP dependency order.
+    pub fn validate_for_audio(&self) -> Result<Vec<Vec<usize>>, CoreError> {
         if self.schema_version != SCHEMA_VERSION {
             return Err(CoreError::InvalidSchemaVersion {
                 found: self.schema_version,
@@ -56,8 +61,7 @@ impl Project {
             }
             audio_dsp_levels_in_tracks(&timeline.tracks)?;
         }
-        self.audio_dsp_levels()?;
-        Ok(())
+        self.audio_dsp_levels()
     }
 
     fn validate_bins(&self) -> Result<(), CoreError> {

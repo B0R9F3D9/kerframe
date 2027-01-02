@@ -525,7 +525,9 @@ impl ProjectEngine {
         if replay.is_some_and(|values| values.len() != id_suffixes.len()) {
             return Err(CoreError::validation("unused journal ID suffixes"));
         }
-        ensure_no_retired_ids_introduced(&self.retired, &self.project, &working)?;
+        let before_ids = collect_active_ids(&self.project);
+        let after_ids = collect_active_ids(&working);
+        ensure_no_retired_ids_introduced(&self.retired, &before_ids, &after_ids)?;
         let changed_entities = diff_entities(&self.project, &working);
         let mut merge_key = coalesce
             .then(|| derive_merge_key(&transaction, &self.project, &working))
@@ -551,7 +553,7 @@ impl ProjectEngine {
                 key.operation = operation;
             }
         }
-        update_retired(&mut self.retired, &self.project, &working);
+        update_retired(&mut self.retired, &before_ids, &after_ids);
         let previous = std::mem::replace(&mut self.project, working);
         self.revision = self.revision.saturating_add(1);
         let merge = merge_key.as_ref().is_some_and(|key| {
@@ -612,7 +614,7 @@ impl ProjectEngine {
         };
         let changed_entities = diff_entities(&self.project, &entry.snapshot);
         self.merge_series = None;
-        unretire_active(&mut self.retired, &entry.snapshot);
+        unretire_active(&mut self.retired, &collect_active_ids(&entry.snapshot));
         let after_snapshot = std::mem::replace(&mut self.project, entry.snapshot);
         self.revision = self.revision.saturating_add(1);
         tracing::debug!(rev = self.revision, "project_undone");
@@ -643,14 +645,15 @@ impl ProjectEngine {
         let Some(entry) = self.redo_stack.pop_back() else {
             return Err(CoreError::NothingToRedo);
         };
-        if let Err(error) =
-            ensure_no_retired_ids_introduced(&self.retired, &self.project, &entry.snapshot)
+        let before_ids = collect_active_ids(&self.project);
+        let after_ids = collect_active_ids(&entry.snapshot);
+        if let Err(error) = ensure_no_retired_ids_introduced(&self.retired, &before_ids, &after_ids)
         {
             self.redo_stack.push_back(entry);
             return Err(error);
         }
         let changed_entities = diff_entities(&self.project, &entry.snapshot);
-        update_retired(&mut self.retired, &self.project, &entry.snapshot);
+        update_retired(&mut self.retired, &before_ids, &after_ids);
         self.merge_series = None;
         let before_snapshot = std::mem::replace(&mut self.project, entry.snapshot);
         self.revision = self.revision.saturating_add(1);
@@ -741,7 +744,7 @@ impl ProjectEngine {
                 let Some(record) = self.undo_stack.pop_back() else {
                     break;
                 };
-                unretire_active(&mut self.retired, &record.snapshot);
+                unretire_active(&mut self.retired, &collect_active_ids(&record.snapshot));
                 let after_snapshot = std::mem::replace(&mut self.project, record.snapshot);
                 self.redo_stack.push_back(HistoryRecord {
                     snapshot: after_snapshot,
@@ -754,13 +757,14 @@ impl ProjectEngine {
         } else {
             let forward_steps = index + 1 - undo_len;
             let mut retired = self.retired.clone();
-            let mut current = &self.project;
+            let mut current = collect_active_ids(&self.project);
             for step in 0..forward_steps {
                 let position = redo_len - 1 - step;
                 let record = &self.redo_stack[position];
-                ensure_no_retired_ids_introduced(&retired, current, &record.snapshot)?;
-                update_retired(&mut retired, current, &record.snapshot);
-                current = &record.snapshot;
+                let next = collect_active_ids(&record.snapshot);
+                ensure_no_retired_ids_introduced(&retired, &current, &next)?;
+                update_retired(&mut retired, &current, &next);
+                current = next;
             }
             for _ in 0..forward_steps {
                 let Some(record) = self.redo_stack.pop_back() else {
@@ -1460,11 +1464,9 @@ fn collect_active_ids(project: &Project) -> ActiveIds {
 
 fn ensure_no_retired_ids_introduced(
     retired: &RetiredIds,
-    before: &Project,
-    after: &Project,
+    old: &ActiveIds,
+    new: &ActiveIds,
 ) -> Result<(), CoreError> {
-    let old = collect_active_ids(before);
-    let new = collect_active_ids(after);
     for id in new.assets.difference(&old.assets) {
         if retired.assets.contains(id) {
             return Err(CoreError::DuplicateId {
@@ -1516,9 +1518,7 @@ fn ensure_no_retired_ids_introduced(
     Ok(())
 }
 
-fn update_retired(retired: &mut RetiredIds, before: &Project, after: &Project) {
-    let old = collect_active_ids(before);
-    let new = collect_active_ids(after);
+fn update_retired(retired: &mut RetiredIds, old: &ActiveIds, new: &ActiveIds) {
     retired
         .assets
         .extend(old.assets.difference(&new.assets).cloned());
@@ -1535,13 +1535,12 @@ fn update_retired(retired: &mut RetiredIds, before: &Project, after: &Project) {
     retired
         .markers
         .extend(old.markers.difference(&new.markers).cloned());
-    unretire_active(retired, after);
+    unretire_active(retired, new);
 }
 
 /// Entities restored by undo become active again and leave the retired set. Entities removed by
 /// undo were created by the undone transaction, so they are not retired and may be regenerated.
-fn unretire_active(retired: &mut RetiredIds, project: &Project) {
-    let active = collect_active_ids(project);
+fn unretire_active(retired: &mut RetiredIds, active: &ActiveIds) {
     for id in &active.assets {
         retired.assets.remove(id);
     }

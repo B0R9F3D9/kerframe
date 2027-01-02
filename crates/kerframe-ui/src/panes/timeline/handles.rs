@@ -81,8 +81,11 @@ impl TimelineProgram<'_> {
         }
         let i = move_drag::exact_track_index(p.y, &g, project.timeline.tracks.len())?;
         let t = &project.timeline.tracks[i];
-        let (top, bottom) = g.clip_vertical_range(i);
-        if t.locked || self.locked_tracks.contains(&t.id) || !(top..=bottom).contains(&p.y) {
+        let (clip_top, clip_bottom) = g.clip_vertical_range(i);
+        if t.locked
+            || self.locked_tracks.contains(&t.id)
+            || !(clip_top..=clip_bottom).contains(&p.y)
+        {
             return None;
         }
         let index = t
@@ -94,7 +97,7 @@ impl TimelineProgram<'_> {
         if p.x < a || p.x > b {
             return None;
         }
-        let (clip_top, clip_bottom) = g.clip_vertical_range(i);
+
         let clip_height = (clip_bottom - clip_top).max(0.0);
         let envelope = fade_envelope(&view, c, t.kind, None);
         let fade_size = (9. * g.scale).min(envelope.clip_width * 0.2);
