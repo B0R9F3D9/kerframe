@@ -11,6 +11,41 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+pub(crate) type WorkerJob = Box<dyn FnOnce() + Send + 'static>;
+
+pub(crate) struct WorkerPool {
+    sender: crossbeam_channel::Sender<WorkerJob>,
+}
+
+impl WorkerPool {
+    pub(crate) fn spawn(name: &'static str, threads: usize, capacity: usize) -> Self {
+        let (sender, receiver) = crossbeam_channel::bounded::<WorkerJob>(capacity);
+        for index in 0..threads {
+            let jobs = receiver.clone();
+            if let Err(error) = thread::Builder::new()
+                .name(format!("kerframe-{name}-{index}"))
+                .spawn(move || {
+                    while let Ok(job) = jobs.recv() {
+                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+                            tracing::warn!(name, "worker job panicked");
+                        }
+                    }
+                })
+            {
+                tracing::warn!(%error,name,"failed to spawn worker");
+            }
+        }
+        Self { sender }
+    }
+
+    pub(crate) fn submit(
+        &self,
+        job: WorkerJob,
+    ) -> Result<(), crossbeam_channel::TrySendError<WorkerJob>> {
+        self.sender.try_send(job)
+    }
+}
+
 /// Maximum stdout bytes retained from a child process (large enough for import metadata JSON).
 const STDOUT_CAP: usize = 8 * 1024 * 1024;
 /// Maximum stderr bytes retained, keeping the tail so diagnostics survive truncation.

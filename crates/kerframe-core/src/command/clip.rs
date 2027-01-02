@@ -40,13 +40,17 @@ pub(super) fn apply_remove_clip(project: &mut Project, clip_id: &ClipId) -> Resu
     let (track_index, clip_index) = project.locate_clip(clip_id)?;
     {
         let track = project.track_mut_checked(track_index)?;
-        if clip_index >= track.clips.len() {
-            return Err(CoreError::UnknownClip(clip_id.clone()));
-        }
-        track.clips.remove(clip_index);
+        remove_track_clip(track, clip_index, clip_id)?;
     }
     project.repair_track_transitions_and_crossfades(track_index);
     Ok(())
+}
+
+fn remove_track_clip(track: &mut Track, index: usize, id: &ClipId) -> Result<Arc<Clip>, CoreError> {
+    if index >= track.clips.len() {
+        return Err(CoreError::UnknownClip(id.clone()));
+    }
+    Ok(track.clips.remove(index))
 }
 
 fn clear_crossfade(slot: &mut Arc<Clip>) {
@@ -105,16 +109,7 @@ fn crossfade_duration_fits(
     else {
         return false;
     };
-    let left_fits = if left.time_remap.is_reversed() {
-        left.source_in
-            .checked_add(left_total)
-            .and_then(|end| end.checked_sub(left_extended))
-            .is_some_and(|start| start >= 0)
-    } else {
-        left.source_in
-            .checked_add(left_extended)
-            .is_some_and(|end| end <= left_len)
-    };
+    let left_fits = left.crossfade_left_fits(left_total, left_extended, left_len);
     if !left_fits {
         return false;
     }
@@ -124,18 +119,7 @@ fn crossfade_duration_fits(
     let Some(right_before) = right.time_remap.source_before_start_us(before) else {
         return false;
     };
-    if right.time_remap.is_reversed() {
-        right
-            .source_in
-            .checked_add(right_total)
-            .and_then(|end| end.checked_add(right_before))
-            .is_some_and(|end| end <= right_len)
-    } else {
-        right
-            .source_in
-            .checked_sub(right_before)
-            .is_some_and(|start| start >= 0)
-    }
+    right.crossfade_right_fits(right_total, right_before, right_len)
 }
 
 fn max_fitting_crossfade(
@@ -493,10 +477,7 @@ pub(super) fn apply_trim_clip(
         .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))?;
     let trimmed = project.trim_clip_preview(&original, edge, new_boundary)?;
     let track = project.track_mut_checked(track_index)?;
-    if clip_index >= track.clips.len() {
-        return Err(CoreError::UnknownClip(clip_id.clone()));
-    }
-    track.clips.remove(clip_index);
+    remove_track_clip(track, clip_index, clip_id)?;
     insert_clip_sorted(track, Arc::new(trimmed));
     project.repair_track_transitions_and_crossfades(track_index);
     Ok(())
@@ -516,10 +497,7 @@ fn apply_move_clip_inner(
     let (source_track_index, clip_index) = project.locate_clip(clip_id)?;
     let target_track_index = writable_track(project, target_track_id)?;
     let source_track = project.track_mut_checked(source_track_index)?;
-    if clip_index >= source_track.clips.len() {
-        return Err(CoreError::UnknownClip(clip_id.clone()));
-    }
-    let mut clip = source_track.clips.remove(clip_index);
+    let mut clip = remove_track_clip(source_track, clip_index, clip_id)?;
     Arc::make_mut(&mut clip).timeline_start = timeline_start;
     let target_track = project
         .track_mut(target_track_index)

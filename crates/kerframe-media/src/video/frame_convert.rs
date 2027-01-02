@@ -39,7 +39,7 @@ pub(crate) fn video_frame_from_av_frame(
     pts_us: TimeUs,
     pool: &ByteBufferPool,
 ) -> Result<VideoFrame, MediaError> {
-    if !within_frame_budget(i64::from(frame.width), i64::from(frame.height)) {
+    if !within_av_frame_budget(frame) {
         return Err(MediaError::Decode(
             "decoded dimensions exceed the frame budget".to_owned(),
         ));
@@ -58,7 +58,7 @@ pub(crate) fn video_frame_from_av_frame(
         transferred
             .hwframe_transfer_data(frame)
             .map_err(|err| MediaError::Decode(format!("hardware frame transfer failed: {err}")))?;
-        if !within_frame_budget(i64::from(transferred.width), i64::from(transferred.height)) {
+        if !within_av_frame_budget(&transferred) {
             return Err(MediaError::Decode(
                 "transferred hardware frame exceeds the frame budget".to_owned(),
             ));
@@ -276,15 +276,50 @@ fn native_planes(
     Ok(cpu_planes_from_pooled(pooled))
 }
 
+fn validate_plane(
+    data: *const u8,
+    linesize: i32,
+    row_bytes: usize,
+    rows: usize,
+) -> Result<isize, MediaError> {
+    if data.is_null() || rows == 0 || row_bytes == 0 {
+        return Err(MediaError::Decode(
+            "frame plane is missing or empty".to_owned(),
+        ));
+    }
+    if linesize == 0 {
+        return Err(MediaError::Decode(
+            "frame plane has a zero linesize".to_owned(),
+        ));
+    }
+    let stride = usize::try_from(linesize.unsigned_abs())
+        .map_err(|_| MediaError::Decode("invalid frame linesize".to_owned()))?;
+    if stride < row_bytes {
+        return Err(MediaError::Decode(format!(
+            "frame linesize {stride} is smaller than row size {row_bytes}"
+        )));
+    }
+    isize::try_from(linesize).map_err(|_| MediaError::Decode("invalid frame linesize".to_owned()))
+}
+
+fn frame_dimensions(width: i32, height: i32) -> Result<(usize, usize), MediaError> {
+    let width = usize::try_from(width)
+        .map_err(|_| MediaError::Decode("negative frame width".to_owned()))?;
+    let height = usize::try_from(height)
+        .map_err(|_| MediaError::Decode("negative frame height".to_owned()))?;
+    Ok((width, height))
+}
+
+fn within_av_frame_budget(frame: &AVFrame) -> bool {
+    within_frame_budget(i64::from(frame.width), i64::from(frame.height))
+}
+
 fn convert_planes(
     frame: &AVFrame,
     color: ColorMetadata,
     pool: &ByteBufferPool,
 ) -> Result<(PixelFormat, CpuPlanes, ColorMetadata), MediaError> {
-    let width = usize::try_from(frame.width)
-        .map_err(|_| MediaError::Decode("negative frame width".to_owned()))?;
-    let height = usize::try_from(frame.height)
-        .map_err(|_| MediaError::Decode("negative frame height".to_owned()))?;
+    let (width, height) = frame_dimensions(frame.width, frame.height)?;
     let chroma_width = width.div_ceil(2);
     let chroma_height = height.div_ceil(2);
     let format = frame.format;
@@ -400,25 +435,8 @@ fn plane_row_params(
         .copied()
         .unwrap_or(std::ptr::null_mut());
     let linesize = frame.linesize.get(index).copied().unwrap_or(0);
-    if data.is_null() || rows == 0 || row_bytes == 0 {
-        return Err(MediaError::Decode(
-            "frame plane is missing or empty".to_owned(),
-        ));
-    }
-    if linesize == 0 {
-        return Err(MediaError::Decode(
-            "frame plane has a zero linesize".to_owned(),
-        ));
-    }
-    let stride = usize::try_from(linesize.unsigned_abs())
-        .map_err(|_| MediaError::Decode("invalid frame linesize".to_owned()))?;
-    if stride < row_bytes {
-        return Err(MediaError::Decode(format!(
-            "frame linesize {stride} is smaller than row size {row_bytes}"
-        )));
-    }
-    let line_isize = isize::try_from(linesize)
-        .map_err(|_| MediaError::Decode("invalid frame linesize".to_owned()))?;
+    let line_isize = validate_plane(data, linesize, row_bytes, rows)?;
+
     Ok((data, line_isize))
 }
 
@@ -536,10 +554,7 @@ fn convert_to_rgba(
             "failed to create swscale context for pixel format id {source_format}"
         ))
     })?;
-    let width_usize = usize::try_from(width)
-        .map_err(|_| MediaError::Decode("negative frame width".to_owned()))?;
-    let height_usize = usize::try_from(height)
-        .map_err(|_| MediaError::Decode("negative frame height".to_owned()))?;
+    let (width_usize, height_usize) = frame_dimensions(width, height)?;
     configure_swscale_colorspace(&mut scaler, source_format, color, width_usize, height_usize)?;
 
     let mut destination = AVFrame::new();
@@ -628,10 +643,7 @@ impl RgbaScaler {
                 source.format
             ))
         })?;
-        let src_width = usize::try_from(source.width)
-            .map_err(|_| MediaError::Decode("negative frame width".to_owned()))?;
-        let src_height = usize::try_from(source.height)
-            .map_err(|_| MediaError::Decode("negative frame height".to_owned()))?;
+        let (src_width, src_height) = frame_dimensions(source.width, source.height)?;
         configure_swscale_colorspace(&mut scaler, source.format, key.color, src_width, src_height)?;
         let mut destination = AVFrame::new();
         destination.set_width(dst_width_i32);
@@ -686,7 +698,7 @@ impl RgbaScaler {
                 "decoded frame has invalid dimensions".to_owned(),
             ));
         }
-        if !within_frame_budget(i64::from(source.width), i64::from(source.height)) {
+        if !within_av_frame_budget(source) {
             return Err(MediaError::Decode(
                 "decoded frame dimensions exceed the frame budget".to_owned(),
             ));
@@ -819,42 +831,14 @@ fn copy_plane_into(
     rows: usize,
     pool: &ByteBufferPool,
 ) -> Result<PooledPlane, MediaError> {
-    if data.is_null() || rows == 0 || row_bytes == 0 {
-        return Err(MediaError::Decode(
-            "frame plane is missing or empty".to_owned(),
-        ));
-    }
-    if linesize == 0 {
-        return Err(MediaError::Decode(
-            "frame plane has a zero linesize".to_owned(),
-        ));
-    }
-    let stride = usize::try_from(linesize.unsigned_abs())
-        .map_err(|_| MediaError::Decode("invalid frame linesize".to_owned()))?;
-    if stride < row_bytes {
-        return Err(MediaError::Decode(format!(
-            "frame linesize {stride} is smaller than row size {row_bytes}"
-        )));
-    }
+    let line_isize = validate_plane(data, linesize, row_bytes, rows)?;
     let total = row_bytes
         .checked_mul(rows)
         .ok_or_else(|| MediaError::Decode("frame plane size overflow".to_owned()))?;
-    let line_isize = isize::try_from(linesize)
-        .map_err(|_| MediaError::Decode("invalid frame linesize".to_owned()))?;
+
     let output = pool.checkout_fill(total, |dst| {
         for row in 0..rows {
-            let row_isize = isize::try_from(row)
-                .map_err(|_| MediaError::Decode("frame row index overflow".to_owned()))?;
-            let row_offset = row_isize
-                .checked_mul(line_isize)
-                .ok_or_else(|| MediaError::Decode("frame row offset overflow".to_owned()))?;
-            // SAFETY: `data` points at a valid FFmpeg frame plane, `linesize` is non-zero and
-            // `row_offset` was computed with checked arithmetic within the plane's `rows` rows
-            // (positive linesize walks forward, negative linesize walks backward from the start).
-            let row_ptr = unsafe { data.offset(row_offset) };
-            // SAFETY: `row_ptr` addresses `row_bytes` readable initialized bytes of the plane.
-            let src_row = unsafe { std::slice::from_raw_parts(row_ptr, row_bytes) };
-            dst.extend_from_slice(src_row);
+            dst.extend_from_slice(read_plane_row(data, line_isize, row, row_bytes)?);
         }
         Ok::<(), MediaError>(())
     })?;

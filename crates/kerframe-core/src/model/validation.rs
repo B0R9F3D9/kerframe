@@ -16,6 +16,54 @@ use super::project::{Project, SCHEMA_VERSION};
 use super::timeline::{Timeline, Track, TrackKind};
 use super::transition::Transition;
 
+impl Clip {
+    fn validate_zero_source_in(&self, kind: &str) -> Result<(), CoreError> {
+        if self.source_in != 0 {
+            return Err(CoreError::validation(format!(
+                "{kind} clip {} must keep source_in at 0",
+                self.id
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn crossfade_left_fits(
+        &self,
+        total: TimeUs,
+        extended: TimeUs,
+        limit: TimeUs,
+    ) -> bool {
+        if self.time_remap.is_reversed() {
+            self.source_in
+                .checked_add(total)
+                .and_then(|end| end.checked_sub(extended))
+                .is_some_and(|start| start >= 0)
+        } else {
+            self.source_in
+                .checked_add(extended)
+                .is_some_and(|end| end <= limit)
+        }
+    }
+
+    pub(crate) fn crossfade_right_fits(
+        &self,
+        total: TimeUs,
+        before: TimeUs,
+        limit: TimeUs,
+    ) -> bool {
+        if self.time_remap.is_reversed() {
+            self.source_in
+                .checked_add(total)
+                .and_then(|end| end.checked_add(before))
+                .is_some_and(|end| end <= limit)
+        } else {
+            self.source_in
+                .checked_sub(before)
+                .is_some_and(|start| start >= 0)
+        }
+    }
+}
+
 impl Project {
     /// Validates every structural invariant of the model.
     pub fn validate(&self) -> Result<(), CoreError> {
@@ -585,16 +633,7 @@ impl Project {
                 .checked_add(after)
                 .and_then(|duration| left.time_remap.source_duration_us(duration))
                 .ok_or_else(|| CoreError::validation("audio crossfade source range overflows"))?;
-            let left_ok = if left.time_remap.is_reversed() {
-                left.source_in
-                    .checked_add(left_total)
-                    .and_then(|end| end.checked_sub(left_extended))
-                    .is_some_and(|start| start >= 0)
-            } else {
-                left.source_in
-                    .checked_add(left_extended)
-                    .is_some_and(|end| end <= left_limit)
-            };
+            let left_ok = left.crossfade_left_fits(left_total, left_extended, left_limit);
             let right_total = right
                 .time_remap
                 .source_duration_us(right.duration)
@@ -603,18 +642,7 @@ impl Project {
                 .time_remap
                 .source_before_start_us(before)
                 .ok_or_else(|| CoreError::validation("audio crossfade source range overflows"))?;
-            let right_ok = if right.time_remap.is_reversed() {
-                right
-                    .source_in
-                    .checked_add(right_total)
-                    .and_then(|end| end.checked_add(right_before))
-                    .is_some_and(|end| end <= right_limit)
-            } else {
-                right
-                    .source_in
-                    .checked_sub(right_before)
-                    .is_some_and(|start| start >= 0)
-            };
+            let right_ok = right.crossfade_right_fits(right_total, right_before, right_limit);
             if !left_ok || !right_ok {
                 return Err(CoreError::validation(
                     "audio crossfade requires source samples on both sides of the edit",
@@ -710,12 +738,7 @@ impl Project {
                         clip.id
                     )));
                 }
-                if clip.source_in != 0 {
-                    return Err(CoreError::validation(format!(
-                        "adjustment clip {} must keep source_in at 0",
-                        clip.id
-                    )));
-                }
+                clip.validate_zero_source_in("adjustment")?;
             }
             ClipContent::Compound { compound_id } => {
                 if !matches!(track_kind, TrackKind::Video | TrackKind::Audio) {
@@ -796,12 +819,7 @@ impl Project {
             )));
         }
         if asset.kind.is_static() {
-            if clip.source_in != 0 {
-                return Err(CoreError::validation(format!(
-                    "static clip {} must keep source_in at 0",
-                    clip.id
-                )));
-            }
+            clip.validate_zero_source_in("static")?;
             return Ok(());
         }
         if clip.source_in < 0 {
@@ -967,12 +985,7 @@ fn validate_text_clip(
             clip.id
         )));
     }
-    if clip.source_in != 0 {
-        return Err(CoreError::validation(format!(
-            "text clip {} must keep source_in at 0",
-            clip.id
-        )));
-    }
+    clip.validate_zero_source_in("text")?;
     text.style.validate()?;
     let mut previous_end: Option<TimeUs> = None;
     for word in &text.words {

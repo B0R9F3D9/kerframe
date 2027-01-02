@@ -153,6 +153,18 @@ impl<'e, 'r> LayoutPlanner<'e, 'r> {
         }
     }
 
+    fn new_media_clip(&mut self, base: &str) -> Clip {
+        let clip_id = (self.context.clip_id)(base, &self.pending_clips);
+        self.pending_clips.insert(clip_id.as_ref().to_owned());
+        Clip::new_media(
+            clip_id,
+            self.request.asset_id.clone(),
+            self.request.start_us,
+            0,
+            self.request.duration_us,
+        )
+    }
+
     fn plan_visual(&mut self) {
         let request = self.request;
         let start_us = request.start_us;
@@ -183,15 +195,7 @@ impl<'e, 'r> LayoutPlanner<'e, 'r> {
         };
         self.used_track_ids.insert(track_id.clone());
         let clip_base = format!("{}_video", request.asset_base);
-        let clip_id = (self.context.clip_id)(&clip_base, &self.pending_clips);
-        self.pending_clips.insert(clip_id.as_ref().to_owned());
-        let mut clip = Clip::new_media(
-            clip_id,
-            request.asset_id.clone(),
-            start_us,
-            0,
-            request.duration_us,
-        );
+        let mut clip = self.new_media_clip(&clip_base);
         if let Some(first_stream) = audio_streams_for(request.kind, request.metadata).first() {
             clip.audio.stream_index = first_stream.stream_index;
         }
@@ -245,15 +249,7 @@ impl<'e, 'r> LayoutPlanner<'e, 'r> {
         };
         self.used_track_ids.insert(track_id.clone());
         let clip_base = format!("{}_audio_{}", request.asset_base, stream.stream_index);
-        let clip_id = (self.context.clip_id)(&clip_base, &self.pending_clips);
-        self.pending_clips.insert(clip_id.as_ref().to_owned());
-        let mut clip = Clip::new_media(
-            clip_id,
-            request.asset_id.clone(),
-            start_us,
-            0,
-            request.duration_us,
-        );
+        let mut clip = self.new_media_clip(&clip_base);
         clip.audio.stream_index = stream.stream_index;
         clip.audio.micro_fade_us = request.audio_default_micro_fade_us;
         clip.link_group = self.link_group.clone();
