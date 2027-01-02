@@ -165,6 +165,18 @@ pub struct Track {
 }
 
 impl Track {
+    #[must_use]
+    pub fn first_clip_ending_after(&self, time_us: i64) -> usize {
+        self.clips
+            .partition_point(|clip| clip.timeline_end() <= time_us)
+    }
+
+    #[must_use]
+    pub fn first_clip_starting_at_or_after(&self, time_us: i64) -> usize {
+        self.clips
+            .partition_point(|clip| clip.timeline_start < time_us)
+    }
+
     pub fn new(id: TrackId, kind: TrackKind, name: impl Into<String>) -> Self {
         Self {
             id,
@@ -202,4 +214,15 @@ pub struct Timeline {
     pub markers: Vec<Marker>,
     #[serde(default)]
     pub tracks: Vec<Arc<Track>>,
+}
+
+impl Timeline {
+    pub(crate) fn duration_us(&self) -> TimeUs {
+        self.tracks
+            .iter()
+            .flat_map(|track| track.clips.iter())
+            .map(|clip| clip.timeline_end())
+            .max()
+            .unwrap_or(0)
+    }
 }

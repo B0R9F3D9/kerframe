@@ -1,6 +1,7 @@
 //! Linked A/V selection/move/razor/trim, ripple delete/trim and J/L-cut.
 
 use super::*;
+use crate::panes::timeline::TrackLayout;
 use iced::keyboard::key::{Code, Named, Physical};
 use iced::keyboard::{Event as KeyEvent, Key, Location, Modifiers};
 use kerframe_core::{ClipId, EditCommand, LinkGroupId, RippleScope, TrimEdge};
@@ -98,8 +99,7 @@ fn clip_duration(app: &App, clip_id: &str) -> TimeUs {
 }
 
 fn track_mid_y(app: &App, bounds: Rectangle, track_index: usize) -> f32 {
-    let geometry =
-        crate::panes::timeline::TrackLayout::new(&app.timeline_viewport(bounds.width), 1.);
+    let geometry = TrackLayout::new(&app.timeline_viewport(bounds.width), 1.);
     let (top, bottom) = geometry.clip_vertical_range(track_index);
     bounds.y + (top + bottom) * 0.5
 }

@@ -797,6 +797,7 @@ impl AppSettings {
 
 #[cfg(test)]
 mod tests {
+    use super::AppearanceSettings;
     use std::collections::BTreeMap;
 
     use super::{
@@ -1023,9 +1024,9 @@ mod tests {
 
         let dups = AppSettings {
             keymap_overrides: BTreeMap::from([("x".to_owned(), "Ctrl+X".to_owned())]),
-            appearance: super::AppearanceSettings {
+            appearance: AppearanceSettings {
                 effect_favorites: vec!["blur".to_owned()],
-                ..super::AppearanceSettings::default()
+                ..AppearanceSettings::default()
             },
             ..AppSettings::default()
         };

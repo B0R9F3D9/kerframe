@@ -111,9 +111,7 @@ fn apply_clip_property(project: &mut Project, change: &PropertyChange) -> Result
             project.timeline.tracks[track_index].id
         )));
     }
-    let track = project
-        .track_mut(track_index)
-        .ok_or_else(|| CoreError::validation("track index out of bounds"))?;
+    let track = project.track_mut_checked(track_index)?;
     let clip = track
         .clip_mut(clip_index)
         .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))?;
@@ -127,10 +125,7 @@ fn validate_audio_stream(
 ) -> Result<(), CoreError> {
     let (track_index, clip_index) = project.locate_clip(clip_id)?;
     let clip = project
-        .timeline
-        .tracks
-        .get(track_index)
-        .and_then(|track| track.clips.get(clip_index))
+        .clip(track_index, clip_index)
         .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))?;
     let Some(asset_id) = clip.asset_id() else {
         return Err(CoreError::validation("only media clips have audio streams"));
@@ -157,7 +152,7 @@ fn apply_property_to_clip(clip: &mut Clip, change: &PropertyChange) -> Result<()
     apply_visual_property(clip, change)
 }
 
-fn effect_mut<'a>(
+pub(super) fn effect_mut<'a>(
     clip: &'a mut Clip,
     effect_id: &crate::ids::EffectId,
 ) -> Result<&'a mut crate::effects::Effect, CoreError> {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::pause;
 
 fn move_override(
     clip_id: &str,
@@ -111,7 +112,7 @@ fn zoom_scroll_wheel_and_fit_do_not_rerender_preview_or_change_playhead()
     assert!(normalized.end_us() <= timeline_bound_us(app.snapshot().project()));
     assert_eq!(app.snapshot().revision(), revision);
     assert_eq!(app.transport().playhead_us(), playhead);
-    crate::test_support::pause(Duration::from_millis(25));
+    pause(Duration::from_millis(25));
     assert_eq!(renderer.rendered_count(), rendered);
     assert_eq!(renderer.current_view_key(), view_key);
     Ok(())

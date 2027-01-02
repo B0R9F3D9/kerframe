@@ -4,6 +4,7 @@
 //! This module also owns animation trimming across all clip properties, word-level subtitle
 //! splitting/rebuilding and deterministic generation of fresh clip/effect identifiers for
 //! split halves.
+use super::locate_track;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -15,10 +16,7 @@ use crate::RippleScope;
 use crate::effects::Effect;
 use crate::error::CoreError;
 use crate::ids::{AssetId, ClipId, CompoundId, EffectId, LinkGroupId, TrackId};
-use crate::model::trim::{
-    rebuild_text_from_words, split_speed_curve, split_words_left, split_words_right,
-    trim_clip_animations_end, trim_clip_animations_start,
-};
+use crate::model::trim::{split_speed_curve, trim_clip_animations_end, trim_clip_animations_start};
 use crate::model::{
     Asset, AudioCrossfade, Clip, ClipContent, Project, TimeRemap, Timeline, Track, TrackKind,
 };
@@ -41,17 +39,18 @@ pub(super) fn apply_add_clip(
 pub(super) fn apply_remove_clip(project: &mut Project, clip_id: &ClipId) -> Result<(), CoreError> {
     let (track_index, clip_index) = project.locate_clip(clip_id)?;
     {
-        let track = project
-            .track_mut(track_index)
-            .ok_or_else(|| CoreError::validation("track index out of bounds"))?;
-        if clip_index >= track.clips.len() {
-            return Err(CoreError::UnknownClip(clip_id.clone()));
-        }
-        track.clips.remove(clip_index);
+        let track = project.track_mut_checked(track_index)?;
+        remove_track_clip(track, clip_index, clip_id)?;
     }
-    repair_track_crossfades(project, track_index);
-    project.repair_track_transitions(track_index);
+    project.repair_track_transitions_and_crossfades(track_index);
     Ok(())
+}
+
+fn remove_track_clip(track: &mut Track, index: usize, id: &ClipId) -> Result<Arc<Clip>, CoreError> {
+    if index >= track.clips.len() {
+        return Err(CoreError::UnknownClip(id.clone()));
+    }
+    Ok(track.clips.remove(index))
 }
 
 fn clear_crossfade(slot: &mut Arc<Clip>) {
@@ -110,16 +109,7 @@ fn crossfade_duration_fits(
     else {
         return false;
     };
-    let left_fits = if left.time_remap.is_reversed() {
-        left.source_in
-            .checked_add(left_total)
-            .and_then(|end| end.checked_sub(left_extended))
-            .is_some_and(|start| start >= 0)
-    } else {
-        left.source_in
-            .checked_add(left_extended)
-            .is_some_and(|end| end <= left_len)
-    };
+    let left_fits = left.crossfade_left_fits(left_total, left_extended, left_len);
     if !left_fits {
         return false;
     }
@@ -129,18 +119,7 @@ fn crossfade_duration_fits(
     let Some(right_before) = right.time_remap.source_before_start_us(before) else {
         return false;
     };
-    if right.time_remap.is_reversed() {
-        right
-            .source_in
-            .checked_add(right_total)
-            .and_then(|end| end.checked_add(right_before))
-            .is_some_and(|end| end <= right_len)
-    } else {
-        right
-            .source_in
-            .checked_sub(right_before)
-            .is_some_and(|start| start >= 0)
-    }
+    right.crossfade_right_fits(right_total, right_before, right_len)
 }
 
 fn max_fitting_crossfade(
@@ -170,78 +149,85 @@ fn max_fitting_crossfade(
     low
 }
 
-pub(super) fn repair_track_crossfades(project: &mut Project, track_index: usize) {
-    let Project {
-        assets,
-        timeline,
-        compounds,
-        ..
-    } = project;
-    let Some(track) = timeline.tracks.get_mut(track_index).map(Arc::make_mut) else {
-        return;
-    };
-    if track.kind != TrackKind::Audio {
-        for clip in &mut track.clips {
-            clear_crossfade(clip);
-        }
-        return;
-    }
-    for index in 0..track.clips.len() {
-        let Some(current_duration) = track.clips[index]
-            .audio
-            .crossfade_out
-            .as_ref()
-            .map(|transition| transition.duration_us)
-        else {
-            continue;
-        };
-        let left = Arc::clone(&track.clips[index]);
-        let Some(right) = track.clips.get(index + 1).map(Arc::clone) else {
-            clear_crossfade(&mut track.clips[index]);
-            continue;
-        };
-        let target_matches = left
-            .audio
-            .crossfade_out
-            .as_ref()
-            .is_some_and(|transition| transition.next_clip_id == right.id);
-        if !target_matches || left.timeline_end() != right.timeline_start {
-            clear_crossfade(&mut track.clips[index]);
-            continue;
-        }
-        let incoming_after = if index > 0 {
-            let previous = &track.clips[index - 1];
-            if previous.timeline_end() == left.timeline_start {
-                previous
-                    .audio
-                    .crossfade_out
-                    .as_ref()
-                    .filter(|transition| transition.next_clip_id == left.id)
-                    .map_or(0, |transition| transition.lengths().1)
-            } else {
-                0
-            }
-        } else {
-            0
-        };
-        let max_duration = max_fitting_crossfade(
+impl Project {
+    fn repair_track_crossfades(&mut self, track_index: usize) {
+        let Project {
             assets,
+            timeline,
             compounds,
-            &left,
-            &right,
-            incoming_after,
-            current_duration,
-        );
-        if max_duration <= 0 {
-            clear_crossfade(&mut track.clips[index]);
-        } else if max_duration < current_duration
-            && let Some(transition) = Arc::make_mut(&mut track.clips[index])
+            ..
+        } = self;
+        let Some(track) = timeline.tracks.get_mut(track_index).map(Arc::make_mut) else {
+            return;
+        };
+        if track.kind != TrackKind::Audio {
+            for clip in &mut track.clips {
+                clear_crossfade(clip);
+            }
+            return;
+        }
+        for index in 0..track.clips.len() {
+            let Some(current_duration) = track.clips[index]
                 .audio
                 .crossfade_out
-                .as_mut()
-        {
-            transition.duration_us = max_duration;
+                .as_ref()
+                .map(|transition| transition.duration_us)
+            else {
+                continue;
+            };
+            let left = Arc::clone(&track.clips[index]);
+            let Some(right) = track.clips.get(index + 1).map(Arc::clone) else {
+                clear_crossfade(&mut track.clips[index]);
+                continue;
+            };
+            let target_matches = left
+                .audio
+                .crossfade_out
+                .as_ref()
+                .is_some_and(|transition| transition.next_clip_id == right.id);
+            if !target_matches || left.timeline_end() != right.timeline_start {
+                clear_crossfade(&mut track.clips[index]);
+                continue;
+            }
+            let incoming_after = if index > 0 {
+                let previous = &track.clips[index - 1];
+                if previous.timeline_end() == left.timeline_start {
+                    previous
+                        .audio
+                        .crossfade_out
+                        .as_ref()
+                        .filter(|transition| transition.next_clip_id == left.id)
+                        .map_or(0, |transition| transition.lengths().1)
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            let max_duration = max_fitting_crossfade(
+                assets,
+                compounds,
+                &left,
+                &right,
+                incoming_after,
+                current_duration,
+            );
+            if max_duration <= 0 {
+                clear_crossfade(&mut track.clips[index]);
+            } else if max_duration < current_duration
+                && let Some(transition) = Arc::make_mut(&mut track.clips[index])
+                    .audio
+                    .crossfade_out
+                    .as_mut()
+            {
+                transition.duration_us = max_duration;
+            }
         }
+    }
+
+    pub(super) fn repair_track_transitions_and_crossfades(&mut self, index: usize) {
+        self.repair_track_crossfades(index);
+        self.repair_track_transitions(index);
     }
 }
 
@@ -275,7 +261,7 @@ fn generate_right_clip_id(
 }
 
 fn collect_effect_ids(project: &Project, used: &mut BTreeSet<EffectId>) {
-    for timeline in std::iter::once(&project.timeline).chain(project.compounds.values()) {
+    for timeline in project.timelines() {
         for track in &timeline.tracks {
             for clip in &track.clips {
                 for effect in &clip.effects {
@@ -451,9 +437,7 @@ fn split_clip(
     left.source_in = split_remap.left_source_in;
     trim_clip_animations_end(&mut left, cut);
     if let Some(text) = left.text_mut() {
-        let had_words = !text.words.is_empty();
-        text.words = split_words_left(&text.words, cut);
-        rebuild_text_from_words(text, had_words);
+        text.retain_words_before(cut);
     }
 
     let mut right = (*original).clone();
@@ -466,9 +450,7 @@ fn split_clip(
     assign_unique_split_effect_ids(project, allocator, &mut right, &right_id)?;
     trim_clip_animations_start(&mut right, cut);
     if let Some(text) = right.text_mut() {
-        let had_words = !text.words.is_empty();
-        text.words = split_words_right(&text.words, cut)?;
-        rebuild_text_from_words(text, had_words);
+        text.retain_words_after(cut)?;
     }
 
     let track = project
@@ -478,8 +460,7 @@ fn split_clip(
         *slot = Arc::new(left);
     }
     insert_clip_sorted(track, Arc::new(right));
-    repair_track_crossfades(project, track_index);
-    project.repair_track_transitions(track_index);
+    project.repair_track_transitions_and_crossfades(track_index);
     Ok(right_id)
 }
 
@@ -491,23 +472,14 @@ pub(super) fn apply_trim_clip(
 ) -> Result<(), CoreError> {
     let (track_index, clip_index) = project.locate_clip(clip_id)?;
     let original = project
-        .timeline
-        .tracks
-        .get(track_index)
-        .and_then(|track| track.clips.get(clip_index))
+        .clip(track_index, clip_index)
         .cloned()
         .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))?;
     let trimmed = project.trim_clip_preview(&original, edge, new_boundary)?;
-    let track = project
-        .track_mut(track_index)
-        .ok_or_else(|| CoreError::validation("track index out of bounds"))?;
-    if clip_index >= track.clips.len() {
-        return Err(CoreError::UnknownClip(clip_id.clone()));
-    }
-    track.clips.remove(clip_index);
+    let track = project.track_mut_checked(track_index)?;
+    remove_track_clip(track, clip_index, clip_id)?;
     insert_clip_sorted(track, Arc::new(trimmed));
-    repair_track_crossfades(project, track_index);
-    project.repair_track_transitions(track_index);
+    project.repair_track_transitions_and_crossfades(track_index);
     Ok(())
 }
 
@@ -524,13 +496,8 @@ fn apply_move_clip_inner(
     }
     let (source_track_index, clip_index) = project.locate_clip(clip_id)?;
     let target_track_index = writable_track(project, target_track_id)?;
-    let source_track = project
-        .track_mut(source_track_index)
-        .ok_or_else(|| CoreError::validation("track index out of bounds"))?;
-    if clip_index >= source_track.clips.len() {
-        return Err(CoreError::UnknownClip(clip_id.clone()));
-    }
-    let mut clip = source_track.clips.remove(clip_index);
+    let source_track = project.track_mut_checked(source_track_index)?;
+    let mut clip = remove_track_clip(source_track, clip_index, clip_id)?;
     Arc::make_mut(&mut clip).timeline_start = timeline_start;
     let target_track = project
         .track_mut(target_track_index)
@@ -547,11 +514,9 @@ pub(super) fn apply_move_clip(
 ) -> Result<(), CoreError> {
     let (source_track_index, target_track_index) =
         apply_move_clip_inner(project, clip_id, target_track_id, timeline_start)?;
-    repair_track_crossfades(project, source_track_index);
-    project.repair_track_transitions(source_track_index);
+    project.repair_track_transitions_and_crossfades(source_track_index);
     if target_track_index != source_track_index {
-        repair_track_crossfades(project, target_track_index);
-        project.repair_track_transitions(target_track_index);
+        project.repair_track_transitions_and_crossfades(target_track_index);
     }
     Ok(())
 }
@@ -579,9 +544,7 @@ pub(super) fn apply_move_clips_group(
         if !has_moved_reference {
             continue;
         }
-        let track = project
-            .track_mut(track_index)
-            .ok_or_else(|| CoreError::validation("track index out of bounds"))?;
+        let track = project.track_mut_checked(track_index)?;
         let mut kept = Vec::with_capacity(track.transitions.len());
         for transition in track.transitions.drain(..) {
             if moved_ids.contains(&transition.left_clip_id)
@@ -631,16 +594,13 @@ pub(super) fn apply_move_clips_group(
                 })
             });
         if let Some(target_track_index) = target_track_index {
-            let track = project
-                .track_mut(target_track_index)
-                .ok_or_else(|| CoreError::validation("track index out of bounds"))?;
+            let track = project.track_mut_checked(target_track_index)?;
             track.transitions.push(transition);
             affected.insert(target_track_index);
         }
     }
     for track_index in affected {
-        repair_track_crossfades(project, track_index);
-        project.repair_track_transitions(track_index);
+        project.repair_track_transitions_and_crossfades(track_index);
     }
     Ok(())
 }
@@ -654,10 +614,7 @@ pub(super) fn apply_add_effect(
     ensure_effect_id_unique(project, &effect.id)?;
     let (track_index, clip_index) = project.locate_clip(clip_id)?;
     let clip = project
-        .timeline
-        .tracks
-        .get(track_index)
-        .and_then(|track| track.clips.get(clip_index))
+        .clip(track_index, clip_index)
         .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))?;
     effect.validate(clip.duration)?;
     let insert_at = index.unwrap_or(clip.effects.len());
@@ -667,10 +624,7 @@ pub(super) fn apply_add_effect(
             clip.effects.len()
         )));
     }
-    let clip = project
-        .track_mut(track_index)
-        .and_then(|track| track.clip_mut(clip_index))
-        .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))?;
+    let clip = project.clip_mut_or_err(track_index, clip_index, clip_id)?;
     clip.effects.insert(insert_at, effect.clone());
     Ok(())
 }
@@ -681,10 +635,7 @@ pub(super) fn apply_remove_effect(
     effect_id: &EffectId,
 ) -> Result<(), CoreError> {
     let (track_index, clip_index, effect_index) = locate_effect(project, clip_id, effect_id)?;
-    let clip = project
-        .track_mut(track_index)
-        .and_then(|track| track.clip_mut(clip_index))
-        .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))?;
+    let clip = project.clip_mut_or_err(track_index, clip_index, clip_id)?;
     clip.effects.remove(effect_index);
     Ok(())
 }
@@ -696,10 +647,7 @@ pub(super) fn apply_reorder_effect(
     new_index: usize,
 ) -> Result<(), CoreError> {
     let (track_index, clip_index, old_index) = locate_effect(project, clip_id, effect_id)?;
-    let clip = project
-        .track_mut(track_index)
-        .and_then(|track| track.clip_mut(clip_index))
-        .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))?;
+    let clip = project.clip_mut_or_err(track_index, clip_index, clip_id)?;
     if new_index >= clip.effects.len() {
         return Err(CoreError::validation(format!(
             "new_index {new_index} is out of bounds for {} effects",
@@ -783,7 +731,7 @@ pub(super) fn duplicate(
         let (source, _, original) = project
             .find_clip(id)
             .ok_or_else(|| CoreError::UnknownClip(id.clone()))?;
-        let index = super::locate_track(project, &source.id)?;
+        let index = locate_track(project, &source.id)?;
         let target = index
             .checked_add_signed(offset as isize)
             .and_then(|i| project.timeline.tracks.get(i))
@@ -824,6 +772,19 @@ pub(super) fn duplicate(
     Ok(())
 }
 
+fn prepare_clip_insertion(
+    project: &Project,
+    target: &TrackId,
+    clip: &Clip,
+) -> Result<usize, CoreError> {
+    let index = writable_track(project, target)?;
+    ensure_clip_id_unique(project, &clip.id)?;
+    for effect in &clip.effects {
+        ensure_effect_id_unique(project, &effect.id)?;
+    }
+    Ok(index)
+}
+
 pub(super) fn overwrite(
     project: &mut Project,
     target: &TrackId,
@@ -831,11 +792,7 @@ pub(super) fn overwrite(
     allocator: &mut EditIds<'_>,
     link_override: Option<LinkGroupId>,
 ) -> Result<(), CoreError> {
-    let i = writable_track(project, target)?;
-    ensure_clip_id_unique(project, &clip.id)?;
-    for effect in &clip.effects {
-        ensure_effect_id_unique(project, &effect.id)?;
-    }
+    let i = prepare_clip_insertion(project, target, clip)?;
     let start = clip.timeline_start;
     let end = start
         .checked_add(clip.duration)
@@ -865,8 +822,7 @@ pub(super) fn overwrite(
         inserted.link_group = Some(group);
     }
     apply_add_clip(project, target, &inserted)?;
-    repair_track_crossfades(project, i);
-    project.repair_track_transitions(i);
+    project.repair_track_transitions_and_crossfades(i);
     Ok(())
 }
 
@@ -1004,11 +960,7 @@ pub(super) fn insert(
     link_group: Option<LinkGroupId>,
     fresh_groups: &mut super::FreshInsertGroups,
 ) -> Result<(), CoreError> {
-    let index = writable_track(project, target)?;
-    ensure_clip_id_unique(project, &clip.id)?;
-    for effect in &clip.effects {
-        ensure_effect_id_unique(project, &effect.id)?;
-    }
+    let index = prepare_clip_insertion(project, target, clip)?;
     let at = clip.timeline_start;
     if at < 0 || clip.duration <= 0 || at.checked_add(clip.duration).is_none() {
         return Err(CoreError::validation("invalid insert interval"));
@@ -1029,8 +981,7 @@ pub(super) fn insert(
     inserted.link_group = link_group;
     apply_add_clip(project, target, &inserted)?;
     for &(index, _, _) in &affected {
-        repair_track_crossfades(project, index);
-        project.repair_track_transitions(index);
+        project.repair_track_transitions_and_crossfades(index);
     }
     Ok(())
 }

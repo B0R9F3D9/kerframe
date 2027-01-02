@@ -1,5 +1,6 @@
 //! Tests for the parent module.
 
+use crate::app::tests::test_app_with_project;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -246,7 +247,7 @@ fn horizontal_timeline_splitter_drags_up_to_increase_height() {
 #[test]
 fn resizing_preserves_preferred_sizes_and_commits_only_the_dragged_panel()
 -> Result<(), Box<dyn std::error::Error>> {
-    let mut app = crate::app::tests::test_app_with_project(kerframe_core::Project::new(
+    let mut app = test_app_with_project(kerframe_core::Project::new(
         kerframe_core::CanvasSettings::default(),
     ))?;
     app.tokens.ui_scale = 1.;
@@ -277,7 +278,7 @@ fn resizing_preserves_preferred_sizes_and_commits_only_the_dragged_panel()
 #[test]
 fn project_settings_scrolls_only_the_body_in_short_windows()
 -> Result<(), Box<dyn std::error::Error>> {
-    let mut app = crate::app::tests::test_app_with_project(kerframe_core::Project::new(
+    let mut app = test_app_with_project(kerframe_core::Project::new(
         kerframe_core::CanvasSettings::default(),
     ))?;
     let renderer = renderer();
@@ -313,7 +314,7 @@ fn project_settings_scrolls_only_the_body_in_short_windows()
 fn short_context_menu_keeps_full_height_rows_inside_a_scrollable()
 -> Result<(), Box<dyn std::error::Error>> {
     use kerframe_design::widgets::menu::MenuWidth;
-    let app = crate::app::tests::test_app_with_project(kerframe_core::Project::new(
+    let app = test_app_with_project(kerframe_core::Project::new(
         kerframe_core::CanvasSettings::default(),
     ))?;
     let renderer = renderer();
@@ -346,8 +347,7 @@ fn short_context_menu_keeps_full_height_rows_inside_a_scrollable()
 
 #[test]
 fn empty_editor_background_keeps_default_cursor() -> Result<(), Box<dyn std::error::Error>> {
-    let app =
-        crate::app::tests::test_app_with_project(kerframe_core::Project::new(Default::default()))?;
+    let app = test_app_with_project(kerframe_core::Project::new(Default::default()))?;
     let renderer = renderer();
     let mut view = app.view();
     let mut tree = Tree::new(&view);

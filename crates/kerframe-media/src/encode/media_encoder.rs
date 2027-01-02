@@ -6,6 +6,9 @@
     reason = "FFmpeg native encoder frame setup/copies are isolated in kerframe-media"
 )]
 
+use crate::ffmpeg_util::export_pixel_format;
+use crate::paths::persist_temp;
+use crate::probe::native_codec::vaapi_nodes;
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
@@ -217,21 +220,19 @@ impl EncodeInputFrame {
                 source
                     .make_writable()
                     .map_err(|error| encoding_error("get writable RGBA source frame", error))?;
-                copy_rows_into_plane(
+                copy_video_rows(
                     source,
                     packed,
-                    rgba.width as usize * 4,
-                    rgba.height as usize,
+                    &[(rgba.width as usize * 4, rgba.height as usize)],
                 )?;
                 scaler
                     .scale_frame(source, 0, rgba.height, &mut self.frame)
                     .map_err(|error| encoding_error("convert RGBA video frame", error))?;
             } else {
-                copy_rows_into_plane(
+                copy_video_rows(
                     &mut self.frame,
                     packed,
-                    rgba.width as usize * 4,
-                    rgba.height as usize,
+                    &[(rgba.width as usize * 4, rgba.height as usize)],
                 )?;
             }
             return Ok(());
@@ -586,9 +587,7 @@ impl MediaEncoder {
         let file = std::fs::OpenOptions::new().write(true).open(&temporary)?;
         file.sync_all()?;
         drop(file);
-        temporary
-            .persist(&destination)
-            .map_err(|error| MediaError::Io(error.error))?;
+        persist_temp(temporary, &destination)?;
         #[cfg(unix)]
         if let Some(parent) = destination.parent()
             && let Ok(dir) = std::fs::File::open(parent)
@@ -690,7 +689,7 @@ impl NativeVideo {
                 (context, None)
             }
             Some(HardwareTarget::Vaapi) => {
-                let nodes = crate::probe::native_codec::vaapi_nodes();
+                let nodes = vaapi_nodes();
                 if nodes.is_empty() {
                     return Err(MediaError::Unsupported(
                         "no VAAPI render device is available".to_owned(),
@@ -1227,16 +1226,6 @@ fn prepare_packet(packet: &mut AVPacket, stream: StreamRef, video: bool) {
     packet.rescale_ts(stream.encode_time_base, stream.mux_time_base);
 }
 
-fn pixel_format(format: ExportPixelFormat) -> ffi::AVPixelFormat {
-    match format {
-        ExportPixelFormat::Nv12 => ffi::AV_PIX_FMT_NV12,
-        ExportPixelFormat::P010le => ffi::AV_PIX_FMT_P010LE,
-        ExportPixelFormat::Yuv420p => ffi::AV_PIX_FMT_YUV420P,
-        ExportPixelFormat::Yuv420p10le => ffi::AV_PIX_FMT_YUV420P10LE,
-        ExportPixelFormat::Yuv422p10le => ffi::AV_PIX_FMT_YUV422P10LE,
-    }
-}
-
 fn configure_rgba_conversion(scaler: &mut SwsContext) -> Result<(), MediaError> {
     // SAFETY: libswscale owns the static BT.709 coefficient table.
     let matrix = unsafe { ffi::sws_getCoefficients(ffi::SWS_CS_ITU709 as i32) };
@@ -1273,7 +1262,7 @@ fn spec_frame_format(spec: &VideoEncodeSpec) -> ffi::AVPixelFormat {
         return match spec.encoder.as_str() {
             "prores_ks" => ffi::AV_PIX_FMT_YUV422P10LE,
             "dnxhd" => ffi::AV_PIX_FMT_YUV422P,
-            _ => pixel_format(spec.pixel_format),
+            _ => export_pixel_format(spec.pixel_format),
         };
     }
     let id = spec.encoder.to_ascii_lowercase();
@@ -1421,39 +1410,6 @@ fn video_planes(format: ExportPixelFormat, width: usize, height: usize) -> Vec<(
     }
 }
 
-fn copy_rows_into_plane(
-    frame: &mut AVFrame,
-    bytes: &[u8],
-    row_bytes: usize,
-    rows: usize,
-) -> Result<(), MediaError> {
-    let expected = row_bytes
-        .checked_mul(rows)
-        .ok_or_else(|| MediaError::InvalidData("video frame size overflow".to_owned()))?;
-    if bytes.len() != expected {
-        return Err(MediaError::InvalidData(format!(
-            "native video frame expected {expected} bytes, got {}",
-            bytes.len()
-        )));
-    }
-    let stride = usize::try_from(frame.linesize[0]).unwrap_or(0);
-    let base = frame.data[0];
-    if base.is_null() || stride < row_bytes {
-        return Err(MediaError::InvalidData(
-            "video encoder frame plane has invalid data or row stride".to_owned(),
-        ));
-    }
-    for (row, source) in bytes.chunks(row_bytes).enumerate() {
-        // SAFETY: `base` is an AVFrame-owned plane and the checked row stays within its stride.
-        let destination = unsafe { base.add(row * stride) };
-        // SAFETY: source and destination are distinct and both span `row_bytes`.
-        unsafe {
-            ptr::copy_nonoverlapping(source.as_ptr(), destination, row_bytes);
-        }
-    }
-    Ok(())
-}
-
 fn copy_video_rows(
     frame: &mut AVFrame,
     mut bytes: &[u8],
@@ -1461,8 +1417,10 @@ fn copy_video_rows(
 ) -> Result<(), MediaError> {
     let size = planes
         .iter()
-        .map(|&(width, height)| width * height)
-        .sum::<usize>();
+        .try_fold(0usize, |size, &(width, height)| {
+            size.checked_add(width.checked_mul(height)?)
+        })
+        .ok_or_else(|| MediaError::InvalidData("video frame size overflow".to_owned()))?;
     if bytes.len() != size {
         return Err(MediaError::InvalidData(format!(
             "native video frame expected {size} bytes, got {}",
@@ -1472,7 +1430,7 @@ fn copy_video_rows(
     for (plane, &(row_bytes, rows)) in planes.iter().enumerate() {
         let stride = usize::try_from(frame.linesize[plane]).unwrap_or(0);
         let base = frame.data[plane];
-        if base.is_null() || stride < row_bytes {
+        if row_bytes == 0 || base.is_null() || stride < row_bytes {
             return Err(MediaError::InvalidData(
                 "video encoder frame plane has invalid data or row stride".to_owned(),
             ));

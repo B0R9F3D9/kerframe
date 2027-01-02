@@ -1,3 +1,13 @@
+use super::moov_expected_total_frames;
+use super::moov_reserve_bytes;
+use super::mux_header_outcome;
+use super::mux_options_for_muxer;
+use super::open_output_mux;
+use super::open_output_mux_with_options;
+use super::write_mux_header_options;
+use crate::MediaError;
+use crate::paths::media_file_url;
+use crate::probe::encoders::detect_software_encoders;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -82,7 +92,7 @@ fn unique_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
 }
 
 fn software_h264() -> Option<String> {
-    let detected = crate::probe::encoders::detect_software_encoders();
+    let detected = detect_software_encoders();
     for preferred in ["libx264", "libopenh264"] {
         if detected
             .iter()
@@ -125,10 +135,7 @@ fn video_bytes(format: ExportPixelFormat, width: u32, height: u32) -> usize {
     }
 }
 
-fn encode_two_frames(
-    path: &std::path::Path,
-    spec: &VideoEncodeSpec,
-) -> Result<(), crate::MediaError> {
+fn encode_two_frames(path: &std::path::Path, spec: &VideoEncodeSpec) -> Result<(), MediaError> {
     let mut encoder = MediaEncoder::create(path, spec, None)?;
     let mut input = EncodeInputFrame::new(spec)?;
     let zeros = vec![0_u8; video_bytes(spec.pixel_format, spec.width, spec.height)];
@@ -174,7 +181,7 @@ fn svt_rejects_bitrate_caps_and_cleans_up_failed_codec_open()
             .insert("svtav1-params".into(), params.into());
         assert!(matches!(
             MediaEncoder::create(&path, &spec, None),
-            Err(crate::MediaError::InvalidData(_))
+            Err(MediaError::InvalidData(_))
         ));
     }
 
@@ -182,7 +189,7 @@ fn svt_rejects_bitrate_caps_and_cleans_up_failed_codec_open()
     spec.user_options.insert("preset".into(), "invalid".into());
     assert!(matches!(
         MediaEncoder::create(&path, &spec, None),
-        Err(crate::MediaError::Ffmpeg(_))
+        Err(MediaError::Ffmpeg(_))
     ));
     assert!(dir.path().read_dir()?.next().is_none());
     Ok(())
@@ -190,7 +197,7 @@ fn svt_rejects_bitrate_caps_and_cleans_up_failed_codec_open()
 
 #[test]
 fn libsvtav1_encodes_10bit_frames() -> Result<(), Box<dyn std::error::Error>> {
-    let available = crate::probe::encoders::detect_software_encoders()
+    let available = detect_software_encoders()
         .into_iter()
         .any(|info| info.available && info.id == "libsvtav1");
     if !available {
@@ -379,9 +386,9 @@ fn unrecognized_internal_mux_and_io_options_fail() -> Result<(), Box<dyn std::er
     let _trace_guard = lock_tracing_tests();
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("mux-options.mp4");
-    let url = crate::paths::media_file_url(&path)?;
+    let url = media_file_url(&path)?;
 
-    let io_error = super::open_output_mux_with_options(
+    let io_error = open_output_mux_with_options(
         &url,
         Some(AVDictionary::new(
             c"kerframe_not_a_protocol_option",
@@ -398,7 +405,7 @@ fn unrecognized_internal_mux_and_io_options_fail() -> Result<(), Box<dyn std::er
         "{io_error}"
     );
 
-    let mut mux = super::open_output_mux(&url)?;
+    let mut mux = open_output_mux(&url)?;
     let requires_headers =
         (i64::from(mux.oformat().flags) & i64::from(rsmpeg::ffi::AVFMT_GLOBALHEADER)) != 0;
     let codec = AVCodec::find_encoder_by_name(c"mpeg4").ok_or("mpeg4 encoder missing")?;
@@ -420,12 +427,12 @@ fn unrecognized_internal_mux_and_io_options_fail() -> Result<(), Box<dyn std::er
         stream.set_avg_frame_rate(AVRational { num: 30, den: 1 });
         stream.codecpar_mut().from_context(&context);
     }
-    let leftovers = super::write_mux_header_options(
+    let leftovers = write_mux_header_options(
         &mut mux,
         Some(AVDictionary::new(c"kerframe_not_a_muxer_option", c"1", 0)),
     )?;
     assert_eq!(leftovers, vec!["kerframe_not_a_muxer_option".to_owned()]);
-    let mux_error = super::mux_header_outcome(&leftovers, true)
+    let mux_error = mux_header_outcome(&leftovers, true)
         .err()
         .ok_or("unrecognized internal muxer option must fail")?;
     assert!(
@@ -440,18 +447,18 @@ fn unrecognized_internal_mux_and_io_options_fail() -> Result<(), Box<dyn std::er
 #[test]
 fn moov_reserve_uses_64k_floor_and_faststart_for_unknown_or_huge_length()
 -> Result<(), Box<dyn std::error::Error>> {
-    assert_eq!(super::moov_expected_total_frames(100, Some(0), 0), 0);
-    assert_eq!(super::moov_expected_total_frames(0, Some(100), 1), 0);
-    assert_eq!(super::moov_expected_total_frames(100, Some(1000), 1), 101);
-    assert_eq!(super::moov_expected_total_frames(100, None, 0), 100);
-    assert_eq!(super::moov_reserve_bytes(0), None);
-    assert_eq!(super::moov_reserve_bytes(2), Some(64 * 1024));
-    assert_eq!(super::moov_reserve_bytes(100_000), Some(6_400_000));
+    assert_eq!(moov_expected_total_frames(100, Some(0), 0), 0);
+    assert_eq!(moov_expected_total_frames(0, Some(100), 1), 0);
+    assert_eq!(moov_expected_total_frames(100, Some(1000), 1), 101);
+    assert_eq!(moov_expected_total_frames(100, None, 0), 100);
+    assert_eq!(moov_reserve_bytes(0), None);
+    assert_eq!(moov_reserve_bytes(2), Some(64 * 1024));
+    assert_eq!(moov_reserve_bytes(100_000), Some(6_400_000));
     let over_limit = u64::try_from(i32::MAX / 64).unwrap_or(u64::MAX) + 2;
-    assert_eq!(super::moov_reserve_bytes(over_limit), None);
-    assert_eq!(super::moov_reserve_bytes(u64::MAX), None);
+    assert_eq!(moov_reserve_bytes(over_limit), None);
+    assert_eq!(moov_reserve_bytes(u64::MAX), None);
 
-    let (faststart_options, reserve) = super::mux_options_for_muxer(true, 0, false)?;
+    let (faststart_options, reserve) = mux_options_for_muxer(true, 0, false)?;
     assert!(!reserve);
     let faststart_options = faststart_options.ok_or("missing faststart options")?;
     assert!(
@@ -461,7 +468,7 @@ fn moov_reserve_uses_64k_floor_and_faststart_for_unknown_or_huge_length()
     );
     assert!(faststart_options.get(c"moov_size", None, 0).is_none());
 
-    let (reserve_options, reserve) = super::mux_options_for_muxer(true, 2, false)?;
+    let (reserve_options, reserve) = mux_options_for_muxer(true, 2, false)?;
     assert!(reserve);
     let reserve_options = reserve_options.ok_or("missing reserve options")?;
     assert!(
@@ -471,7 +478,7 @@ fn moov_reserve_uses_64k_floor_and_faststart_for_unknown_or_huge_length()
     );
     assert!(reserve_options.get(c"movflags", None, 0).is_none());
 
-    let (overflow_options, reserve) = super::mux_options_for_muxer(true, u64::MAX, false)?;
+    let (overflow_options, reserve) = mux_options_for_muxer(true, u64::MAX, false)?;
     assert!(!reserve);
     let overflow_options = overflow_options.ok_or("missing overflow options")?;
     assert!(overflow_options.get(c"movflags", None, 0).is_some());

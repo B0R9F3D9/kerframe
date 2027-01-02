@@ -1,3 +1,4 @@
+use super::subscription::subscription;
 use crate::app::{
     Action, App, Message, SafeZoneMode,
     tests::{move_test_project, test_app_with_project},
@@ -128,7 +129,7 @@ async fn mcp_subscription_delivers_once_and_updates_open_settings()
     let (events, rx) = mpsc::channel(4);
     let (control, requests) = mpsc::channel(2);
     let bridge = Bridge::new(settings, requests, rx);
-    let mut messages = into_recipes(super::subscription::subscription(&bridge).map(Message::Mcp))
+    let mut messages = into_recipes(subscription(&bridge).map(Message::Mcp))
         .pop()
         .ok_or("missing subscription")?
         .stream(Box::pin(stream::pending()));
@@ -173,9 +174,7 @@ async fn mcp_subscription_delivers_once_and_updates_open_settings()
     let _ = app.update(log);
 
     assert_eq!(app.mcp.recent.len(), 1);
-    let _ = app.update(Message::Settings(
-        crate::modals::settings::SettingsMessage::ToggleMcpEnabled(false),
-    ));
+    let _ = app.update(Message::Settings(Settings::ToggleMcpEnabled(false)));
 
     assert!(config.has_changed()?);
     assert!(!config.borrow().as_ref().ok_or("settings")?.settings.enabled);

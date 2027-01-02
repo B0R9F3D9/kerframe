@@ -1,6 +1,7 @@
 //! Video inspector tab: transform, crop, compositing, style, speed and text.
 
 use super::super::InspectorHost;
+use super::super::text_content_key;
 use iced::widget::{column, row, text_input};
 use iced::{Alignment, Element, Fill};
 use kerframe_core::{
@@ -299,7 +300,7 @@ fn text_content_input<'a>(
     data: &TextClipData,
     s: f32,
 ) -> Element<'a, Message> {
-    let key = super::super::text_content_key(id);
+    let key = text_content_key(id);
     let draft = host
         .insp_inspector()
         .draft(&key)

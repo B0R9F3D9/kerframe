@@ -1,5 +1,8 @@
 //! Dedicated `.tpack` thumbnail cache and strict I-frame thumbnail batch decoding.
 
+use crate::paths::persist_temp;
+use crate::util::panic_message;
+use crate::util::{WorkerJob, WorkerPool};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Read as _, Write as _};
@@ -184,8 +187,7 @@ impl ThumbnailCache {
             temp.write_all(rgba)?;
             temp.flush()?;
         }
-        temp.persist(&path)
-            .map_err(|error| MediaError::Io(error.error))?;
+        persist_temp(temp.into_temp_path(), &path)?;
         Ok(())
     }
 
@@ -479,37 +481,14 @@ impl ThumbnailJobHandle {
     }
 }
 
-type ThumbnailJob = Box<dyn FnOnce() + Send + 'static>;
-
-struct ThumbnailPool {
-    sender: crossbeam_channel::Sender<ThumbnailJob>,
-    workers: usize,
-}
-
-fn thumbnail_pool() -> &'static ThumbnailPool {
-    static POOL: OnceLock<ThumbnailPool> = OnceLock::new();
+fn thumbnail_pool() -> &'static WorkerPool {
+    static POOL: OnceLock<WorkerPool> = OnceLock::new();
     POOL.get_or_init(|| {
-        let (sender, receiver) =
-            crossbeam_channel::bounded::<ThumbnailJob>(THUMBNAIL_QUEUE_CAPACITY);
-        let mut workers = 0usize;
-        for index in 0..MAX_THUMBNAIL_WORKERS {
-            let jobs = receiver.clone();
-            match std::thread::Builder::new()
-                .name(format!("kerframe-thumbnails-{index}"))
-                .spawn(move || {
-                    while let Ok(job) = jobs.recv() {
-                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
-                            tracing::warn!("thumbnail worker job panicked");
-                        }
-                    }
-                }) {
-                Ok(_) => workers += 1,
-                Err(error) => {
-                    tracing::warn!(%error, "failed to spawn thumbnail worker");
-                }
-            }
-        }
-        ThumbnailPool { sender, workers }
+        WorkerPool::spawn(
+            "thumbnails",
+            MAX_THUMBNAIL_WORKERS,
+            THUMBNAIL_QUEUE_CAPACITY,
+        )
     })
 }
 
@@ -534,25 +513,19 @@ where
     F: FnOnce(Result<ThumbnailBatchResult, MediaError>) + Send + 'static,
 {
     let cancel_for_job = Arc::clone(&cancel);
-    let job: ThumbnailJob = Box::new(move || {
+    let job: WorkerJob = Box::new(move || {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             load_or_decode_batch(&request, &cancel_for_job)
         }))
         .unwrap_or_else(|payload| {
             Err(MediaError::Other(format!(
                 "thumbnail worker panicked: {}",
-                crate::util::panic_message(payload.as_ref())
+                panic_message(payload.as_ref())
             )))
         });
         on_complete(result);
     });
-    let pool = thumbnail_pool();
-    if pool.workers == 0 {
-        return Err(MediaError::Other(
-            "thumbnail worker pool is unavailable".to_owned(),
-        ));
-    }
-    match pool.sender.try_send(job) {
+    match thumbnail_pool().submit(job) {
         Ok(()) => Ok(ThumbnailJobHandle { cancel }),
         Err(crossbeam_channel::TrySendError::Full(_)) => Err(MediaError::Other(
             "thumbnail worker queue is full".to_owned(),
@@ -786,7 +759,7 @@ impl BatchTileStore {
 
 fn validate_batch_request(request: &ThumbnailBatchRequest) -> Result<BatchSourceInfo, MediaError> {
     ensure_online(&request.asset)?;
-    if !matches!(request.asset.kind, AssetKind::Video | AssetKind::Image) {
+    if !request.asset.kind.supports_filmstrip() {
         return Err(MediaError::Unsupported(format!(
             "asset {} ({:?}) has no video thumbnails",
             request.asset.id, request.asset.kind
@@ -992,11 +965,12 @@ pub fn decode_thumbnail_tile(
 mod tests {
     use super::{TPACK_HEADER_SIZE, TpackHeader, crc32};
     use crate::paths::AssetFingerprint;
+    use crate::paths::SourceFingerprint;
     use crate::thumbnails::{THUMBNAIL_BYTES, THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH};
 
     #[test]
     fn tpack_header_roundtrip_and_crc_detect_corruption() {
-        let source = crate::paths::SourceFingerprint {
+        let source = SourceFingerprint {
             path: "/virtual/clip.mp4".to_owned(),
             size: 99,
             mtime_ns: 123,

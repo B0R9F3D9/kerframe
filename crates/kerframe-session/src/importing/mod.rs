@@ -240,7 +240,7 @@ pub fn parse_ass(text: &str) -> Result<Vec<SubtitleCue>, String> {
     Ok(cues)
 }
 
-fn validate_cube(path: &Path) -> Result<(), String> {
+pub fn validate_cube(path: &Path) -> Result<(), String> {
     let metadata = std::fs::metadata(path).map_err(|error| error.to_string())?;
     if !metadata.is_file() || metadata.len() == 0 {
         return Err("LUT file is empty or not a regular file".to_owned());

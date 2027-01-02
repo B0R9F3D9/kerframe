@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use kerframe_core::{
     Animated, Asset, AssetStatus, AudioTimeStretch, Clip, Keyframe, Project, ProjectSnapshot,
-    TimeRemap, TimeUs, Track, TrackId, TrackKind, audio_dsp_levels, us_to_sample,
+    TimeRemap, TimeUs, Track, TrackId, TrackKind, us_to_sample,
 };
 
 use crate::fade::{Envelope, Transition, is_contiguous_source};
@@ -263,14 +263,7 @@ impl<P: AudioSourceProvider> OfflineMixer<P> {
         range: Option<(TimeUs, TimeUs)>,
     ) -> Result<Self, AudioError> {
         project.validate()?;
-        let end_us = project
-            .timeline
-            .tracks
-            .iter()
-            .flat_map(|track| track.clips.iter())
-            .map(|clip| clip.timeline_end())
-            .max()
-            .unwrap_or(0);
+        let end_us = project.timeline_duration_us();
         let (range_start, range_end) = range.unwrap_or((0, end_us));
         if range_start < 0 || range_start > range_end {
             return Err(AudioError::InvalidRange);
@@ -379,14 +372,7 @@ impl<P: AudioSourceProvider> OfflineMixer<P> {
         live: LiveAudioOverride,
     ) -> Result<Self, AudioError> {
         let project = snapshot.project();
-        let end_us = project
-            .timeline
-            .tracks
-            .iter()
-            .flat_map(|track| track.clips.iter())
-            .map(|clip| clip.timeline_end())
-            .max()
-            .unwrap_or(0);
+        let end_us = project.timeline_duration_us();
         let end_frame = us_to_sample(end_us, project.canvas.sample_rate);
         let mut mixer = Self::with_frame_range_preview(project, provider, 0, end_frame)?;
         mixer.live_audio = live;
@@ -457,7 +443,7 @@ impl<P: AudioSourceProvider> OfflineMixer<P> {
         if position < 0 || end_frame < position {
             return Err(AudioError::InvalidRange);
         }
-        project.validate()?;
+        let mapping = project.validate_for_audio()?;
         let sample_rate = project.canvas.sample_rate;
         let graph_active = (apply_master
             && (project.audio_master.gain_db != 0.0
@@ -483,7 +469,7 @@ impl<P: AudioSourceProvider> OfflineMixer<P> {
         } else {
             1.0
         };
-        let mapping = audio_dsp_levels(project)?;
+
         let mut order = mapping
             .iter()
             .enumerate()

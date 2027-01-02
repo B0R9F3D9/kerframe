@@ -1,6 +1,10 @@
 //! Tests for the parent module.
 
+use super::PLAYER_WGSL;
 use super::{PlayerFrameState, PlayerPipeline};
+use crate::gpu_primitives::FilmstripPipeline;
+use crate::gpu_primitives::PeaksPipeline;
+use crate::test_support::gpu_test_guard;
 use iced::widget::canvas;
 use iced::widget::shader::{Pipeline, Primitive, Viewport};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -71,7 +75,7 @@ fn player_layout_preserves_aspect_ratio_and_updates_frame() -> Result<(), Box<dy
     let vertices = fit_vertices(100, 100, &bounds, Color::BLACK.into_linear());
     assert!((vertices[0].position[0].abs() - 0.5).abs() < f32::EPSILON);
     assert!((vertices[0].position[1] - 1.0).abs() < f32::EPSILON);
-    let _gpu_guard = crate::test_support::gpu_test_guard();
+    let _gpu_guard = gpu_test_guard();
     let Ok(gpu) = GpuContext::new() else {
         return Ok(());
     };
@@ -123,7 +127,7 @@ fn meters_comparison_treats_stable_nan_as_unchanged() {
 #[test]
 fn player_and_peaks_pipelines_compile_on_headless_device() -> Result<(), Box<dyn std::error::Error>>
 {
-    let _gpu_guard = crate::test_support::gpu_test_guard();
+    let _gpu_guard = gpu_test_guard();
     let Ok(gpu) = GpuContext::new() else {
         return Ok(());
     };
@@ -134,12 +138,12 @@ fn player_and_peaks_pipelines_compile_on_headless_device() -> Result<(), Box<dyn
     );
     let _player_non_srgb =
         PlayerPipeline::new(gpu.device(), gpu.queue(), wgpu::TextureFormat::Rgba8Unorm);
-    let _peaks = crate::gpu_primitives::PeaksPipeline::new(
+    let _peaks = PeaksPipeline::new(
         gpu.device(),
         gpu.queue(),
         wgpu::TextureFormat::Rgba8UnormSrgb,
     );
-    let _filmstrip = crate::gpu_primitives::FilmstripPipeline::<0>::new(
+    let _filmstrip = FilmstripPipeline::<0>::new(
         gpu.device(),
         gpu.queue(),
         wgpu::TextureFormat::Rgba8UnormSrgb,
@@ -150,7 +154,7 @@ fn player_and_peaks_pipelines_compile_on_headless_device() -> Result<(), Box<dyn
 #[test]
 fn player_holds_last_texture_while_waiting_and_clears_for_empty_or_new_session()
 -> Result<(), Box<dyn std::error::Error>> {
-    let _gpu_guard = crate::test_support::gpu_test_guard();
+    let _gpu_guard = gpu_test_guard();
     let Ok(gpu) = GpuContext::new() else {
         return Ok(());
     };
@@ -582,7 +586,7 @@ fn render_player_midpoint(
     background: Color,
     target_format: wgpu::TextureFormat,
 ) -> Result<[u8; 4], Box<dyn std::error::Error>> {
-    let _gpu_guard = crate::test_support::gpu_test_guard();
+    let _gpu_guard = gpu_test_guard();
     let gpu = GpuContext::new()?;
     let device = gpu.device();
     let queue = gpu.queue();
@@ -916,7 +920,7 @@ fn timeline_midtones_match_on_srgb_and_unorm_targets() -> Result<(), Box<dyn std
         ATLAS_TILE_BYTES, FilmstripAtlas, FilmstripInstance, FilmstripPrimitive,
         FilmstripTileUpdate, PeakInstance, PeaksPrimitive,
     };
-    let _gpu_guard = crate::test_support::gpu_test_guard();
+    let _gpu_guard = gpu_test_guard();
     let gpu = GpuContext::new()?;
     let color = Color::from_rgb8(64, 128, 192);
     let rgba = color.into_rgba8();
@@ -949,7 +953,7 @@ fn timeline_midtones_match_on_srgb_and_unorm_targets() -> Result<(), Box<dyn std
 #[test]
 fn ui_wgsl_shaders_parse_and_validate_with_naga() {
     for (name, source) in [
-        ("player", super::PLAYER_WGSL),
+        ("player", PLAYER_WGSL),
         ("player_background", super::BACKGROUND_WGSL),
         ("peaks", crate::gpu_primitives::PEAKS_WGSL),
         ("filmstrip", crate::gpu_primitives::FILMSTRIP_WGSL),
@@ -965,7 +969,7 @@ fn ui_wgsl_shaders_parse_and_validate_with_naga() {
             .unwrap_or_else(|error| panic!("{name} WGSL failed validation: {error:?}"));
     }
     // Both player fragment entry points are present in the standalone file.
-    let module = wgpu::naga::front::wgsl::parse_str(super::PLAYER_WGSL)
+    let module = wgpu::naga::front::wgsl::parse_str(PLAYER_WGSL)
         .unwrap_or_else(|error| panic!("player WGSL did not parse: {error:?}"));
     let entries: Vec<&str> = module
         .entry_points

@@ -202,7 +202,7 @@ impl GainSmoother {
             self.remaining = 0;
             return;
         }
-        if (target - self.target).abs() <= f32::EPSILON && self.remaining > 0 {
+        if (target - self.target).abs() <= f32::EPSILON && self.is_ramping() {
             return;
         }
         let ramp_frames = (u64::from(sample_rate) * GAIN_RAMP_MS / 1000).clamp(1, 8192) as u32;
@@ -221,10 +221,10 @@ impl GainSmoother {
 
     #[inline]
     pub(crate) fn next(&mut self) -> f32 {
-        if self.remaining > 0 {
+        if self.is_ramping() {
             self.current += self.step;
             self.remaining -= 1;
-            if self.remaining == 0 {
+            if !self.is_ramping() {
                 self.current = self.target;
             }
         }

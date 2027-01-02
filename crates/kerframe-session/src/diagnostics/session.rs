@@ -1,3 +1,4 @@
+use super::query_total_ram_bytes;
 use super::{DiagnosticPaths, MAX_RETAINED_LOGS, rotate_logs};
 use crate::error::{SessionError, SessionResult};
 use std::io::{self, IsTerminal, Write};
@@ -160,7 +161,7 @@ pub fn init_session_logging(paths: &DiagnosticPaths, editor: bool) -> SessionRes
         std::env::consts::ARCH,
         display_server(),
         std::thread::available_parallelism().map_or(1, usize::from),
-        super::query_total_ram_bytes().map_or_else(
+        query_total_ram_bytes().map_or_else(
             || "unknown".to_owned(),
             |bytes| (bytes / (1024 * 1024)).to_string()
         ),

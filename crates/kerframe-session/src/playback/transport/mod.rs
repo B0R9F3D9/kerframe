@@ -382,6 +382,38 @@ impl Transport {
         }
     }
 
+    fn commit_rate_and_anchor(&self, rate: ShuttleRate, position: TimeUs, id: u64) {
+        self.set_stored_rate(rate);
+        self.anchor_us.store(position, Ordering::Release);
+        self.expected_command_id.store(id, Ordering::Release);
+    }
+
+    fn arm_playback_state(
+        &self,
+        rate: ShuttleRate,
+        position: TimeUs,
+        id: u64,
+    ) -> Option<Arc<PlaybackSync>> {
+        self.commit_rate_and_anchor(rate, position, id);
+        self.clear_silent();
+        let sync = self.sync.load_full();
+        let unavailable = self.device_unavailable.load(Ordering::Acquire);
+        if sync.is_none() || unavailable {
+            self.start_silent_locked(position, transport_now_ns(), rate);
+        }
+        sync
+    }
+
+    fn reset_seek_status(&self, position: TimeUs) {
+        self.restore_status_after_seek(position);
+        self.loop_wrap_command.store(0, Ordering::Release);
+    }
+
+    fn clear_silent(&self) {
+        self.silent.store(None);
+        self.silent_end_pending.store(false, Ordering::Release);
+    }
+
     fn alloc_command_id(&self) -> u64 {
         let id = self.next_command_id.fetch_add(1, Ordering::AcqRel);
         if id == 0 {
@@ -413,6 +445,43 @@ impl Transport {
     #[must_use]
     pub fn active_preroll_token(&self) -> u64 {
         self.preroll_token.load(Ordering::Acquire)
+    }
+
+    fn send_locate(
+        &self,
+        sync: Option<&PlaybackSync>,
+        command: PlaybackCommand,
+        id: u64,
+        position: TimeUs,
+        rate: ShuttleRate,
+    ) {
+        let Some(sync) = sync else {
+            return;
+        };
+        let sent = self.send_command_locked(sync, command, id);
+        if !sent && !self.silent_running() {
+            self.start_silent_locked(position, transport_now_ns(), rate);
+        }
+    }
+
+    fn prepare_play_start(
+        &self,
+        start: TimeUs,
+        end: TimeUs,
+        rate: ShuttleRate,
+    ) -> (TimeUs, Option<Arc<PlaybackSync>>) {
+        let start = self.normalize_play_start(start, end, rate);
+        self.restore_status_after_seek(start);
+        self.silent_end_pending.store(false, Ordering::Release);
+        let sync = self.sync.load_full();
+        if let (Some(sync), Some(snapshot)) = (sync.as_ref(), self.base_snapshot.load_full()) {
+            let revision = snapshot.revision();
+            if revision != self.audio_base_revision.load(Ordering::Acquire) {
+                sync.update_project(snapshot);
+                self.audio_base_revision.store(revision, Ordering::Release);
+            }
+        }
+        (start, sync)
     }
 
     fn normalize_play_start(&self, start: TimeUs, end: TimeUs, rate: ShuttleRate) -> TimeUs {
@@ -453,21 +522,9 @@ impl Transport {
             return None;
         }
         let start = self.clamp_playhead(self.anchor_us.load(Ordering::Acquire));
-        let start = self.normalize_play_start(start, end, rate);
-        self.restore_status_after_seek(start);
-        self.silent_end_pending.store(false, Ordering::Release);
-        let sync = self.sync.load_full();
-        if let (Some(sync), Some(snapshot)) = (sync.as_ref(), self.base_snapshot.load_full()) {
-            let revision = snapshot.revision();
-            if revision != self.audio_base_revision.load(Ordering::Acquire) {
-                sync.update_project(snapshot);
-                self.audio_base_revision.store(revision, Ordering::Release);
-            }
-        }
+        let (start, sync) = self.prepare_play_start(start, end, rate);
         let id = self.alloc_command_id();
-        self.set_stored_rate(rate);
-        self.anchor_us.store(start, Ordering::Release);
-        self.expected_command_id.store(id, Ordering::Release);
+        self.commit_rate_and_anchor(rate, start, id);
         self.preroll_anchor_us.store(start, Ordering::Release);
         self.preroll_token.store(token, Ordering::Release);
         self.silent.store(None);
@@ -828,34 +885,19 @@ impl Transport {
             self.notify.notify_one();
             return;
         }
-        self.restore_status_after_seek(position);
-        self.loop_wrap_command.store(0, Ordering::Release);
+        self.reset_seek_status(position);
         let id = self.alloc_command_id();
         let rate = match self.stored_rate() {
             ShuttleRate::PAUSED => ShuttleRate::NORMAL,
             rate => rate,
         };
-        self.set_stored_rate(rate);
-        self.anchor_us.store(position, Ordering::Release);
-        self.expected_command_id.store(id, Ordering::Release);
-        self.silent.store(None);
-        self.silent_end_pending.store(false, Ordering::Release);
-        let sync = self.sync.load_full();
-        let unavailable = self.device_unavailable.load(Ordering::Acquire);
-        if sync.is_none() || unavailable {
-            self.start_silent_locked(position, transport_now_ns(), rate);
-        }
+        let sync = self.arm_playback_state(rate, position, id);
         let command = PlaybackCommand::Locate {
             timeline_us: position,
             rate,
         };
         self.record_command(&command);
-        if let Some(sync) = sync.as_ref() {
-            let sent = self.send_command_locked(sync, command, id);
-            if !sent && !self.silent_running() {
-                self.start_silent_locked(position, transport_now_ns(), rate);
-            }
-        }
+        self.send_locate(sync.as_deref(), command, id, position, rate);
         self.playing.store(true, Ordering::Release);
         self.notify.notify_one();
     }
@@ -866,14 +908,10 @@ impl Transport {
             timeline_us: position,
             rate: ShuttleRate::PAUSED,
         });
-        self.restore_status_after_seek(position);
-        self.loop_wrap_command.store(0, Ordering::Release);
+        self.reset_seek_status(position);
         let id = self.alloc_command_id();
-        self.set_stored_rate(ShuttleRate::PAUSED);
-        self.anchor_us.store(position, Ordering::Release);
-        self.expected_command_id.store(id, Ordering::Release);
-        self.silent.store(None);
-        self.silent_end_pending.store(false, Ordering::Release);
+        self.commit_rate_and_anchor(ShuttleRate::PAUSED, position, id);
+        self.clear_silent();
         if let Some(sync) = self.sync.load_full() {
             let _ = self.send_command_locked(
                 &sync,
@@ -894,12 +932,10 @@ impl Transport {
         let _guard = self.control.lock().unwrap_or_else(PoisonError::into_inner);
         let position = self.clamp_playhead(timeline_us);
         self.preroll_token.store(0, Ordering::Release);
-        self.restore_status_after_seek(position);
-        self.loop_wrap_command.store(0, Ordering::Release);
+        self.reset_seek_status(position);
         self.set_stored_rate(ShuttleRate::PAUSED);
         self.anchor_us.store(position, Ordering::Release);
-        self.silent.store(None);
-        self.silent_end_pending.store(false, Ordering::Release);
+        self.clear_silent();
         self.notify.notify_one();
     }
 
@@ -974,23 +1010,11 @@ impl Transport {
             return;
         }
         let start = self.clamp_playhead(self.anchor_us());
-        let start = self.normalize_play_start(start, end, rate);
-        self.restore_status_after_seek(start);
-        self.silent_end_pending.store(false, Ordering::Release);
-        let sync = self.sync.load_full();
-        if let (Some(sync), Some(snapshot)) = (sync.as_ref(), self.base_snapshot.load_full()) {
-            let revision = snapshot.revision();
-            if revision != self.audio_base_revision.load(Ordering::Acquire) {
-                sync.update_project(snapshot);
-                self.audio_base_revision.store(revision, Ordering::Release);
-            }
-        }
+        let (start, sync) = self.prepare_play_start(start, end, rate);
         let unavailable = self.device_unavailable.load(Ordering::Acquire);
         let id = self.alloc_command_id();
         self.preroll_token.store(0, Ordering::Release);
-        self.set_stored_rate(rate);
-        self.anchor_us.store(start, Ordering::Release);
-        self.expected_command_id.store(id, Ordering::Release);
+        self.commit_rate_and_anchor(rate, start, id);
         let command = PlaybackCommand::Locate {
             timeline_us: start,
             rate,
@@ -999,12 +1023,7 @@ impl Transport {
         if sync.is_none() || unavailable {
             self.start_silent_locked(start, transport_now_ns(), rate);
         }
-        if let Some(sync) = sync.as_ref() {
-            let sent = self.send_command_locked(sync, command, id);
-            if !sent && !self.silent_running() {
-                self.start_silent_locked(start, transport_now_ns(), rate);
-            }
-        }
+        self.send_locate(sync.as_deref(), command, id, start, rate);
         self.playing.store(true, Ordering::Release);
         self.notify.notify_one();
     }
@@ -1026,30 +1045,15 @@ impl Transport {
         }
         let position = self.clamp_playhead(self.current_position());
         self.preroll_token.store(0, Ordering::Release);
-        self.restore_status_after_seek(position);
-        self.loop_wrap_command.store(0, Ordering::Release);
+        self.reset_seek_status(position);
         let id = self.alloc_command_id();
-        self.set_stored_rate(rate);
-        self.anchor_us.store(position, Ordering::Release);
-        self.expected_command_id.store(id, Ordering::Release);
-        self.silent.store(None);
-        self.silent_end_pending.store(false, Ordering::Release);
-        let sync = self.sync.load_full();
-        let unavailable = self.device_unavailable.load(Ordering::Acquire);
-        if sync.is_none() || unavailable {
-            self.start_silent_locked(position, transport_now_ns(), rate);
-        }
+        let sync = self.arm_playback_state(rate, position, id);
         let command = PlaybackCommand::Locate {
             timeline_us: position,
             rate,
         };
         self.record_command(&command);
-        if let Some(sync) = sync.as_ref() {
-            let sent = self.send_command_locked(sync, command, id);
-            if !sent && !self.silent_running() {
-                self.start_silent_locked(position, transport_now_ns(), rate);
-            }
-        }
+        self.send_locate(sync.as_deref(), command, id, position, rate);
         self.notify.notify_one();
     }
 
@@ -1064,11 +1068,8 @@ impl Transport {
         self.preroll_token.store(0, Ordering::Release);
         self.record_command(&PlaybackCommand::Pause);
         let id = self.alloc_command_id();
-        self.set_stored_rate(ShuttleRate::PAUSED);
-        self.anchor_us.store(position, Ordering::Release);
-        self.expected_command_id.store(id, Ordering::Release);
-        self.silent.store(None);
-        self.silent_end_pending.store(false, Ordering::Release);
+        self.commit_rate_and_anchor(ShuttleRate::PAUSED, position, id);
+        self.clear_silent();
         if let Some(sync) = self.sync.load_full() {
             let _ = self.send_command_locked(&sync, PlaybackCommand::Pause, id);
         }
@@ -1404,8 +1405,7 @@ impl Transport {
             return true;
         }
         let was_playing = self.playing.load(Ordering::Acquire);
-        self.silent.store(None);
-        self.silent_end_pending.store(false, Ordering::Release);
+        self.clear_silent();
         if was_playing {
             self.set_stored_rate(ShuttleRate::PAUSED);
             self.playing.store(false, Ordering::Release);
@@ -1421,8 +1421,7 @@ impl Transport {
         }
         let position = self.last_valid_position_locked();
         self.anchor_us.store(position, Ordering::Release);
-        self.silent.store(None);
-        self.silent_end_pending.store(false, Ordering::Release);
+        self.clear_silent();
         self.playing.store(false, Ordering::Release);
         self.worker_fault_reported.store(true, Ordering::Release);
         self.set_stored_rate(ShuttleRate::PAUSED);
@@ -1449,7 +1448,8 @@ impl MasterClock for Transport {
     }
 }
 
-fn sample_rate_khz(sample_rate: u32) -> String {
+#[must_use]
+pub fn sample_rate_khz(sample_rate: u32) -> String {
     if sample_rate.is_multiple_of(1000) {
         format!("{} kHz", sample_rate / 1000)
     } else {

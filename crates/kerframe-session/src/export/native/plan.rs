@@ -1,6 +1,8 @@
 //! Export planning: validates [`ExportConfig`], selects an encoder from functional probe
 //! results and produces the native [`VideoEncodeSpec`] consumed by `MediaEncoder`.
 
+use crate::export::normalize_codec_option_key;
+use kerframe_core::export::is_422_profile;
 use std::collections::BTreeMap;
 
 use kerframe_core::export::{
@@ -152,13 +154,7 @@ pub fn available_encoders() -> Result<Vec<String>, RenderError> {
 
 /// Computes the project duration as the maximum `clip.timeline_end()` across all tracks.
 pub fn project_duration_us(project: &Project) -> TimeUs {
-    let mut duration: TimeUs = 0;
-    for track in &project.timeline.tracks {
-        for clip in &track.clips {
-            duration = duration.max(clip.timeline_end());
-        }
-    }
-    duration
+    project.timeline_duration_us().max(0)
 }
 
 /// Resolves the half-open `[start_us, end_us)` timeline range shared by audio preparation and export.
@@ -666,7 +662,7 @@ fn merge_native_options(
 }
 
 fn is_flags_option(key: &str) -> bool {
-    let key = key.trim().trim_start_matches('-').trim_end_matches(":v");
+    let key = normalize_codec_option_key(key);
     key.eq_ignore_ascii_case("flags")
 }
 
@@ -685,7 +681,7 @@ fn insert_codec_option(
     key: &str,
     value: &str,
 ) -> Result<(), RenderError> {
-    let key = key.trim().trim_start_matches('-').trim_end_matches(":v");
+    let key = normalize_codec_option_key(key);
     if key.is_empty()
         || !key
             .bytes()
@@ -810,6 +806,13 @@ struct RateControlOptions<'a> {
 }
 
 impl RateControlOptions<'_> {
+    fn append_amf_cqp(&mut self, qp: u32) {
+        let qp = qp.to_string();
+        insert_native_option(self.options, "rc", "cqp");
+        insert_native_option(self.options, "qp_i", &qp);
+        insert_native_option(self.options, "qp_p", &qp);
+    }
+
     fn append_crf(&mut self, crf: f32) -> Result<(), RenderError> {
         if !crf.is_finite() || crf < 0.0 {
             return Err(RenderError::ExportConfig(format!(
@@ -846,9 +849,7 @@ impl RateControlOptions<'_> {
                 insert_native_option(self.options, "b", "0");
             }
             EncoderFamily::Amf => {
-                insert_native_option(self.options, "rc", "cqp");
-                insert_native_option(self.options, "qp_i", &crf_qp.to_string());
-                insert_native_option(self.options, "qp_p", &crf_qp.to_string());
+                self.append_amf_cqp(crf_qp);
             }
             EncoderFamily::Qsv | EncoderFamily::Vaapi => {
                 insert_native_option(self.options, "global_quality", &crf_text);
@@ -966,9 +967,7 @@ impl RateControlOptions<'_> {
                 insert_native_option(self.options, "qp", &qp.to_string());
             }
             EncoderFamily::Amf => {
-                insert_native_option(self.options, "rc", "cqp");
-                insert_native_option(self.options, "qp_i", &qp.to_string());
-                insert_native_option(self.options, "qp_p", &qp.to_string());
+                self.append_amf_cqp(qp);
             }
             EncoderFamily::Qsv => {
                 insert_native_option(self.options, "global_quality", &qp.to_string());
@@ -1029,7 +1028,7 @@ fn validate_profile(
     }
     if matches!(family, EncoderFamily::Libx264 | EncoderFamily::Libx265) {
         let compatible = match lower.as_str() {
-            "high422" | "main422-10" => pixel_format == ExportPixelFormat::Yuv422p10le,
+            profile if is_422_profile(profile) => pixel_format == ExportPixelFormat::Yuv422p10le,
             "high10" | "main10" => pixel_format == ExportPixelFormat::Yuv420p10le,
             _ => !pixel_format.is_10bit(),
         };

@@ -1,5 +1,13 @@
 //! Scheduler queue ordering, prefetch filtering and frame-rounded lookahead tests.
 
+use super::Counters;
+use super::FrameCacheConfig;
+use super::FrameSet;
+use super::MediaError;
+use super::SharedPacketRingCache;
+use super::StreamWorker;
+use super::complete_matching;
+use crate::paths::fingerprint_file;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -263,12 +271,12 @@ fn completing_prefetch_serves_only_matching_live_playback_waiters() {
         .store(true, std::sync::atomic::Ordering::Release);
     let other = queued(4, MediaPriority::PlaybackCurrent, 600);
     let mut pending = VecDeque::from([same, cancelled, other]);
-    let frames = super::FrameSet { frames: Vec::new() };
-    super::complete_matching(
+    let frames = FrameSet { frames: Vec::new() };
+    complete_matching(
         &mut pending,
         &current.request,
         &frames,
-        &super::Counters::default(),
+        &Counters::default(),
     );
     assert_eq!(rx.try_recv().expect("ready").expect("frame"), frames);
     assert_eq!(pending.len(), 2);
@@ -290,14 +298,14 @@ fn scheduler_sizes_frame_cache_from_l2_and_explicit_caps() {
             hardware: hardware(64),
             ..MediaSchedulerConfig::default()
         },
-        Arc::new(super::SharedPacketRingCache::new()),
+        Arc::new(SharedPacketRingCache::new()),
     );
     assert_eq!(bytes(&small), 48 * MIB);
     let rings = Arc::clone(small.shared_packet_rings());
     let large = small.with_hardware_settings(hardware(2048));
     assert!(Arc::ptr_eq(&rings, large.shared_packet_rings()));
     assert_eq!(bytes(&large), 1920 * MIB);
-    let capped = large.with_frame_cache_config(super::FrameCacheConfig::new(4, 32 * MIB));
+    let capped = large.with_frame_cache_config(FrameCacheConfig::new(4, 32 * MIB));
     assert_eq!(bytes(&capped), 32 * MIB);
     let direct = MediaScheduler::with_config(MediaSchedulerConfig {
         hardware: hardware(64),
@@ -335,7 +343,7 @@ fn cached_seek_cancels_active_scrub_and_pending_prefetch_without_spawning()
     let mut clip = asset("clip", AssetKind::Image, true);
     let path = std::env::current_exe()?;
     clip.relative_path = path.to_string_lossy().into_owned();
-    let source = crate::paths::fingerprint_file(&path).ok_or("fingerprint")?;
+    let source = fingerprint_file(&path).ok_or("fingerprint")?;
     let request = MediaRequest::exact(clip.clone(), 42)
         .with_priority(MediaPriority::ScrubCurrent)
         .with_latest_wins(true);
@@ -357,7 +365,7 @@ fn cached_seek_cancels_active_scrub_and_pending_prefetch_without_spawning()
     let mut pending = queued(2, MediaPriority::PlaybackPrefetch, 5);
     let (tx, rx) = bounded(1);
     pending.reply = tx;
-    let worker = Arc::new(super::StreamWorker {
+    let worker = Arc::new(StreamWorker {
         queue: Mutex::new(super::WorkerQueue {
             current: Some(super::ActiveRequest {
                 id: 1,
@@ -386,10 +394,7 @@ fn cached_seek_cancels_active_scrub_and_pending_prefetch_without_spawning()
         .try_recv()
         .ok_or("expected immediate hit")??;
     assert!(cancel.load(Ordering::Acquire));
-    assert!(matches!(
-        rx.try_recv()?,
-        Err(super::MediaError::Cancelled(_))
-    ));
+    assert!(matches!(rx.try_recv()?, Err(MediaError::Cancelled(_))));
     let queue = worker.queue.lock().expect("queue");
     assert_eq!(queue.pending.len(), 1);
     assert_eq!(queue.last_foreground_pts_us, Some(target));

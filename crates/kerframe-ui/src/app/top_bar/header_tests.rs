@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::tests::test_redraw_instant;
 use kerframe_core::{CanvasSettings, Project, ProjectSnapshot};
 use kerframe_design::theme::{DEFAULT_THEME_ID, ThemeOverrides, ThemeRegistry};
 use kerframe_session::PreviewScale;
@@ -322,9 +323,7 @@ fn gain_move(x: f32, bounds: Rectangle) -> canvas::Event {
 }
 
 fn gain_redraw() -> canvas::Event {
-    canvas::Event::Window(iced::window::Event::RedrawRequested(
-        crate::app::tests::test_redraw_instant(),
-    ))
+    canvas::Event::Window(iced::window::Event::RedrawRequested(test_redraw_instant()))
 }
 
 fn gain_release() -> canvas::Event {

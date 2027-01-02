@@ -1,3 +1,6 @@
+use super::validate_planar_texture;
+use crate::SceneRenderOptions;
+use crate::test_support::pause;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -33,7 +36,7 @@ fn gpu_context_is_shared_and_paces_background_jobs_when_foreground_active()
             worker_ran.fetch_add(1, Ordering::Relaxed);
         })
     });
-    crate::test_support::pause(Duration::from_millis(20));
+    pause(Duration::from_millis(20));
     assert_eq!(ran.load(Ordering::Relaxed), 1);
     context.foreground_frame_completed();
     assert_eq!(handle.join().map_err(|_| "worker panicked")?, Some(()));
@@ -93,7 +96,7 @@ fn close_unblocks_waiters_and_panicking_job_releases_running_flag()
     assert_eq!(context.run_background_job(|| 1), Some(1));
     let worker_context = Arc::clone(&context);
     let handle = std::thread::spawn(move || worker_context.run_background_job(|| 2));
-    crate::test_support::pause(Duration::from_millis(20));
+    pause(Duration::from_millis(20));
     context.close();
     assert_eq!(handle.join().map_err(|_| "worker panicked")?, None);
 
@@ -540,7 +543,7 @@ fn preview_output_bind_group_cache_reuses_on_same_work_and_clears_on_resize_clea
         4,
         4,
         None,
-        crate::SceneRenderOptions::default(),
+        SceneRenderOptions::default(),
         &small_view,
     )?;
     assert_eq!(context.preview_output_cache_stats(), (1, 1));
@@ -551,7 +554,7 @@ fn preview_output_bind_group_cache_reuses_on_same_work_and_clears_on_resize_clea
         4,
         4,
         None,
-        crate::SceneRenderOptions::default(),
+        SceneRenderOptions::default(),
         &small_view,
     )?;
     assert_eq!(
@@ -567,7 +570,7 @@ fn preview_output_bind_group_cache_reuses_on_same_work_and_clears_on_resize_clea
         8,
         8,
         None,
-        crate::SceneRenderOptions::default(),
+        SceneRenderOptions::default(),
         &large_view,
     )?;
     assert_eq!(context.preview_output_cache_stats(), (2, 1));
@@ -584,7 +587,7 @@ fn preview_output_bind_group_cache_reuses_on_same_work_and_clears_on_resize_clea
         8,
         8,
         None,
-        crate::SceneRenderOptions::default(),
+        SceneRenderOptions::default(),
         &large_view,
     )?;
     assert_eq!(context.preview_output_cache_stats(), (3, 1));
@@ -609,7 +612,7 @@ fn preview_target_validation_runs_before_decode_and_checks_srgb_1to1()
             4,
             4,
             None,
-            crate::SceneRenderOptions::default(),
+            SceneRenderOptions::default(),
             &wrong_size_view
         ),
         Err(RenderError::InvalidConfig(_))
@@ -624,7 +627,7 @@ fn preview_target_validation_runs_before_decode_and_checks_srgb_1to1()
             4,
             4,
             None,
-            crate::SceneRenderOptions::default(),
+            SceneRenderOptions::default(),
             &wrong_format_view
         ),
         Err(RenderError::InvalidConfig(_))
@@ -680,7 +683,7 @@ fn preview_decode_does_not_hold_compositor_lock_or_validation_scope()
             16,
             16,
             None,
-            crate::SceneRenderOptions::default(),
+            SceneRenderOptions::default(),
             &target_view,
         );
         let _ = preview_tx.send(result);
@@ -743,7 +746,7 @@ fn preview_success_credits_background_once_per_rendered_frame()
         8,
         8,
         None,
-        crate::SceneRenderOptions::default(),
+        SceneRenderOptions::default(),
         &target_view,
     )?;
 
@@ -777,7 +780,7 @@ fn preview_success_credits_background_once_per_rendered_frame()
         8,
         8,
         None,
-        crate::SceneRenderOptions::default(),
+        SceneRenderOptions::default(),
         &target_view,
     )?;
     second_rx
@@ -820,7 +823,7 @@ fn preview_error_does_not_credit_and_close_releases_background_waiters()
                 8,
                 8,
                 None,
-                crate::SceneRenderOptions::default(),
+                SceneRenderOptions::default(),
                 &bad_view
             )
             .is_err()
@@ -971,7 +974,7 @@ fn planar_texture_validation_rejects_arrays_volumes_and_multisampled()
         view_formats: &[],
     });
     assert!(matches!(
-        super::validate_planar_texture(
+        validate_planar_texture(
             "array",
             &array,
             wgpu::TextureFormat::R8Unorm,
@@ -996,7 +999,7 @@ fn planar_texture_validation_rejects_arrays_volumes_and_multisampled()
         view_formats: &[],
     });
     assert!(matches!(
-        super::validate_planar_texture(
+        validate_planar_texture(
             "volume",
             &volume,
             wgpu::TextureFormat::R8Unorm,
@@ -1021,7 +1024,7 @@ fn planar_texture_validation_rejects_arrays_volumes_and_multisampled()
         view_formats: &[],
     });
     assert!(matches!(
-        super::validate_planar_texture(
+        validate_planar_texture(
             "msaa",
             &multisampled,
             wgpu::TextureFormat::R8Unorm,

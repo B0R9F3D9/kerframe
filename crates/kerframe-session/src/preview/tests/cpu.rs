@@ -1,4 +1,5 @@
 use super::support::*;
+use crate::test_support::pause;
 
 #[test]
 fn preview_override_changes_view_and_frame_hash_without_touching_snapshot()
@@ -419,7 +420,7 @@ fn paused_requests_are_latest_wins_deduplicated_and_never_return_stale_frames()
     for _ in 0..8 {
         renderer.request(second.clone());
     }
-    crate::test_support::pause(Duration::from_millis(40));
+    pause(Duration::from_millis(40));
     assert_eq!(renderer.rendered_count(), before);
     assert_eq!(
         renders.lock().map_err(|_| "renders lock poisoned")?.len(),

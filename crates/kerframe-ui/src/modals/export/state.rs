@@ -4,7 +4,7 @@ pub use super::types::{BUILTIN_PRESETS, ExportField, ExportModalAction, ExportMo
 
 use super::parse::{
     default_output_path, format_fps, parse_f32, parse_fps, parse_optional_u8, parse_optional_u16,
-    parse_optional_u32, parse_positive_u32, project_has_audio, timeline_duration_us,
+    parse_optional_u32, parse_positive_u32, project_has_audio,
 };
 
 use std::collections::BTreeMap;
@@ -12,8 +12,8 @@ use std::path::Path;
 
 use kerframe_core::Project;
 use kerframe_core::export::{
-    EncoderInfo, ExportConfig, ExportContainer, ExportStage, ExportStatus, KeyframeInterval,
-    RateControl, RateControlKind,
+    EncoderInfo, ExportConfig, ExportContainer, ExportStatus, KeyframeInterval, RateControl,
+    RateControlKind,
 };
 use kerframe_core::settings::ExportDefaults;
 
@@ -31,7 +31,10 @@ impl ExportModalState {
         let preset = defaults.default_preset;
         let range = project.timeline.work_area;
         let duration = range
-            .map_or_else(|| timeline_duration_us(project), |(start, end)| end - start)
+            .map_or_else(
+                || project.timeline_duration_us(),
+                |(start, end)| end - start,
+            )
             .max(1);
         let output_path = default_output_path(
             defaults.output_dir.as_deref().or(project_dir),
@@ -251,12 +254,10 @@ impl ExportModalState {
     /// Re-parses numeric buffers and refreshes `validation_error`.
     pub fn is_running(&self) -> bool {
         self.start_pending
-            || self.active_status.as_ref().is_some_and(|status| {
-                matches!(
-                    status.stage,
-                    ExportStage::Preparing | ExportStage::Rendering | ExportStage::Finalizing
-                )
-            })
+            || self
+                .active_status
+                .as_ref()
+                .is_some_and(|status| status.stage.is_running())
     }
 
     pub fn apply_status(&mut self, status: ExportStatus) {

@@ -1,6 +1,10 @@
 //! Tests for the parent module.
 
+#[cfg(feature = "bench")]
+use crate::app::bench_support::run_explorer_large_directory;
 use crate::app::tests::test_app_with_project;
+use crate::app::tests::test_renderer;
+use crate::app::update::shortcut;
 use crate::app::{App, EditorOptions, transport_end_us};
 use crate::commands::Action;
 use crate::panes::browser::Event::*;
@@ -24,7 +28,7 @@ use std::sync::atomic::Ordering;
 #[test]
 #[ignore = "local filesystem layout benchmark; run cargo bench --features bench --bench explorer_large_directory"]
 fn explorer_large_directory() -> Result<(), Box<dyn std::error::Error>> {
-    let report = crate::app::bench_support::run_explorer_large_directory()
+    let report = run_explorer_large_directory()
         .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
     eprintln!("{report}");
     Ok(())
@@ -276,12 +280,9 @@ fn space_toggles_playback_and_enter_opens_explorer_selection() {
             repeat: false,
         })
     };
-    assert_eq!(
-        crate::app::update::shortcut(event(Code::Space)),
-        Some(Message::TogglePlayback)
-    );
+    assert_eq!(shortcut(event(Code::Space)), Some(Message::TogglePlayback));
     assert!(matches!(
-        crate::app::update::shortcut(event(Code::Enter)),
+        shortcut(event(Code::Enter)),
         Some(Message::Browser(OpenSelection))
     ));
 }
@@ -922,7 +923,7 @@ fn options_menu_uses_window_height_and_keeps_rows_full_size()
 -> Result<(), Box<dyn std::error::Error>> {
     use iced::Size;
     use iced::advanced::{layout, widget::Tree};
-    let renderer = crate::app::tests::test_renderer()?;
+    let renderer = test_renderer()?;
     let mut app = test_app_with_project(Project::new(CanvasSettings::default()))?;
     app.layout.active_left_tab = crate::LeftTab::Explorer;
     app.layout.left_collapsed = false;
@@ -961,7 +962,7 @@ fn options_menu_uses_window_height_and_keeps_rows_full_size()
 fn explorer_search_gets_its_own_row_at_minimum_width() -> Result<(), Box<dyn std::error::Error>> {
     use iced::Size;
     use iced::advanced::{layout, widget::Tree};
-    let renderer = crate::app::tests::test_renderer()?;
+    let renderer = test_renderer()?;
     let mut app = test_app_with_project(Project::new(CanvasSettings::default()))?;
     for scale in [1., 1.5] {
         app.tokens.ui_scale = scale;

@@ -1,8 +1,9 @@
+use crate::panes::local_point;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
 use iced::widget::canvas;
-use iced::{Point, Rectangle, Theme};
+use iced::{Rectangle, Theme};
 
 use super::handles;
 use super::{
@@ -211,16 +212,7 @@ impl<Message: TimelineMessage> canvas::Program<Message> for TimelineProgram<'_> 
         bounds: Rectangle,
         cursor: iced::mouse::Cursor,
     ) -> Option<canvas::Action<Message>> {
-        if let canvas::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(m)) = event {
-            state.alt = m.alt();
-            state.ctrl = m.control() || m.command();
-            state.shift = m.shift();
-        }
-        if matches!(event, canvas::Event::Window(iced::window::Event::Unfocused)) {
-            state.alt = false;
-            state.ctrl = false;
-            state.shift = false;
-        }
+        state.modifiers.sync(event);
         if let Some(action) = self.cancel_inactive_handle(state, event) {
             return Some(action);
         }
@@ -284,10 +276,7 @@ impl<Message: TimelineMessage> canvas::Program<Message> for TimelineProgram<'_> 
         let Some(position) = cursor.position_over(bounds) else {
             return iced::mouse::Interaction::None;
         };
-        if let Some(h) = self.handle_at(
-            bounds,
-            Point::new(position.x - bounds.x, position.y - bounds.y),
-        ) {
+        if let Some(h) = self.handle_at(bounds, local_point(bounds, position)) {
             return if matches!(h, handles::Handle::Volume(..)) {
                 iced::mouse::Interaction::ResizingVertically
             } else {
@@ -324,7 +313,7 @@ impl<Message: TimelineMessage> canvas::Program<Message> for TimelineProgram<'_> 
             TimelineTool::Move => {
                 let viewport = self.viewport_for_bounds(bounds);
                 let empty_locked = BTreeSet::new();
-                let locked = if state.alt {
+                let locked = if state.modifiers.alt {
                     &empty_locked
                 } else {
                     &self.locked_tracks

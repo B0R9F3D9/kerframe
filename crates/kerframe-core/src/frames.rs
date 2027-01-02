@@ -414,14 +414,7 @@ impl VideoFrame {
     /// Returns `true` when [`Self::meta`] carries an alpha-capable pixel format.
     #[must_use]
     pub fn is_alpha(&self) -> bool {
-        matches!(
-            self.meta.format,
-            PixelFormat::Rgba
-                | PixelFormat::Bgra
-                | PixelFormat::Argb
-                | PixelFormat::Abgr
-                | PixelFormat::Yuva420p
-        )
+        self.meta.format.is_alpha()
     }
 
     /// Returns borrowed CPU planes when this frame holds [`FramePayload::Cpu`].

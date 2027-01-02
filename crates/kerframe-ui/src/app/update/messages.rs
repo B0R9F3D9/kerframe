@@ -1,5 +1,9 @@
 //! Message families for editor interaction, transport, timeline and layout.
 
+use crate::boot::gpu_runtime::since_start_ms;
+use crate::boot::platform::configure_window_task;
+use crate::panes::browser::Event;
+use crate::panes::timeline::wheel_parameters;
 use kerframe_core::Project;
 use std::collections::BTreeSet;
 
@@ -291,10 +295,7 @@ impl App {
                 Task::none()
             }
             Message::TogglePlayback => {
-                if self.active_interactive_edit().is_some_and(|edit| {
-                    edit.kind == kerframe_session::playback::preview_control::InteractiveEditKind::Gizmo
-                }) && !self.transport.is_playing()
-                {
+                if self.is_gizmo_active() && !self.transport.is_playing() {
                     self.preview_controller.cancel_interactions(true);
                 }
                 self.reset_scrub();
@@ -308,7 +309,7 @@ impl App {
             }
             Message::StepFrame(delta) => {
                 if self.browser.active_source_exists() {
-                    return self.browser_event(crate::panes::browser::Event::StepSource(*delta));
+                    return self.browser_event(Event::StepSource(*delta));
                 }
                 self.reset_scrub();
                 self.transport.pause();
@@ -381,7 +382,7 @@ impl App {
     pub(crate) fn handle_window(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::WindowOpened(window) => {
-                let since_start_ms = crate::boot::gpu_runtime::since_start_ms();
+                let since_start_ms = since_start_ms();
                 let metrics = iced::window::size(window).then(move |size| {
                     iced::window::scale_factor(window).map(move |scale_factor| {
                         tracing::info!(
@@ -404,7 +405,7 @@ impl App {
                 self.color_space_attempts = 1;
                 Task::batch([
                     metrics,
-                    crate::boot::platform::configure_window_task(window)
+                    configure_window_task(window)
                         .map(move |applied| Message::ColorSpaceChecked { window, applied }),
                 ])
             }
@@ -417,7 +418,7 @@ impl App {
                 }
                 self.color_space_attempts = self.color_space_attempts.saturating_add(1);
                 match self.window {
-                    Some(window) => crate::boot::platform::configure_window_task(window)
+                    Some(window) => configure_window_task(window)
                         .map(move |applied| Message::ColorSpaceChecked { window, applied }),
                     None => Task::none(),
                 }
@@ -440,9 +441,7 @@ impl App {
             }
             Message::WindowResized(size) => {
                 self.viewport_size = size;
-                if let Some(state) = self.settings_modal.as_mut() {
-                    state.fit_to_window(&self.tokens, self.viewport_size);
-                }
+                self.refit_settings_modal();
                 match self.window {
                     Some(window) => {
                         iced::window::scale_factor(window).map(Message::WindowScaleFactor)
@@ -807,7 +806,7 @@ impl App {
                 Task::none()
             }
             Message::TimelineWheel { delta, x, width } => {
-                let (dx, factor) = crate::panes::timeline::wheel_parameters(*delta);
+                let (dx, factor) = wheel_parameters(*delta);
                 let bound = timeline_bound_us(self.snapshot.project());
                 self.set_timeline_view(self.timeline_view.wheel(dx, factor, *x, *width, bound));
                 Task::none()
@@ -882,7 +881,7 @@ impl App {
                     self.schedule_layout_save();
                     if tab == crate::LeftTab::Explorer && self.browser.has_dir() {
                         let path = self.browser.dir_path();
-                        refresh = self.browser_event(crate::panes::browser::Event::Refresh(path));
+                        refresh = self.browser_event(Event::Refresh(path));
                     }
                 }
                 refresh

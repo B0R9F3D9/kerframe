@@ -29,7 +29,7 @@ pub(super) fn apply_remove_asset(
     if !project.assets.contains_key(asset_id) {
         return Err(CoreError::UnknownAsset(asset_id.clone()));
     }
-    for timeline in std::iter::once(&project.timeline).chain(project.compounds.values()) {
+    for timeline in project.timelines() {
         for track in &timeline.tracks {
             for clip in &track.clips {
                 if clip.asset_id() == Some(asset_id) {
@@ -68,10 +68,7 @@ pub(super) fn apply_relink_asset(
     fallback_absolute_path: &str,
     metadata: &AssetMetadata,
 ) -> Result<(), CoreError> {
-    let old = project
-        .assets
-        .get(asset_id)
-        .ok_or_else(|| CoreError::UnknownAsset(asset_id.clone()))?;
+    let old = project.asset_or_err(asset_id)?;
     let mut replacement = (**old).clone();
     replacement.relative_path = relative_path.to_owned();
     replacement.fallback_absolute_path = fallback_absolute_path.to_owned();

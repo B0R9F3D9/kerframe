@@ -27,6 +27,9 @@
 //! `PollType::Poll` so pipelined callers (export) usually drain completed frames without
 //! blocking, and only falls back to a submission-scoped `PollType::Wait` with timeout.
 
+use super::common::draw_fullscreen_triangle;
+use crate::limits::{validate_buffer_size, validate_dimensions, validate_even_dimensions};
+use crate::pipeline::common::uniform_buffer;
 use std::sync::mpsc;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -316,12 +319,7 @@ impl OutputPassPipelines {
         };
         output_format.validate_dimensions(width, height)?;
         let params = build_output_params(width, height, output_format, range, 0, 0);
-        let params_buf = crate::pipeline::common::uniform_buffer(
-            device,
-            queue,
-            "kerframe-output-surface-params",
-            &params,
-        );
+        let params_buf = uniform_buffer(device, queue, "kerframe-output-surface-params", &params);
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("kerframe-output-surface-bind-group"),
             layout: &surface_gpu.layout,
@@ -396,8 +394,7 @@ impl OutputPassPipelines {
                 occlusion_query_set: None,
             });
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.draw(0..3, 0..1);
+            draw_fullscreen_triangle(&mut pass, &bind_group);
         }
         keep.store_bind_group(bind_group);
         Ok(())
@@ -427,18 +424,7 @@ impl OutputPassPipelines {
         }
         let buffer_bytes = aligned_bytes.max(4);
         let limits = device.limits();
-        if buffer_bytes > limits.max_buffer_size {
-            return Err(RenderError::InvalidConfig(format!(
-                "dense output buffer requires {buffer_bytes} bytes, exceeding device max_buffer_size {}",
-                limits.max_buffer_size
-            )));
-        }
-        if buffer_bytes > u64::from(limits.max_storage_buffer_binding_size) {
-            return Err(RenderError::InvalidConfig(format!(
-                "dense output buffer requires {buffer_bytes} bytes, exceeding device max_storage_buffer_binding_size {}",
-                limits.max_storage_buffer_binding_size
-            )));
-        }
+        validate_buffer_size(buffer_bytes, &limits, format_args!("dense output buffer"))?;
         let pipeline = format.pipeline(self, width)?;
 
         let atomic_fallback = format.uses_atomic_fallback(width);
@@ -740,20 +726,13 @@ impl OutputFormat {
         pipelines.output_pipeline(kind)
     }
 
-    fn validate_dimensions(self, width: u32, height: u32) -> Result<(), RenderError> {
-        if width == 0 || height == 0 {
-            return Err(RenderError::InvalidConfig(format!(
-                "render dimensions must be positive, got {width}x{height}"
-            )));
+    pub(crate) fn validate_dimensions(self, width: u32, height: u32) -> Result<(), RenderError> {
+        match self {
+            Self::Rgba8 => validate_dimensions(width, height, "render"),
+            Self::Nv12 | Self::P010le | Self::Yuv420p | Self::Yuv422p10le | Self::Planar10 => {
+                validate_even_dimensions(width, height, "render")
+            }
         }
-        if matches!(
-            self,
-            Self::Nv12 | Self::P010le | Self::Yuv420p | Self::Planar10 | Self::Yuv422p10le
-        ) && (!width.is_multiple_of(2) || !height.is_multiple_of(2))
-        {
-            return Err(RenderError::OddDimensions { width, height });
-        }
-        Ok(())
     }
 
     /// Exact byte length of the dense rawvideo frame.
@@ -1218,6 +1197,7 @@ pub(crate) fn unpack_p010le(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::device::RenderDevice;
 
     #[test]
     fn dense_output_sizes_match_ffmpeg_rawvideo_layouts() {
@@ -1306,8 +1286,8 @@ mod tests {
         assert!(align_up_4(u64::MAX).is_err());
     }
 
-    fn headless_gpu() -> crate::device::RenderDevice {
-        match crate::device::RenderDevice::new_headless() {
+    fn headless_gpu() -> RenderDevice {
+        match RenderDevice::new_headless() {
             Ok(gpu) => gpu,
             Err(error) => panic!("headless GPU must be available for output_pass tests: {error}"),
         }

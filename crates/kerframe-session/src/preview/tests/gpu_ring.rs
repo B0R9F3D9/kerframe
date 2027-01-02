@@ -1,4 +1,6 @@
 use super::support::*;
+use crate::test_support::deadline as test_deadline;
+use crate::test_support::pause;
 
 #[test]
 fn real_gpu_preview_applies_override_without_mutating_snapshot()
@@ -109,12 +111,12 @@ fn render_errors_complete_the_request_and_worker_recovers() -> Result<(), Box<dy
     })?;
     let failing = request(&project, 0, PreviewScale::Full);
     renderer.request(failing);
-    let deadline = crate::test_support::deadline(Duration::from_secs(2));
+    let deadline = test_deadline(Duration::from_secs(2));
     while !renderer.is_current_complete() {
         if deadline.expired() {
             return Err("failed preview request never completed".into());
         }
-        crate::test_support::pause(Duration::from_millis(5));
+        pause(Duration::from_millis(5));
     }
     assert!(
         renderer
@@ -169,7 +171,7 @@ fn gpu_preview_ring_reuses_slots_only_after_lease_release_and_resizes()
 
     let fifth_request = request(&project, 160_000, PreviewScale::Full);
     renderer.request(fifth_request.clone());
-    crate::test_support::pause(Duration::from_millis(40));
+    pause(Duration::from_millis(40));
     assert_eq!(
         renderer.rendered_count(),
         4,
@@ -251,7 +253,7 @@ fn gpu_preview_slot_stays_reserved_while_ui_bind_group_lease_is_held()
     drop(frame0);
     let req4 = request(&project, 160_000, PreviewScale::Full);
     renderer.request(req4.clone());
-    crate::test_support::pause(Duration::from_millis(40));
+    pause(Duration::from_millis(40));
     assert_eq!(
         renderer.rendered_count(),
         4,
@@ -529,7 +531,7 @@ fn real_gpu_compositor_preview_connects_when_device_is_available()
     assert!(renderer.is_current_complete());
     let rendered = renderer.rendered_count();
     renderer.request(full);
-    crate::test_support::pause(Duration::from_millis(40));
+    pause(Duration::from_millis(40));
     assert_eq!(renderer.rendered_count(), rendered);
 
     let half = PreviewRequest {

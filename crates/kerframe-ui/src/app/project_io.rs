@@ -1,6 +1,9 @@
 //! Project file lifecycle: Welcome, New/Open/Recent/Save/Save As, Unsaved guard, background
 //! atomic I/O, recent-project history, settings persistence and Project Settings.
+use crate::app::build_preview_renderer;
 use crate::boot::gpu_runtime;
+use crate::boot::platform::reveal as reveal_file;
+use crate::protocol::ui_layout::ui_layout_path;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -68,6 +71,20 @@ fn load_task(
 }
 
 impl App {
+    fn bump_save_generation(&mut self) {
+        self.save_generation = self.save_generation.wrapping_add(1);
+        self.save_latest
+            .store(self.save_generation, Ordering::SeqCst);
+    }
+
+    fn set_project_path(&mut self, path: &Path) {
+        self.project_path = Some(path.to_path_buf());
+        self.project_dir = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+    }
+
     /// Enables production config persistence for `settings.json` and `ui_layout.json`.
     /// Tests never call this unless they pass isolated temporary paths.
     pub fn enable_persistence_paths(
@@ -96,7 +113,7 @@ impl App {
     pub fn enable_default_persistence(&mut self) {
         self.enable_persistence_paths(
             kerframe_session::settings_io::settings_path(),
-            crate::protocol::ui_layout::ui_layout_path(),
+            ui_layout_path(),
         );
         tracing::info!(since_start_ms=gpu_runtime::since_start_ms(),theme=%self.settings.theme,"config_loaded");
         self.schedule_settings_save();
@@ -174,9 +191,7 @@ impl App {
     }
 
     pub(crate) fn invalidate_in_flight_saves(&mut self) {
-        self.save_generation = self.save_generation.wrapping_add(1);
-        self.save_latest
-            .store(self.save_generation, Ordering::SeqCst);
+        self.bump_save_generation();
     }
 
     pub(crate) fn record_recent(&mut self, path: PathBuf) {
@@ -302,9 +317,8 @@ impl App {
         path: PathBuf,
         pending_intent: Option<DestructiveIntent>,
     ) -> Task<Message> {
-        self.save_generation = self.save_generation.wrapping_add(1);
+        self.bump_save_generation();
         let token = self.save_generation;
-        self.save_latest.store(token, Ordering::SeqCst);
         self.pending_destructive = pending_intent;
         let snapshot = Arc::clone(&self.snapshot);
         let revision = snapshot.revision();
@@ -403,11 +417,7 @@ impl App {
         match result {
             Ok(()) => {
                 let save_as = self.project_path.as_ref() != Some(&path);
-                self.project_path = Some(path.clone());
-                self.project_dir = path
-                    .parent()
-                    .filter(|parent| !parent.as_os_str().is_empty())
-                    .map(Path::to_path_buf);
+                self.set_project_path(&path);
                 self.recovered = false;
                 self.notify_autosave_saved(&project, &path, revision);
                 self.saved_project = Some(*project);
@@ -458,11 +468,7 @@ impl App {
                 let saved = project.clone();
                 match self.load_project(project) {
                     Ok(_snapshot) => {
-                        self.project_path = Some(path.clone());
-                        self.project_dir = path
-                            .parent()
-                            .filter(|parent| !parent.as_os_str().is_empty())
-                            .map(Path::to_path_buf);
+                        self.set_project_path(&path);
                         self.saved_project = Some(saved);
                         self.show_welcome = false;
                         self.action_error = None;
@@ -652,13 +658,11 @@ impl App {
         Task::perform(
             async move {
                 if reveal {
-                    return tokio::task::spawn_blocking(move || {
-                        crate::boot::platform::reveal(&service.current_log)
-                    })
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .map(|()| None)
-                    .map_err(|e| e.to_string());
+                    return tokio::task::spawn_blocking(move || reveal_file(&service.current_log))
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .map(|()| None)
+                        .map_err(|e| e.to_string());
                 }
                 let stamp = time::OffsetDateTime::now_utc()
                     .format(time::macros::format_description!(
@@ -701,7 +705,7 @@ impl App {
             async move {
                 let result = match gpu_slot.wait().await {
                     Ok(gpu) => tokio::task::spawn_blocking(move || {
-                        crate::app::build_preview_renderer(
+                        build_preview_renderer(
                             reason,
                             &gpu,
                             project_dir,

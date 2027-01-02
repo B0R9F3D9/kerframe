@@ -4,6 +4,7 @@
 //! Keyframes are stored sorted by timestamp with unique times; removing the last keyframe
 //! collapses the property back to `Animated::Static` with the removed value.
 use super::AnimatedProperty;
+use super::property::effect_mut;
 use crate::animation::{Animated, Keyframe};
 use crate::effects::EffectParam;
 use crate::error::CoreError;
@@ -33,10 +34,7 @@ pub(super) fn apply_add_keyframe(
 ) -> Result<(), CoreError> {
     let (track_index, clip_index) = project.locate_clip(clip_id)?;
     ensure_track_writable(project, track_index)?;
-    let clip = project
-        .track_mut(track_index)
-        .and_then(|track| track.clip_mut(clip_index))
-        .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))?;
+    let clip = project.clip_mut_or_err(track_index, clip_index, clip_id)?;
     if keyframe.time_us < 0 || keyframe.time_us > clip.duration {
         return Err(CoreError::validation(format!(
             "keyframe time {} is outside clip range [0; {}]",
@@ -78,10 +76,7 @@ pub(super) fn apply_remove_keyframe(
 ) -> Result<(), CoreError> {
     let (track_index, clip_index) = project.locate_clip(clip_id)?;
     ensure_track_writable(project, track_index)?;
-    let clip = project
-        .track_mut(track_index)
-        .and_then(|track| track.clip_mut(clip_index))
-        .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))?;
+    let clip = project.clip_mut_or_err(track_index, clip_index, clip_id)?;
     match property {
         AnimatedProperty::TransformPosition => {
             let animated = animated_vec2_mut(clip, property)?;
@@ -163,11 +158,7 @@ fn animated_f32_mut<'a>(
             LayerParam::BorderWidth => Ok(&mut clip.layer_params.border_width),
         },
         AnimatedProperty::EffectParam { effect_id, param } => {
-            let effect = clip
-                .effects
-                .iter_mut()
-                .find(|effect| &effect.id == effect_id)
-                .ok_or_else(|| CoreError::UnknownEffect(effect_id.clone()))?;
+            let effect = effect_mut(clip, effect_id)?;
             effect.kind.param_mut(*param)
         }
         AnimatedProperty::TransformPosition => Err(CoreError::validation(
@@ -194,11 +185,7 @@ fn animated_color_mut<'a>(
 ) -> Result<&'a mut Animated<[f32; 3]>, CoreError> {
     match property {
         AnimatedProperty::EffectParam { effect_id, param } => {
-            let effect = clip
-                .effects
-                .iter_mut()
-                .find(|effect| &effect.id == effect_id)
-                .ok_or_else(|| CoreError::UnknownEffect(effect_id.clone()))?;
+            let effect = effect_mut(clip, effect_id)?;
             effect.kind.color_param_mut(*param)
         }
         _ => Err(CoreError::validation(format!(
@@ -209,6 +196,7 @@ fn animated_color_mut<'a>(
 
 #[cfg(test)]
 mod tests {
+    use crate::model::TextClipData;
     use std::sync::Arc;
 
     use super::*;
@@ -224,7 +212,7 @@ mod tests {
         let mut project = Project::new(CanvasSettings::default());
         let mut clip = Clip::new_text(
             ClipId::from("c1"),
-            crate::model::TextClipData::plain("title"),
+            TextClipData::plain("title"),
             0,
             1_000_000,
         );

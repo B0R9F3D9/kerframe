@@ -1,5 +1,7 @@
 //! Application lifecycle helpers: theme resolution, preview construction and autosave.
 
+use crate::panes::timeline::RULER_HEIGHT;
+use crate::panes::viewport::meters_width_for_timeline_height;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -111,26 +113,17 @@ pub(crate) fn editor_layout_metrics(
     let content_height = (size.height - 2.0 * panel_gap).max(0.0);
     let fixed = toolbar_height + transport_height + controls_height + 4.0 * panel_gap;
     let remaining = (content_height - fixed).max(0.0);
-    let min_timeline = (crate::panes::timeline::RULER_HEIGHT
+    let min_timeline = (RULER_HEIGHT
         + crate::panes::timeline::DEFAULT_TRACK_HEIGHT
         + kerframe_design::widgets::controls::FOOTER_HEIGHT)
         * scale;
     let desired_timeline = remaining * 3.0 / 8.0;
     let timeline_height = desired_timeline.max(min_timeline).min(remaining);
-    let meter_width =
-        crate::panes::viewport::meters_width_for_timeline_height(timeline_height, scale);
+    let meter_width = meters_width_for_timeline_height(timeline_height, scale);
     EditorLayoutMetrics {
         timeline_height,
         meter_width,
     }
-}
-
-pub(crate) fn project_is_empty(project: &Project) -> bool {
-    project
-        .timeline
-        .tracks
-        .iter()
-        .all(|track| track.clips.is_empty())
 }
 
 pub(crate) fn build_preview_renderer(

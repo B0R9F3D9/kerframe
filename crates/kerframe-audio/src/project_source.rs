@@ -34,14 +34,7 @@ pub struct ProjectPcmSource<P> {
 }
 
 fn project_end(project: &Project, rate: u32) -> i64 {
-    let end_us = project
-        .timeline
-        .tracks
-        .iter()
-        .flat_map(|track| track.clips.iter())
-        .map(|clip| clip.timeline_end())
-        .max()
-        .unwrap_or(0);
+    let end_us = project.timeline_duration_us();
     us_to_sample(end_us, rate)
 }
 
@@ -154,14 +147,18 @@ impl<P: AudioSourceProvider> ProjectPcmSource<P> {
 
     pub fn update_project(&mut self, snapshot: Arc<ProjectSnapshot>) -> Result<(), AudioError> {
         self.ensure_sample_rate(&snapshot)?;
-        self.end = project_end(snapshot.project(), self.rate);
-        self.project = snapshot;
+        self.replace_snapshot(snapshot);
         self.pending_fade = None;
         self.force_reconfigure = true;
         self.current.len = 0;
         self.prior.len = 0;
         self.next_frame = 0;
         Ok(())
+    }
+
+    fn replace_snapshot(&mut self, snapshot: Arc<ProjectSnapshot>) {
+        self.end = project_end(snapshot.project(), self.rate);
+        self.project = snapshot;
     }
 
     fn ensure_sample_rate(&self, snapshot: &ProjectSnapshot) -> Result<(), AudioError> {
@@ -182,8 +179,7 @@ impl<P: AudioSourceProvider> ProjectPcmSource<P> {
         if let Some(mixer) = &mut self.mixer {
             mixer.advance_visual_snapshot(&snapshot);
         }
-        self.end = project_end(snapshot.project(), self.rate);
-        self.project = snapshot;
+        self.replace_snapshot(snapshot);
         self.live_audio.retain_base_revision(revision);
         Ok(())
     }
@@ -194,8 +190,7 @@ impl<P: AudioSourceProvider> ProjectPcmSource<P> {
     ) -> Result<(), AudioError> {
         self.ensure_sample_rate(&snapshot)?;
         let revision = snapshot.revision();
-        self.end = project_end(snapshot.project(), self.rate);
-        self.project = snapshot;
+        self.replace_snapshot(snapshot);
         if let Some(mixer) = &mut self.mixer {
             mixer.apply_project_audio_params(&self.project)?;
         }
@@ -233,8 +228,7 @@ impl<P: AudioSourceProvider> ProjectPcmSource<P> {
         if let Some(mixer) = &mut self.mixer {
             mixer.replace_snapshot(&snapshot);
         }
-        self.end = project_end(snapshot.project(), self.rate);
-        self.project = snapshot;
+        self.replace_snapshot(snapshot);
         self.live_audio.retain_base_revision(revision);
         self.force_reconfigure = true;
         Ok(())

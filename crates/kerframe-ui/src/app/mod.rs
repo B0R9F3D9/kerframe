@@ -1,12 +1,16 @@
 //! Native `iced` application shell wiring themes, fonts, timeline, player and meters.
 
+use crate::commands::paste_attribute_commands;
+use crate::panes::timeline::display_order;
+use crate::panes::timeline::geometry::apply_track_heights;
+use kerframe_session::audio::AudioOutputConfig;
+use kerframe_session::playback::preview_control::InteractiveEditKind;
 mod boot;
 mod keymap;
 mod lifecycle;
 pub(crate) use lifecycle::{
     EditorLayoutMetrics, blank_engine, build_preview_renderer, current_unix_s,
-    editor_layout_metrics, project_is_empty, resolve_theme, resolve_theme_for, scale_label,
-    transport_end_us,
+    editor_layout_metrics, resolve_theme, resolve_theme_for, scale_label, transport_end_us,
 };
 mod controls;
 pub mod importing;
@@ -251,6 +255,24 @@ pub struct App {
 }
 
 impl App {
+    fn apply_audio_hardware_config(&self) {
+        let config = AudioOutputConfig::from_hardware(&self.settings.hardware);
+        if config != AudioOutputConfig::default() {
+            self.transport.reconfigure_audio(config);
+        }
+    }
+
+    fn refit_settings_modal(&mut self) {
+        if let Some(state) = self.settings_modal.as_mut() {
+            state.fit_to_window(&self.tokens, self.viewport_size);
+        }
+    }
+
+    fn is_gizmo_active(&self) -> bool {
+        self.active_interactive_edit()
+            .is_some_and(|edit| edit.kind == InteractiveEditKind::Gizmo)
+    }
+
     pub(crate) fn configure_export_bridge(&mut self) {
         let Some(bridge) = self.export_bridge.clone() else {
             return;
@@ -302,9 +324,7 @@ impl App {
             return false;
         }
         self.tokens = tokens;
-        if let Some(state) = self.settings_modal.as_mut() {
-            state.fit_to_window(&self.tokens, self.viewport_size);
-        }
+        self.refit_settings_modal();
         self.theme_generation = self.theme_generation.wrapping_add(1);
         self.settings.theme = theme_id.to_owned();
         self.schedule_settings_save();
@@ -437,7 +457,7 @@ impl App {
     }
 
     pub(crate) fn with_track_heights(&self, viewport: &TimelineViewport) -> TimelineViewport {
-        crate::panes::timeline::geometry::apply_track_heights(
+        apply_track_heights(
             viewport,
             self.snapshot.project(),
             &self.track_heights,
@@ -633,7 +653,7 @@ impl App {
 
     pub(crate) fn select_clip_range(&mut self, id: ClipId) {
         let project = self.snapshot.project();
-        let ordered: Vec<ClipId> = crate::panes::timeline::display_order(project)
+        let ordered: Vec<ClipId> = display_order(project)
             .into_iter()
             .map(|i| &project.timeline.tracks[i])
             .filter(|track| !track.locked)
@@ -710,7 +730,7 @@ impl App {
                 let Some((track, _, clip)) = project.find_clip(&id) else {
                     continue;
                 };
-                commands.extend(crate::commands::paste_attribute_commands(
+                commands.extend(paste_attribute_commands(
                     &clipboard,
                     project,
                     &self.engine,
@@ -1071,12 +1091,7 @@ impl App {
                         .unwrap_or_else(|| transport_end_us(self.snapshot.project())),
                 );
                 self.transport.attach_playback(playback);
-                let config = kerframe_session::audio::AudioOutputConfig::from_hardware(
-                    &self.settings.hardware,
-                );
-                if config != kerframe_session::audio::AudioOutputConfig::default() {
-                    self.transport.reconfigure_audio(config);
-                }
+                self.apply_audio_hardware_config();
             }
             Some(Err(error)) => {
                 self.transport

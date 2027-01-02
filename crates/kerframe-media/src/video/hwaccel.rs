@@ -18,6 +18,8 @@
     reason = "hardware decoder negotiation requires FFmpeg get_format/device FFI isolated in kerframe-media"
 )]
 
+use crate::ffmpeg_util::is_hwaccel_descriptor;
+use crate::util::within_frame_budget;
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -611,7 +613,7 @@ fn base_context(
 ) -> Result<AVCodecContext, MediaError> {
     if codecpar.width > 0
         && codecpar.height > 0
-        && !crate::util::within_frame_budget(i64::from(codecpar.width), i64::from(codecpar.height))
+        && !within_frame_budget(i64::from(codecpar.width), i64::from(codecpar.height))
     {
         return Err(MediaError::Decode(
             "codec dimensions exceed the frame budget".to_owned(),
@@ -732,7 +734,7 @@ fn is_hwaccel_format(format: ffi::AVPixelFormat) -> bool {
     }
     // SAFETY: `descriptor` is non-null and points to a valid static descriptor.
     let descriptor = unsafe { &*descriptor };
-    descriptor.flags & u64::from(ffi::AV_PIX_FMT_FLAG_HWACCEL) != 0
+    is_hwaccel_descriptor(descriptor)
 }
 
 #[cfg(all(
@@ -740,6 +742,8 @@ fn is_hwaccel_format(format: ffi::AVPixelFormat) -> bool {
     any(target_os = "macos", target_os = "windows", target_os = "linux")
 ))]
 mod tests {
+    #[cfg(target_os = "linux")]
+    use super::shared_library_loadable;
     use super::{HwDecodeLimiter, base_context, pick_format, resolve_hw_policy};
     use kerframe_core::settings::{HardwareSettings, HwDecodeBackend, HwDecodePolicy};
     use rsmpeg::avcodec::{AVCodec, AVCodecParameters};
@@ -772,7 +776,7 @@ mod tests {
         assert_eq!(null, ffi::AV_PIX_FMT_NONE);
 
         #[cfg(target_os = "linux")]
-        assert!(!super::shared_library_loadable(
+        assert!(!shared_library_loadable(
             c"libkerframe_nonexistent_va_drm.so.99"
         ));
     }

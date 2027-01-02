@@ -1,4 +1,5 @@
 use super::*;
+use crate::panes::timeline::TrackLayout;
 use iced::advanced::layout;
 use iced::advanced::widget::Tree;
 use iced::keyboard::Modifiers;
@@ -328,7 +329,7 @@ fn mixed_track_rows_hit_the_original_model_indices() -> Result<(), Box<dyn std::
     let mut app = test_app_with_project(project)?;
     assert!(app.set_track_height(TrackId::from("v2"), 84.0));
     let viewport = app.timeline_viewport(800.0);
-    let geometry = crate::panes::timeline::TrackLayout::new(&viewport, 1.0);
+    let geometry = TrackLayout::new(&viewport, 1.0);
     let mut y = geometry.ruler_height;
     for index in [4, 2, 0, 1, 3] {
         assert_eq!(geometry.track_top(index), y);

@@ -1,6 +1,7 @@
 //! Audio inspector tab: Master bus, live LUFS, clip/track mix, ducking and audio FX.
 
 use super::super::InspectorHost;
+use super::cycle_index;
 use kerframe_design::icons::Icon;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -365,14 +366,7 @@ fn audio_stream_selector<'a>(
     Some(wheel_pick(
         select,
         Box::new(move |forward| {
-            if asset_streams.len() <= 1 {
-                return None;
-            }
-            let next = if forward {
-                (current_index + 1) % asset_streams.len()
-            } else {
-                (current_index + asset_streams.len() - 1) % asset_streams.len()
-            };
+            let next = cycle_index(asset_streams.len(), current_index, forward)?;
             Some(Message::Property(Box::new(
                 PropertyChange::AudioStreamIndex {
                     clip_id: clip_for_wheel.clone(),
@@ -523,14 +517,7 @@ fn audio_ducking_section<'a>(
     let duck_wheel = wheel_pick(
         select,
         Box::new(move |forward| {
-            if sources_for_wheel.len() <= 1 {
-                return None;
-            }
-            let next = if forward {
-                (current_index + 1) % sources_for_wheel.len()
-            } else {
-                (current_index + sources_for_wheel.len() - 1) % sources_for_wheel.len()
-            };
+            let next = cycle_index(sources_for_wheel.len(), current_index, forward)?;
             Some(Message::InspectorDucking {
                 track_id: track_for_wheel.clone(),
                 source_track_id: sources_for_wheel[next].1.clone(),

@@ -1,7 +1,7 @@
 use crate::app::App;
 
 pub(crate) mod subscription;
-use kerframe_core::export::ExportStage;
+
 use kerframe_core::{EditSource, ProjectEvent};
 use kerframe_session::control::render::RenderSource;
 use kerframe_session::control::{Bridge, Delivery, UiControlError, UiEvent, UiMcpRequest};
@@ -106,14 +106,10 @@ impl App {
                         .preview
                         .as_ref()
                         .and_then(|preview| preview.background_scheduler()),
-                    export_active: self.last_export_status.as_ref().is_some_and(|s| {
-                        matches!(
-                            s.stage,
-                            ExportStage::Preparing
-                                | ExportStage::Rendering
-                                | ExportStage::Finalizing
-                        )
-                    }),
+                    export_active: self
+                        .last_export_status
+                        .as_ref()
+                        .is_some_and(|s| s.stage.is_running()),
                 });
                 let _ = reply.send(source);
             }

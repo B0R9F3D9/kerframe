@@ -180,9 +180,8 @@ pub(crate) fn asset_matches(asset: &Asset, query_lower: &str) -> bool {
 }
 
 pub(crate) fn asset_display_name(asset: &Asset) -> String {
-    Path::new(&asset.relative_path)
-        .file_name()
-        .or_else(|| Path::new(&asset.fallback_absolute_path).file_name())
+    asset
+        .display_file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| asset.id.to_string())
 }

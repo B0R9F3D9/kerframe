@@ -57,9 +57,7 @@ impl PreviewOverride {
         }
         let (_, target) = project.find_track(&self.target_track_id)?;
         project.timeline.tracks.iter().find_map(|track| {
-            let index = track
-                .clips
-                .partition_point(|clip| clip.timeline_start < self.source_start);
+            let index = track.first_clip_starting_at_or_after(self.source_start);
             let clip = track.clips.get(index)?;
             (clip.timeline_start == self.source_start
                 && clip.id == self.clip_id

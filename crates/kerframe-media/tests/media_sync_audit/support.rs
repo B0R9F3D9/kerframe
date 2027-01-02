@@ -1,5 +1,6 @@
 //! Shared fixtures and assertions for the media/sync audit integration suite.
 
+use crate::common::pack_plane;
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -325,9 +326,9 @@ pub(crate) fn assert_yuv420p_frame_matches_reference(
     let p2 = frame
         .plane(2)
         .ok_or_else(|| std::io::Error::other("missing plane 2"))?;
-    let y_packed = crate::common::pack_plane(p0, width, height);
-    let u_packed = crate::common::pack_plane(p1, width / 2, height / 2);
-    let v_packed = crate::common::pack_plane(p2, width / 2, height / 2);
+    let y_packed = pack_plane(p0, width, height);
+    let u_packed = pack_plane(p1, width / 2, height / 2);
+    let v_packed = pack_plane(p2, width / 2, height / 2);
     assert_eq!(y_packed.len(), channel_len, "{name}");
     assert_eq!(y_packed, &reference[..channel_len], "{name}");
     assert_eq!(

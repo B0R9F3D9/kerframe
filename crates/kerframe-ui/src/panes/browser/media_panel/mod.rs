@@ -8,7 +8,10 @@ use iced::{Point, Rectangle};
 use kerframe_core::{Asset, AssetId, AssetKind, AssetMetadata, MediaBinId, Project};
 use kerframe_session::media::probe_file;
 
-use super::list::{CardListModel, DragPayload};
+use super::list::{
+    CardListModel, DragPayload, asset_icon, asset_path, card_theme_fingerprint, draw_text_line,
+    file_size, grid_border, thumbnail_box,
+};
 use super::{CardRef, ViewMode};
 use crate::protocol::{MediaMenuTarget, Message, RelinkTarget};
 
@@ -41,29 +44,8 @@ pub(crate) struct MediaListModel<'a> {
 }
 
 impl MediaListModel<'_> {
-    fn theme_fingerprint(&self) -> u64 {
-        let ui = &self.tokens.ui;
-        let mut hash = self.tokens.ui_scale.to_bits() as u64;
-        for color in [
-            ui.bg_panel,
-            ui.bg_surface,
-            ui.bg_hover,
-            ui.bg_base,
-            ui.accent,
-            ui.text_primary,
-            ui.text_secondary,
-            ui.text_muted,
-            ui.danger,
-            ui.border_subtle,
-            ui.border_strong,
-        ] {
-            let packed = (u32::from(color.r) << 24)
-                | (u32::from(color.g) << 16)
-                | (u32::from(color.b) << 8)
-                | u32::from(color.a);
-            hash = hash.rotate_left(7) ^ u64::from(packed);
-        }
-        hash
+    fn media_cell(&self, row: usize, col: usize) -> Option<&MediaCell> {
+        self.rows.rows.get(row)?.cells.get(col)
     }
 }
 
@@ -115,7 +97,7 @@ impl MediaListModel<'_> {
                 self.tokens.ui.text_secondary.to_iced(),
             );
         }
-        super::list::draw_text_line(
+        draw_text_line(
             frame,
             name,
             Point::new(18. * s + indent, row_top + 5. * s),
@@ -160,7 +142,7 @@ impl MediaListModel<'_> {
             );
         }
         if cell.selected && cell.grid {
-            super::list::grid_border(
+            grid_border(
                 frame,
                 Rectangle {
                     x: cell.x,
@@ -189,7 +171,7 @@ impl MediaListModel<'_> {
         let Some(box_rect) = self.asset_box(cell.row, cell.col, cell.row_width) else {
             return;
         };
-        super::list::thumbnail_box(frame, box_rect, cell.y, self.tokens);
+        thumbnail_box(frame, box_rect, cell.y, self.tokens);
         let show_icon = if asset.kind.is_visual() {
             !self
                 .cell_ref(cell.row, cell.col)
@@ -206,7 +188,7 @@ impl MediaListModel<'_> {
             16.0 * s
         };
         let scale = icon_size / 16.0;
-        super::list::asset_icon(
+        asset_icon(
             frame,
             asset.kind,
             Point::new(
@@ -261,7 +243,7 @@ impl MediaListModel<'_> {
         let s = self.tokens.ui_scale;
         let label = self.media_caption_text(asset);
         let missing = asset.status == kerframe_core::AssetStatus::MissingMedia;
-        super::list::draw_text_line(
+        draw_text_line(
             frame,
             &label,
             Point::new(cell.x + 4.0 * s, cell.y + cell.height - 21.0 * s),
@@ -282,7 +264,7 @@ impl MediaListModel<'_> {
         let missing = asset.status == kerframe_core::AssetStatus::MissingMedia;
         let color = self.media_caption_color(cell, missing);
         let label = self.media_caption_text(asset);
-        super::list::draw_text_line(
+        draw_text_line(
             frame,
             &label,
             Point::new(cell.x + 66.0 * s, cell.y + 4.0 * s),
@@ -300,7 +282,7 @@ impl MediaListModel<'_> {
             .to_uppercase();
         let mut parts = Vec::new();
         if !missing && stats.0 > 0 {
-            parts.push(super::list::file_size(stats.0));
+            parts.push(file_size(stats.0));
         }
         if !ext.is_empty() {
             parts.push(ext);
@@ -324,7 +306,7 @@ impl MediaListModel<'_> {
             }
             AssetKind::Lut => {}
         }
-        super::list::draw_text_line(
+        draw_text_line(
             frame,
             &parts.join(" | "),
             Point::new(cell.x + 66.0 * s, cell.y + 18.0 * s),
@@ -345,7 +327,7 @@ impl MediaListModel<'_> {
         let (name, count, proxy, vfr, missing) = self.media_caption_parts(asset);
         let color = self.media_caption_color(cell, missing);
         let name_width = (MEDIA_TABLE_COLUMNS[0].0 * cell.row_width - 38.0 * s).max(0.0);
-        super::list::draw_text_line(
+        draw_text_line(
             frame,
             &format!("{name}{proxy}{vfr}"),
             Point::new(cell.x + 36.0 * s, cell.y + 4.0 * s),
@@ -358,7 +340,7 @@ impl MediaListModel<'_> {
         let size = if missing || stats.0 == 0 {
             "—".to_owned()
         } else {
-            super::list::file_size(stats.0)
+            file_size(stats.0)
         };
         let info = match asset.kind {
             AssetKind::Image => {
@@ -380,7 +362,7 @@ impl MediaListModel<'_> {
         let mut offset = MEDIA_TABLE_COLUMNS[0].0;
         for (index, label) in cells.into_iter().enumerate() {
             let span = MEDIA_TABLE_COLUMNS[index + 1].0;
-            super::list::draw_text_line(
+            draw_text_line(
                 frame,
                 &label,
                 Point::new(offset * cell.row_width + 4.0 * s, cell.y + 5.0 * s),
@@ -401,7 +383,7 @@ impl MediaListModel<'_> {
             .get(&asset.id)
             .copied()
             .or_else(|| {
-                let path = super::list::asset_path(asset, self.dir);
+                let path = asset_path(asset, self.dir);
                 self.cards.details(&path).and_then(|details| details.stats)
             })
             .unwrap_or((0, 0))
@@ -462,7 +444,7 @@ impl CardListModel for MediaListModel<'_> {
         let mut hash = self.rows.epoch
             ^ (self.rows.columns as u64).rotate_left(39)
             ^ self.rows.content_revision.rotate_left(17)
-            ^ self.theme_fingerprint();
+            ^ card_theme_fingerprint(self.tokens);
         if let Some(asset) = self.selected_asset {
             for byte in asset.as_str().as_bytes() {
                 hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
@@ -590,7 +572,7 @@ impl CardListModel for MediaListModel<'_> {
     }
 
     fn cell_ref(&self, row: usize, col: usize) -> Option<CardRef> {
-        let cell = self.rows.rows.get(row)?.cells.get(col)?;
+        let cell = self.media_cell(row, col)?;
         let MediaCell::Asset(id) = cell else {
             return None;
         };
@@ -664,7 +646,7 @@ impl CardListModel for MediaListModel<'_> {
     }
 
     fn activate(&self, row: usize, col: usize, double: bool, _point: Point) -> Option<Message> {
-        let cell = self.rows.rows.get(row)?.cells.get(col)?;
+        let cell = self.media_cell(row, col)?;
         match cell {
             MediaCell::Bin(id) => (!double).then(|| Message::SelectBin(id.clone())),
             MediaCell::Asset(id) => Some(if double {
@@ -676,7 +658,7 @@ impl CardListModel for MediaListModel<'_> {
     }
 
     fn right_click(&self, row: usize, col: usize, point: Point) -> Option<Message> {
-        let cell = self.rows.rows.get(row)?.cells.get(col)?;
+        let cell = self.media_cell(row, col)?;
         let target = match cell {
             MediaCell::Bin(id) => MediaMenuTarget::Bin(id.clone()),
             MediaCell::Asset(id) => MediaMenuTarget::Asset(id.clone()),
@@ -689,7 +671,7 @@ impl CardListModel for MediaListModel<'_> {
     }
 
     fn drag(&self, row: usize, col: usize) -> Option<DragPayload> {
-        let cell = self.rows.rows.get(row)?.cells.get(col)?;
+        let cell = self.media_cell(row, col)?;
         match cell {
             MediaCell::Asset(id) => Some(DragPayload::Asset(id.clone())),
             MediaCell::Bin(_) => None,
@@ -800,9 +782,8 @@ pub(crate) fn plan_relink(
 }
 
 fn asset_file_name(asset: &Asset) -> String {
-    Path::new(&asset.relative_path)
-        .file_name()
-        .or_else(|| Path::new(&asset.fallback_absolute_path).file_name())
+    asset
+        .display_file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default()
 }
@@ -849,17 +830,7 @@ fn probe_relink_candidate(
         .unwrap_or_else(|| PathBuf::from("."));
     let relative_path = relative_to_dir(&absolute, &base_dir);
     if expected_kind == AssetKind::Lut {
-        let content = std::fs::read_to_string(candidate).map_err(|error| error.to_string())?;
-        let valid = content.lines().any(|line| {
-            let trimmed = line.trim();
-            trimmed
-                .strip_prefix("LUT_3D_SIZE")
-                .or_else(|| trimmed.strip_prefix("LUT_1D_SIZE"))
-                .is_some_and(|value| value.trim().parse::<u32>().is_ok_and(|size| size > 0))
-        });
-        if !valid {
-            return Err("LUT file is missing LUT_3D_SIZE/LUT_1D_SIZE".to_owned());
-        }
+        kerframe_session::importing::validate_cube(candidate)?;
         return Ok((
             relative_path,
             fallback_absolute_path,

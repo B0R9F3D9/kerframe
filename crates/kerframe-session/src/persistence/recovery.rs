@@ -549,6 +549,17 @@ pub fn prune_rolling_autosaves(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(CoreError::Io(error)),
     };
+    let files = rolling_autosaves(entries);
+    let keep = depth.clamp(1, 100) as usize;
+    for path in files.skip(keep) {
+        if let Err(error) = fs::remove_file(&path) {
+            tracing::warn!(path = %path.display(), %error, "failed to remove old rolling autosave");
+        }
+    }
+    Ok(())
+}
+
+fn rolling_autosaves(entries: fs::ReadDir) -> impl Iterator<Item = PathBuf> {
     let mut files = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
@@ -564,13 +575,7 @@ pub fn prune_rolling_autosaves(
         files.push((autosave_sort_key(name), path));
     }
     files.sort_by(|left, right| right.0.cmp(&left.0));
-    let keep = depth.clamp(1, 100) as usize;
-    for (_, path) in files.into_iter().skip(keep) {
-        if let Err(error) = fs::remove_file(&path) {
-            tracing::warn!(path = %path.display(), %error, "failed to remove old rolling autosave");
-        }
-    }
-    Ok(())
+    files.into_iter().map(|(_, path)| path)
 }
 
 fn autosave_sort_key(name: &str) -> (u64, u64, String) {
@@ -596,22 +601,8 @@ fn latest_valid_rolling_autosave(
 ) -> Option<(PathBuf, Project, u64)> {
     let dir = autosaves_root.join(project_key);
     let entries = fs::read_dir(&dir).ok()?;
-    let mut files = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        if !name.ends_with(".kerframe.json") {
-            continue;
-        }
-        files.push((autosave_sort_key(name), path));
-    }
-    files.sort_by(|left, right| right.0.cmp(&left.0));
-    for (_, path) in files {
+    let files = rolling_autosaves(entries);
+    for path in files {
         if let Some(base) = base_fingerprint
             && let Some(fp) = file_fingerprint(&path)
             && fp.mtime_ns < base.mtime_ns

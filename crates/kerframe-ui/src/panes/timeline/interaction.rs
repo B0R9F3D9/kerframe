@@ -1,3 +1,5 @@
+use crate::panes::local_point;
+use kerframe_core::EditCommand;
 use std::collections::BTreeSet;
 
 use iced::mouse::ScrollDelta;
@@ -90,7 +92,7 @@ impl<'a> TimelineProgram<'a> {
             );
         }
         if let Some((clip_id, at_us)) = hit.split_target(self.snapshot.project().canvas.fps) {
-            let message = if state.ctrl || !self.link_selection {
+            let message = if state.modifiers.ctrl || !self.link_selection {
                 Message::split_clip_independent(clip_id.clone(), at_us)
             } else {
                 Message::split_clip(clip_id.clone(), at_us)
@@ -112,7 +114,7 @@ impl<'a> TimelineProgram<'a> {
     ) -> canvas::Action<Message> {
         let project = self.snapshot.project();
         let empty_locked = BTreeSet::new();
-        let locked = if state.alt {
+        let locked = if state.modifiers.alt {
             &empty_locked
         } else {
             &self.locked_tracks
@@ -144,12 +146,12 @@ impl<'a> TimelineProgram<'a> {
                 let Some(track) = project.timeline.tracks.get(track_index) else {
                     return canvas::Action::capture();
                 };
-                if track.locked && !state.alt {
+                if track.locked && !state.modifiers.alt {
                     return canvas::Action::capture();
                 }
                 let edit = self.preview_controller.as_ref().map(|controller| {
                     controller.begin_interactive_edit(
-                        if state.alt {
+                        if state.modifiers.alt {
                             InteractiveEditKind::DuplicateClips
                         } else {
                             InteractiveEditKind::MoveClip
@@ -158,13 +160,13 @@ impl<'a> TimelineProgram<'a> {
                         self.snapshot.revision(),
                     )
                 });
-                let independent = state.ctrl && !state.shift;
+                let independent = state.modifiers.ctrl && !state.modifiers.shift;
                 let group_ids = self.move_group_ids(project, state, independent, clip);
                 state.clip_drag = Some(ClipDrag {
                     base_revision: self.snapshot.revision(),
                     base_identity: self.snapshot.identity(),
                     edit,
-                    duplicate: state.alt,
+                    duplicate: state.modifiers.alt,
                     independent,
                     group_ids,
                     clip_id: clip.id.clone(),
@@ -203,19 +205,22 @@ impl<'a> TimelineProgram<'a> {
         clip: &kerframe_core::Clip,
     ) -> BTreeSet<ClipId> {
         let mut group_ids = BTreeSet::new();
-        if !state.alt && !independent && self.selected.contains(&clip.id) && self.selected.len() > 1
+        if !state.modifiers.alt
+            && !independent
+            && self.selected.contains(&clip.id)
+            && self.selected.len() > 1
         {
             group_ids.extend(self.selected.iter().cloned());
         } else {
             group_ids.insert(clip.id.clone());
         }
         if self.link_selection
-            && !state.alt
+            && !state.modifiers.alt
             && !independent
             && let Some(group) = &clip.link_group
         {
             for other_track in &project.timeline.tracks {
-                if other_track.locked || self.locked_tracks.contains(&other_track.id) {
+                if self.is_track_locked(other_track) {
                     continue;
                 }
                 for other in &other_track.clips {
@@ -297,7 +302,7 @@ impl<'a> TimelineProgram<'a> {
             return;
         };
         let position = clamp_point_to_bounds(position, bounds);
-        let rel = Point::new(position.x - bounds.x, position.y - bounds.y);
+        let rel = local_point(bounds, position);
         if let Some(d) = state.handle.as_mut() {
             self.handle_motion(d, rel, bounds);
             return;
@@ -307,7 +312,7 @@ impl<'a> TimelineProgram<'a> {
             return;
         }
         if let Some(marquee) = state.marquee.as_mut() {
-            marquee.current = Point::new(position.x - bounds.x, position.y - bounds.y);
+            marquee.current = local_point(bounds, position);
             return;
         }
         if state.scrubbing {
@@ -480,7 +485,7 @@ impl<'a> TimelineProgram<'a> {
         } else {
             vec![drag.clip_id.clone()]
         };
-        let cmd = kerframe_core::EditCommand::DuplicateClips {
+        let cmd = EditCommand::DuplicateClips {
             clip_ids: ids,
             delta_us: candidate.timeline_start - drag.source_start,
             target_track_offset: index as i32 - drag.source_track_index as i32,
@@ -511,7 +516,7 @@ impl<'a> TimelineProgram<'a> {
                 drag.group_ids
                     .iter()
                     .cloned()
-                    .map(|clip_id| kerframe_core::EditCommand::RemoveClip { clip_id }),
+                    .map(|clip_id| EditCommand::RemoveClip { clip_id }),
             );
         }
         let mut valid = true;
@@ -544,12 +549,12 @@ impl<'a> TimelineProgram<'a> {
             if overwrite {
                 let mut copy = clip.clone();
                 copy.timeline_start = new_start;
-                commands.push(kerframe_core::EditCommand::OverwriteClip {
+                commands.push(EditCommand::OverwriteClip {
                     track_id: target_track.id.clone(),
                     clip: Box::new(copy),
                 });
             } else {
-                commands.push(kerframe_core::EditCommand::MoveClip {
+                commands.push(EditCommand::MoveClip {
                     clip_id: id.clone(),
                     target_track_id: target_track.id.clone(),
                     timeline_start: new_start,
@@ -560,6 +565,14 @@ impl<'a> TimelineProgram<'a> {
             self.cancel_move_drag(drag, true);
             return canvas::Action::request_redraw().and_capture();
         }
+        self.release_move_with_commands(drag, commands)
+    }
+
+    fn release_move_with_commands<Message: TimelineMessage>(
+        &self,
+        drag: &ClipDrag,
+        commands: Vec<EditCommand>,
+    ) -> canvas::Action<Message> {
         let Some(message) = Message::move_clips(drag.base_identity, drag.base_revision, commands)
         else {
             self.cancel_move_drag(drag, true);
@@ -583,21 +596,15 @@ impl<'a> TimelineProgram<'a> {
         let mut copy = clip.clone();
         copy.timeline_start = candidate.timeline_start;
         let commands = vec![
-            kerframe_core::EditCommand::RemoveClip {
+            EditCommand::RemoveClip {
                 clip_id: drag.clip_id.clone(),
             },
-            kerframe_core::EditCommand::OverwriteClip {
+            EditCommand::OverwriteClip {
                 track_id: target_track_id.clone(),
                 clip: Box::new(copy),
             },
         ];
-        let Some(message) = Message::move_clips(drag.base_identity, drag.base_revision, commands)
-        else {
-            self.cancel_move_drag(drag, true);
-            return canvas::Action::capture();
-        };
-        self.cancel_move_drag(drag, false);
-        canvas::Action::publish(message).and_capture()
+        self.release_move_with_commands(drag, commands)
     }
 
     pub(crate) fn pan_action<M: TimelineMessage>(dx: f32, width: f32) -> canvas::Action<M> {
@@ -780,13 +787,13 @@ impl<'a> TimelineProgram<'a> {
         let rel_y = position.y - bounds.y;
         let viewport = self.viewport_for_bounds(bounds);
         let p = Point::new(rel_x, rel_y);
-        let ctrl_trim = state.ctrl
-            && !state.shift
+        let ctrl_trim = state.modifiers.ctrl
+            && !state.modifiers.shift
             && self
                 .handle_at(bounds, p)
                 .is_some_and(|h| matches!(h, handles::Handle::Trim(..)));
-        if !state.alt
-            && (state.ctrl || state.shift)
+        if !state.modifiers.alt
+            && (state.modifiers.ctrl || state.modifiers.shift)
             && self.tool != TimelineTool::Razor
             && !ctrl_trim
         {
@@ -801,7 +808,7 @@ impl<'a> TimelineProgram<'a> {
                 &BTreeSet::new(),
             );
             if let TimelineHit::Clip { clip, .. } = hit {
-                if state.ctrl && !state.shift {
+                if state.modifiers.ctrl && !state.modifiers.shift {
                     if !self.selected.contains(&clip.id) {
                         return Message::select_toggle(clip.id.clone()).map_or_else(
                             || Some(canvas::Action::capture()),
@@ -826,8 +833,8 @@ impl<'a> TimelineProgram<'a> {
         if let Some(h) = self.handle_at(bounds, p)
             && let Some(mut d) = self.begin_handle(h, p)
         {
-            d.ripple = state.alt && matches!(d.handle, handles::Handle::Trim(..));
-            d.independent = state.ctrl && !state.shift;
+            d.ripple = state.modifiers.alt && matches!(d.handle, handles::Handle::Trim(..));
+            d.independent = state.modifiers.ctrl && !state.modifiers.shift;
             state.handle = Some(d);
             return Some(canvas::Action::capture());
         }
@@ -858,7 +865,7 @@ impl<'a> TimelineProgram<'a> {
             let p = match cursor.position() {
                 Some(raw) => {
                     let clamped = clamp_point_to_bounds(raw, bounds);
-                    Point::new(clamped.x - bounds.x, clamped.y - bounds.y)
+                    local_point(bounds, clamped)
                 }
                 None => d.point,
             };
@@ -907,7 +914,7 @@ impl<'a> TimelineProgram<'a> {
             .position()
             .map(|position| {
                 let clamped = clamp_point_to_bounds(position, bounds);
-                Point::new(clamped.x - bounds.x, clamped.y - bounds.y)
+                local_point(bounds, clamped)
             })
             .unwrap_or(marquee.current);
         let mut marquee = marquee;

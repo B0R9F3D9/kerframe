@@ -1,5 +1,8 @@
 //! Export modal orchestration, bridge snapshot publishing and status routing.
 
+use crate::modals::export;
+use crate::protocol::export_presets::delete_export_template;
+use crate::protocol::export_presets::save_export_template;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -55,7 +58,7 @@ impl App {
         let Some(state) = self.export_modal.as_mut() else {
             return Task::none();
         };
-        let action = crate::modals::export::update(state, message, project, encoders);
+        let action = export::update(state, message, project, encoders);
         match action {
             ExportModalAction::None => Task::none(),
             ExportModalAction::Close => {
@@ -115,12 +118,10 @@ impl App {
             ExportModalAction::LoadTemplates => Self::load_templates_task(),
             ExportModalAction::SaveTemplate { name, config } => Task::perform(
                 async move {
-                    tokio::task::spawn_blocking(move || {
-                        crate::protocol::export_presets::save_export_template(&name, &config)
-                    })
-                    .await
-                    .map_err(|error| error.to_string())
-                    .and_then(|result| result)
+                    tokio::task::spawn_blocking(move || save_export_template(&name, &config))
+                        .await
+                        .map_err(|error| error.to_string())
+                        .and_then(|result| result)
                 },
                 |result| Message::ExportModal(ExportModalMessage::TemplateSaved(result)),
             ),
@@ -128,12 +129,10 @@ impl App {
                 let delete_path = path.clone();
                 Task::perform(
                     async move {
-                        tokio::task::spawn_blocking(move || {
-                            crate::protocol::export_presets::delete_export_template(&delete_path)
-                        })
-                        .await
-                        .map_err(|error| error.to_string())
-                        .and_then(|result| result)
+                        tokio::task::spawn_blocking(move || delete_export_template(&delete_path))
+                            .await
+                            .map_err(|error| error.to_string())
+                            .and_then(|result| result)
                     },
                     move |result| {
                         Message::ExportModal(ExportModalMessage::TemplateDeleted { path, result })
@@ -147,10 +146,7 @@ impl App {
         if status.stage == ExportStage::Failed
             && let Some(active) = &self.last_export_status
             && active.job_id != status.job_id
-            && matches!(
-                active.stage,
-                ExportStage::Preparing | ExportStage::Rendering | ExportStage::Finalizing
-            )
+            && active.stage.is_running()
         {
             self.record_action_error(status.error.unwrap_or_else(|| "Export failed".to_owned()));
             return Task::none();
@@ -179,10 +175,7 @@ impl App {
     }
 
     #[cfg(test)]
-    pub(crate) fn attach_export_bridge_for_test(
-        &mut self,
-        bridge: crate::modals::export::ExportBridge,
-    ) {
+    pub(crate) fn attach_export_bridge_for_test(&mut self, bridge: export::ExportBridge) {
         self.export_bridge = Some(bridge);
         self.configure_export_bridge();
     }
@@ -190,13 +183,14 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use crate::app::tests::test_app_with_project;
     use kerframe_core::export::{ExportStage, ExportStatus};
     use kerframe_core::{CanvasSettings, Project};
 
     #[test]
     fn rejected_second_start_keeps_active_export() -> Result<(), Box<dyn std::error::Error>> {
         let project = Project::new(CanvasSettings::default());
-        let mut app = crate::app::tests::test_app_with_project(project)?;
+        let mut app = test_app_with_project(project)?;
         app.open_export_modal_state();
 
         let active = ExportStatus {
@@ -225,7 +219,7 @@ mod tests {
         use crate::modals::export::ExportModalMessage;
 
         let project = Project::new(CanvasSettings::default());
-        let mut app = crate::app::tests::test_app_with_project(project)?;
+        let mut app = test_app_with_project(project)?;
         app.open_export_modal_state();
         let _ = app.update(Message::ExportModal(ExportModalMessage::Dropdown(true)));
         assert!(

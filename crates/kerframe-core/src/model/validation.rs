@@ -1,5 +1,6 @@
 //! Structural validation of projects, timelines, tracks, clips and audio routing.
 
+use crate::audio_dsp::dynamics;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -15,9 +16,62 @@ use super::project::{Project, SCHEMA_VERSION};
 use super::timeline::{Timeline, Track, TrackKind};
 use super::transition::Transition;
 
+impl Clip {
+    fn validate_zero_source_in(&self, kind: &str) -> Result<(), CoreError> {
+        if self.source_in != 0 {
+            return Err(CoreError::validation(format!(
+                "{kind} clip {} must keep source_in at 0",
+                self.id
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn crossfade_left_fits(
+        &self,
+        total: TimeUs,
+        extended: TimeUs,
+        limit: TimeUs,
+    ) -> bool {
+        if self.time_remap.is_reversed() {
+            self.source_in
+                .checked_add(total)
+                .and_then(|end| end.checked_sub(extended))
+                .is_some_and(|start| start >= 0)
+        } else {
+            self.source_in
+                .checked_add(extended)
+                .is_some_and(|end| end <= limit)
+        }
+    }
+
+    pub(crate) fn crossfade_right_fits(
+        &self,
+        total: TimeUs,
+        before: TimeUs,
+        limit: TimeUs,
+    ) -> bool {
+        if self.time_remap.is_reversed() {
+            self.source_in
+                .checked_add(total)
+                .and_then(|end| end.checked_add(before))
+                .is_some_and(|end| end <= limit)
+        } else {
+            self.source_in
+                .checked_sub(before)
+                .is_some_and(|start| start >= 0)
+        }
+    }
+}
+
 impl Project {
     /// Validates every structural invariant of the model.
     pub fn validate(&self) -> Result<(), CoreError> {
+        self.validate_for_audio().map(drop)
+    }
+
+    /// Validates the project and returns main timeline tracks in DSP dependency order.
+    pub fn validate_for_audio(&self) -> Result<Vec<Vec<usize>>, CoreError> {
         if self.schema_version != SCHEMA_VERSION {
             return Err(CoreError::InvalidSchemaVersion {
                 found: self.schema_version,
@@ -36,7 +90,7 @@ impl Project {
             }
             asset.validate()?;
         }
-        for timeline in std::iter::once(&self.timeline).chain(self.compounds.values()) {
+        for timeline in self.timelines() {
             if timeline.work_area.is_some_and(|(a, b)| a < 0 || a >= b) {
                 return Err(CoreError::validation("invalid work area"));
             }
@@ -56,8 +110,7 @@ impl Project {
             }
             audio_dsp_levels_in_tracks(&timeline.tracks)?;
         }
-        self.audio_dsp_levels()?;
-        Ok(())
+        self.audio_dsp_levels()
     }
 
     fn validate_bins(&self) -> Result<(), CoreError> {
@@ -141,7 +194,7 @@ impl Project {
             .map(|id| (id.clone(), BTreeSet::new()))
             .collect();
         let mut top_level_refs = BTreeSet::new();
-        for timeline in std::iter::once(&self.timeline).chain(self.compounds.values()) {
+        for timeline in self.timelines() {
             for track in &timeline.tracks {
                 for clip in &track.clips {
                     let Some(compound_id) = clip.compound_id() else {
@@ -479,7 +532,7 @@ impl Project {
                     ))
                 })?;
                 (
-                    max_timeline_end(timeline),
+                    timeline.duration_us(),
                     clip.source_in,
                     clip.source_end().ok_or_else(|| {
                         CoreError::validation(format!("clip {} source range overflows", clip.id))
@@ -580,16 +633,7 @@ impl Project {
                 .checked_add(after)
                 .and_then(|duration| left.time_remap.source_duration_us(duration))
                 .ok_or_else(|| CoreError::validation("audio crossfade source range overflows"))?;
-            let left_ok = if left.time_remap.is_reversed() {
-                left.source_in
-                    .checked_add(left_total)
-                    .and_then(|end| end.checked_sub(left_extended))
-                    .is_some_and(|start| start >= 0)
-            } else {
-                left.source_in
-                    .checked_add(left_extended)
-                    .is_some_and(|end| end <= left_limit)
-            };
+            let left_ok = left.crossfade_left_fits(left_total, left_extended, left_limit);
             let right_total = right
                 .time_remap
                 .source_duration_us(right.duration)
@@ -598,18 +642,7 @@ impl Project {
                 .time_remap
                 .source_before_start_us(before)
                 .ok_or_else(|| CoreError::validation("audio crossfade source range overflows"))?;
-            let right_ok = if right.time_remap.is_reversed() {
-                right
-                    .source_in
-                    .checked_add(right_total)
-                    .and_then(|end| end.checked_add(right_before))
-                    .is_some_and(|end| end <= right_limit)
-            } else {
-                right
-                    .source_in
-                    .checked_sub(right_before)
-                    .is_some_and(|start| start >= 0)
-            };
+            let right_ok = right.crossfade_right_fits(right_total, right_before, right_limit);
             if !left_ok || !right_ok {
                 return Err(CoreError::validation(
                     "audio crossfade requires source samples on both sides of the edit",
@@ -626,7 +659,7 @@ impl Project {
                 .get(asset_id)
                 .map(|asset| asset.metadata.duration_us),
             ClipContent::Compound { compound_id } => {
-                self.compounds.get(compound_id).map(max_timeline_end)
+                self.compounds.get(compound_id).map(Timeline::duration_us)
             }
             ClipContent::Text(_) | ClipContent::Adjustment => None,
         }
@@ -664,10 +697,7 @@ impl Project {
         if let TimeRemap::FreezeFrame { source_time_us } = &clip.time_remap {
             match &clip.content {
                 ClipContent::Media { asset_id } => {
-                    let asset = self
-                        .assets
-                        .get(asset_id)
-                        .ok_or_else(|| CoreError::UnknownAsset(asset_id.clone()))?;
+                    let asset = self.asset_or_err(asset_id)?;
                     if *source_time_us > asset.metadata.duration_us {
                         return Err(CoreError::validation(format!(
                             "freeze frame source_time_us {source_time_us} exceeds asset {} duration {}",
@@ -708,12 +738,7 @@ impl Project {
                         clip.id
                     )));
                 }
-                if clip.source_in != 0 {
-                    return Err(CoreError::validation(format!(
-                        "adjustment clip {} must keep source_in at 0",
-                        clip.id
-                    )));
-                }
+                clip.validate_zero_source_in("adjustment")?;
             }
             ClipContent::Compound { compound_id } => {
                 if !matches!(track_kind, TrackKind::Video | TrackKind::Audio) {
@@ -737,7 +762,7 @@ impl Project {
                 let source_end = clip.source_end().ok_or_else(|| {
                     CoreError::validation(format!("clip {} source range overflows", clip.id))
                 })?;
-                let nested_end = max_timeline_end(timeline);
+                let nested_end = timeline.duration_us();
                 if source_end > nested_end {
                     return Err(CoreError::validation(format!(
                         "compound clip {} source_end {source_end} exceeds nested timeline end {nested_end}",
@@ -773,13 +798,10 @@ impl Project {
         clip: &Clip,
         asset_id: &AssetId,
     ) -> Result<(), CoreError> {
-        let asset = self
-            .assets
-            .get(asset_id)
-            .ok_or_else(|| CoreError::UnknownAsset(asset_id.clone()))?;
+        let asset = self.asset_or_err(asset_id)?;
         let compatible = match track_kind {
             TrackKind::Video => asset.kind.is_visual(),
-            TrackKind::Audio => matches!(asset.kind, AssetKind::Video | AssetKind::Audio),
+            TrackKind::Audio => asset.kind.supports_audio(),
             TrackKind::OverlayText => false,
         };
         if !compatible {
@@ -797,12 +819,7 @@ impl Project {
             )));
         }
         if asset.kind.is_static() {
-            if clip.source_in != 0 {
-                return Err(CoreError::validation(format!(
-                    "static clip {} must keep source_in at 0",
-                    clip.id
-                )));
-            }
+            clip.validate_zero_source_in("static")?;
             return Ok(());
         }
         if clip.source_in < 0 {
@@ -829,7 +846,7 @@ impl Project {
         let mut effect_ids = BTreeSet::new();
         let mut transition_ids = BTreeSet::new();
         let mut marker_ids = BTreeSet::new();
-        for timeline in std::iter::once(&self.timeline).chain(self.compounds.values()) {
+        for timeline in self.timelines() {
             for marker in &timeline.markers {
                 if !marker_ids.insert(marker.id.clone()) {
                     return Err(CoreError::DuplicateId {
@@ -879,15 +896,22 @@ impl Project {
     }
 }
 
+impl super::timeline::Marker {
+    pub(crate) fn validate(&self) -> Result<(), CoreError> {
+        if self.id.as_str().trim().is_empty() {
+            return Err(CoreError::validation("marker id must not be empty"));
+        }
+        if self.time_us < 0 {
+            return Err(CoreError::validation("marker time_us must be non-negative"));
+        }
+        Ok(())
+    }
+}
+
 fn validate_markers(markers: &[super::timeline::Marker]) -> Result<(), CoreError> {
     let mut previous_time: Option<TimeUs> = None;
     for marker in markers {
-        if marker.id.as_str().trim().is_empty() {
-            return Err(CoreError::validation("marker id must not be empty"));
-        }
-        if marker.time_us < 0 {
-            return Err(CoreError::validation("marker time_us must be non-negative"));
-        }
+        marker.validate()?;
         if let Some(previous) = previous_time
             && marker.time_us < previous
         {
@@ -901,16 +925,6 @@ fn validate_markers(markers: &[super::timeline::Marker]) -> Result<(), CoreError
 }
 
 const MAX_COMPOUND_DEPTH: usize = 8;
-
-fn max_timeline_end(timeline: &Timeline) -> TimeUs {
-    timeline
-        .tracks
-        .iter()
-        .flat_map(|track| track.clips.iter())
-        .map(|clip| clip.timeline_end())
-        .max()
-        .unwrap_or(0)
-}
 
 fn compound_depth(
     compound_id: &CompoundId,
@@ -971,12 +985,7 @@ fn validate_text_clip(
             clip.id
         )));
     }
-    if clip.source_in != 0 {
-        return Err(CoreError::validation(format!(
-            "text clip {} must keep source_in at 0",
-            clip.id
-        )));
-    }
+    clip.validate_zero_source_in("text")?;
     text.style.validate()?;
     let mut previous_end: Option<TimeUs> = None;
     for word in &text.words {
@@ -1015,10 +1024,7 @@ impl Project {
                 ..
             } = &effect.kind
             {
-                let asset = self
-                    .assets
-                    .get(lut_id)
-                    .ok_or_else(|| CoreError::UnknownAsset(lut_id.clone()))?;
+                let asset = self.asset_or_err(lut_id)?;
                 if asset.kind != AssetKind::Lut {
                     return Err(CoreError::validation(format!(
                         "color_grade lut_asset_id {lut_id} must reference a lut asset, found {:?}",
@@ -1076,7 +1082,7 @@ pub(crate) fn audio_dsp_levels_in_tracks(
         let Some(duck) = &tracks[index].ducking else {
             continue;
         };
-        crate::audio_dsp::dynamics(
+        dynamics(
             duck.threshold_db,
             duck.ratio,
             duck.attack_ms,

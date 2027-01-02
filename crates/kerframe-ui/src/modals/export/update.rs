@@ -3,6 +3,7 @@
 use super::parse::{
     codec_canonical, format_fps, parse_f32, parse_optional_u32, parse_positive_u32,
 };
+use crate::protocol::export_presets::sanitize_template_name;
 use kerframe_core::Project;
 use kerframe_core::export::{
     EncoderInfo, EncoderSelection, ExportContainer, ExportPixelFormat, ExportPreset,
@@ -722,5 +723,5 @@ impl ExportModalState {
 }
 
 fn sanitize_name(name: &str) -> Option<String> {
-    crate::protocol::export_presets::sanitize_template_name(name)
+    sanitize_template_name(name)
 }

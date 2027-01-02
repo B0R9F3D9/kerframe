@@ -693,3 +693,19 @@ fn split_middle_clip_clamps_previous_transition_and_keeps_outgoing() -> TestResu
     assert_eq!(engine.project(), &before);
     Ok(())
 }
+
+#[test]
+fn audio_validation_returns_main_timeline_levels() -> TestResult {
+    let project = project_with(
+        TrackKind::Audio,
+        vec![audio_asset("tone", 1_000_000)],
+        vec![clip("one", "tone", 0, 0, 1_000_000)],
+    );
+
+    let levels = project.validate_for_audio()?;
+
+    assert_eq!(levels, vec![vec![0]]);
+    assert_eq!(project.timeline_duration_us(), 1_000_000);
+    assert!(!project.is_empty());
+    Ok(())
+}

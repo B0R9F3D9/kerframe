@@ -1,4 +1,5 @@
 //! Session-local command search and dispatch through the editor's existing messages.
+use crate::modals::settings::key_event;
 mod fuzzy;
 pub mod input;
 use crate::modals::settings::SettingsMessage as S;
@@ -91,7 +92,8 @@ pub(crate) fn key(event: iced::Event, toggle: &str) -> Option<Event> {
     if let iced::Event::Keyboard(KeyPressed { repeat, .. }) = &mut chord {
         *repeat = false;
     }
-    let closing = matches!(crate::modals::settings::key_event(chord,false),Some(S::Record(c)) if c.eq_ignore_ascii_case(toggle));
+    let closing =
+        matches!(key_event(chord,false),Some(S::Record(c)) if c.eq_ignore_ascii_case(toggle));
     let iced::Event::Keyboard(KeyPressed {
         key,
         physical_key,

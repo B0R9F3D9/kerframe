@@ -10,6 +10,7 @@ pub(crate) mod staging;
 
 #[cfg(test)]
 mod tests {
+    use crate::RenderDevice;
     use std::collections::BTreeSet;
 
     use kerframe_core::BlendMode;
@@ -24,7 +25,7 @@ mod tests {
 
     #[test]
     fn headless_backend_validates_every_lazy_pipeline_slot() {
-        let device = crate::RenderDevice::new_headless()
+        let device = RenderDevice::new_headless()
             .unwrap_or_else(|error| panic!("headless wgpu backend is required: {error}"));
         let (convert, layer, mipgen, output) =
             with_device_validation_scope(&device.device, |device| {

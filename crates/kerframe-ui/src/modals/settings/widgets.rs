@@ -1,9 +1,12 @@
+use super::format_f32;
+use super::format_field;
 use super::{SettingsField as F, SettingsMessage as M, SettingsModalState as State};
 use iced::{
     Alignment, Element, Fill,
     widget::{Column, button, container, pick_list, row, text, text_input},
 };
 use kerframe_design::icons::Icon;
+use kerframe_design::widgets::controls::clear_icon_button;
 use kerframe_design::{fonts, style, theme::ThemeTokens as Theme};
 pub(crate) type View<'a> = Element<'a, M>;
 
@@ -116,9 +119,7 @@ pub(crate) fn input<'a>(a: &'a State, t: &'a Theme, f: F, hint: &str, width: f32
         .padding([6. * s, 8. * s])
         .width(width * s)
         .on_input(move |v| M::TextChanged(f, v))
-        .style(move |_, status| {
-            style::input_numeric(t, matches!(status, text_input::Status::Focused { .. }))
-        });
+        .style(style::input_numeric_fn(t));
     let field = if f == F::McpLoopbackPort {
         field.on_submit(M::CommitMcpPort(a.text(f).to_owned()))
     } else {
@@ -162,13 +163,7 @@ pub(crate) fn divider(t: &Theme, vertical: bool) -> View<'_> {
 }
 
 pub(crate) fn clear_button(t: &Theme, msg: M) -> View<'_> {
-    let s = t.ui_scale;
-
-    button(container(Icon::X.view(14. * s)).center(28. * s))
-        .padding(0)
-        .on_press(msg)
-        .style(move |_, status| style::button_ghost(t, status))
-        .into()
+    clear_icon_button(t, msg)
 }
 
 pub(crate) fn loading(a: &State) -> Icon {
@@ -199,13 +194,13 @@ pub(crate) fn numeric_stepper<'a>(
                 if f == F::UiScale {
                     rounded.to_string()
                 } else {
-                    super::format_f32(rounded)
+                    format_f32(rounded)
                 }
             }
             _ => {
                 let memory = matches!(f, F::L1VramLimit | F::L2RamLimit);
                 let (min, delta) = if memory { (128, 128) } else { (0, 512) };
-                let v = super::format_field(&a.draft, f)?.parse::<u64>().ok()?;
+                let v = format_field(&a.draft, f)?.parse::<u64>().ok()?;
                 let result = if up {
                     v.saturating_add(delta)
                 } else {
@@ -235,9 +230,7 @@ pub(crate) fn numeric_stepper<'a>(
         .font(fonts::GEIST_MONO)
         .align_x(iced::alignment::Horizontal::Center)
         .on_input(move |v| M::TextChanged(f, v))
-        .style(move |_, status| {
-            style::input_numeric(t, matches!(status, text_input::Status::Focused { .. }))
-        });
+        .style(style::input_numeric_fn(t));
     let controls = row![
         key(Icon::Minus, false),
         field,

@@ -35,6 +35,18 @@
 //! # Ok::<(), kerframe_media::MediaError>(())
 //! ```
 use super::cache::SharedFrameCache;
+use crate::audio::decode_audio_chunk_in_with_stats;
+use crate::audio::peaks::compute_peaks_in;
+use crate::audio::peaks::load_or_compute_peaks_in;
+use crate::audio::peaks::load_or_compute_peaks_in_cache_dir;
+use crate::audio::peaks::peaks_cache_path_in;
+use crate::audio::peaks::spawn_peaks_generation_in;
+use crate::ffmpeg_util::check_cancel;
+use crate::paths::asset_path_candidates;
+use crate::paths::metadata_stamp;
+use crate::paths::parent_dir;
+use crate::video::hwaccel::merge_fallback_reason;
+use crate::video::parallelism::available_cpus;
 use std::borrow::Borrow;
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -114,28 +126,7 @@ struct DirStamp {
 
 fn dir_stamp(path: &Path) -> Option<DirStamp> {
     let metadata = std::fs::metadata(path).ok()?;
-    #[cfg(unix)]
-    let (mtime_ns, dev, ino) = {
-        use std::os::unix::fs::MetadataExt as _;
-        (
-            metadata
-                .mtime()
-                .saturating_mul(1_000_000_000)
-                .saturating_add(metadata.mtime_nsec()),
-            metadata.dev(),
-            metadata.ino(),
-        )
-    };
-    #[cfg(not(unix))]
-    let (mtime_ns, dev, ino) = {
-        let nanos = metadata
-            .modified()
-            .ok()
-            .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|duration| i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX))
-            .unwrap_or(0);
-        (nanos, 0u64, 0u64)
-    };
+    let (mtime_ns, dev, ino) = metadata_stamp(&metadata);
     Some(DirStamp {
         mtime_ns,
         len: metadata.len(),
@@ -254,9 +245,7 @@ impl MediaEngine {
             allow_hw: true,
             hardware: HardwareSettings::default(),
             hw_limiter: Arc::new(HwDecodeLimiter::from_settings(&HardwareSettings::default())),
-            cpu_limiter: Arc::new(CpuDecodeLimiter::from_cpus(
-                crate::video::parallelism::available_cpus(),
-            )),
+            cpu_limiter: Arc::new(CpuDecodeLimiter::from_cpus(available_cpus())),
             packet_rings: None,
             project_dir: None,
             peaks_cache_dir: None,
@@ -380,7 +369,7 @@ impl MediaEngine {
         duration_us: TimeUs,
     ) -> Result<crate::audio::AudioChunk, MediaError> {
         let mut stats = self.stats.get();
-        let result = crate::audio::decode_audio_chunk_in_with_stats(
+        let result = decode_audio_chunk_in_with_stats(
             asset,
             self.project_dir.as_deref(),
             stream_index,
@@ -399,12 +388,7 @@ impl MediaEngine {
         stream_index: u32,
         step_ms: u32,
     ) -> Result<kerframe_core::frames::AudioPeaks, MediaError> {
-        crate::audio::peaks::compute_peaks_in(
-            asset,
-            self.project_dir.as_deref(),
-            stream_index,
-            step_ms,
-        )
+        compute_peaks_in(asset, self.project_dir.as_deref(), stream_index, step_ms)
     }
 
     /// Loads or computes waveform peaks using this engine's project and optional cache directory.
@@ -415,25 +399,22 @@ impl MediaEngine {
         step_ms: u32,
     ) -> Result<kerframe_core::frames::AudioPeaks, MediaError> {
         match self.peaks_cache_dir.as_deref() {
-            Some(cache_dir) => crate::audio::peaks::load_or_compute_peaks_in_cache_dir(
+            Some(cache_dir) => load_or_compute_peaks_in_cache_dir(
                 asset,
                 self.project_dir.as_deref(),
                 cache_dir,
                 stream_index,
                 step_ms,
             ),
-            None => crate::audio::peaks::load_or_compute_peaks_in(
-                asset,
-                self.project_dir.as_deref(),
-                stream_index,
-                step_ms,
-            ),
+            None => {
+                load_or_compute_peaks_in(asset, self.project_dir.as_deref(), stream_index, step_ms)
+            }
         }
     }
 
     /// Resolves the `.peaks` cache path for an asset using this engine's project directory.
     pub fn peaks_cache_path(&self, asset: &Asset, stream_index: u32) -> Option<PathBuf> {
-        crate::audio::peaks::peaks_cache_path_in(asset, self.project_dir.as_deref(), stream_index)
+        peaks_cache_path_in(asset, self.project_dir.as_deref(), stream_index)
     }
 
     /// Spawns background peaks generation using this engine's project directory.
@@ -443,12 +424,7 @@ impl MediaEngine {
         stream_index: u32,
         step_ms: u32,
     ) -> crossbeam_channel::Receiver<Result<kerframe_core::frames::AudioPeaks, MediaError>> {
-        crate::audio::peaks::spawn_peaks_generation_in(
-            asset,
-            self.project_dir.clone(),
-            stream_index,
-            step_ms,
-        )
+        spawn_peaks_generation_in(asset, self.project_dir.clone(), stream_index, step_ms)
     }
 
     /// Persists expensive packet-header PTS indexes in the caller's cache dir.
@@ -519,11 +495,7 @@ impl MediaEngine {
             AssetKind::Image => {
                 let path = resolve_asset_file_in(asset, self.project_dir.as_deref())
                     .ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))?;
-                let fingerprint = fingerprint_file(&path)
-                    .ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))?;
-                if self.update_source_stamp(&asset.id, SourceStamp::File(fingerprint.clone())) {
-                    self.invalidate_asset_media(&asset.id);
-                }
+                let fingerprint = self.refresh_fingerprint(&asset.id, &path)?;
                 let key: FrameCacheKey = (asset.id.clone(), 0);
                 if let Some(frame) = self
                     .cache
@@ -589,12 +561,21 @@ impl MediaEngine {
     ) -> Result<(PathBuf, SourceFingerprint), MediaError> {
         let path = resolve_asset_file_in(asset, self.project_dir.as_deref())
             .ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))?;
-        let fingerprint =
-            fingerprint_file(&path).ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))?;
-        if self.update_source_stamp(&asset.id, SourceStamp::File(fingerprint.clone())) {
-            self.invalidate_asset_media(&asset.id);
-        }
+        let fingerprint = self.refresh_fingerprint(&asset.id, &path)?;
         Ok((path, fingerprint))
+    }
+
+    fn refresh_fingerprint(
+        &mut self,
+        asset: &AssetId,
+        path: &Path,
+    ) -> Result<SourceFingerprint, MediaError> {
+        let fingerprint =
+            fingerprint_file(path).ok_or_else(|| MediaError::AssetOffline(asset.clone()))?;
+        if self.update_source_stamp(asset, SourceStamp::File(fingerprint.clone())) {
+            self.invalidate_asset_media(asset);
+        }
+        Ok(fingerprint)
     }
 
     fn invalidate_asset_media(&mut self, asset_id: &AssetId) {
@@ -848,9 +829,7 @@ impl MediaEngine {
         mode: VideoDecodeMode,
         cancel: Option<&AtomicBool>,
     ) -> Result<VideoFrame, MediaError> {
-        if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
-            return Err(MediaError::Cancelled("video decode cancelled".to_owned()));
-        }
+        check_cancel(cancel)?;
         let clamped = source_time_us.max(0);
         let target = match resolution.index.as_ref() {
             Some(index) => index.resolve_pts(clamped).unwrap_or(clamped),
@@ -1045,7 +1024,7 @@ impl MediaEngine {
         asset: &Asset,
         frame_number: i64,
     ) -> Result<SequenceResolution, MediaError> {
-        for candidate in crate::paths::asset_path_candidates(asset, self.project_dir.as_deref()) {
+        for candidate in asset_path_candidates(asset, self.project_dir.as_deref()) {
             let parent = parent_dir(&candidate).to_path_buf();
             if candidate.is_dir() {
                 let key = SequenceKey::Directory(candidate.clone());
@@ -1284,9 +1263,7 @@ impl MediaEngine {
             let clock = self.next_clock();
             let mut stats = self.stats.get();
             let buffer_pool = &self.buffer_pool;
-            if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
-                return Err(MediaError::Cancelled("video decode cancelled".to_owned()));
-            }
+            check_cancel(cancel)?;
             let cpu_permit = matches!(
                 self.sessions.get(&key).map(|entry| entry.session.hw_name()),
                 Some(None)
@@ -1440,8 +1417,7 @@ impl MediaEngine {
             &mut self.hw_devices,
             excluded,
         )?;
-        let stream_index = u32::try_from(session.stream_index)
-            .map_err(|_| MediaError::Decode("video stream index is negative".to_owned()))?;
+        let stream_index = session.stream_index_u32()?;
         let key = VideoSessionKey {
             asset: asset.id.clone(),
             stream_index,
@@ -1656,7 +1632,7 @@ fn record_video_decode_success(
     if hw_name.is_none()
         && let Some(candidate) = runtime_failure_reason.or(fallback_reason)
     {
-        stats.decoder_fallback_reason = Some(crate::video::hwaccel::merge_fallback_reason(
+        stats.decoder_fallback_reason = Some(merge_fallback_reason(
             stats.decoder_fallback_reason,
             candidate,
         ));
@@ -1674,13 +1650,6 @@ fn is_input_or_cancel_error(error: &MediaError) -> bool {
         }
         MediaError::AssetOffline(_) | MediaError::Io(_) | MediaError::InvalidData(_) => true,
         _ => false,
-    }
-}
-
-fn parent_dir(path: &Path) -> &Path {
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
     }
 }
 

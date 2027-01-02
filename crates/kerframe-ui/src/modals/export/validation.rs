@@ -2,6 +2,7 @@
 
 use super::parse::{codec_canonical, profile_visible};
 use kerframe_core::Project;
+use kerframe_core::export::is_422_profile;
 use kerframe_core::export::{
     EncoderInfo, EncoderKind, EncoderSelection, ExportPixelFormat, RateControlKind,
 };
@@ -97,7 +98,7 @@ impl ExportModalState {
             .iter()
             .filter(|profile| {
                 let is_422 = self.config.pixel_format == ExportPixelFormat::Yuv422p10le;
-                is_422 == matches!(profile.as_str(), "high422" | "main422-10")
+                is_422 == is_422_profile(profile.as_str())
                     && profile_visible(profile, &info.id, codec, ten_bit, self.config.export_alpha)
             })
             .cloned()

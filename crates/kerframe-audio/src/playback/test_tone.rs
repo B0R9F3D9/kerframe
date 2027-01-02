@@ -72,6 +72,7 @@ pub(super) fn disable_test_tone(outlet: &mut Option<super::Outlet>) {
 #[cfg(test)]
 mod tests {
     use super::TestTone;
+    use super::fill_test_tone;
     use crate::{ClockSeqlock, ClockState, DeviceTiming, ShuttleRate, device_audio_ring};
 
     #[test]
@@ -84,7 +85,7 @@ mod tests {
         let mut tone = TestTone::new(440.0, -18.0);
         let mut left = [0.0f32; 8];
         let mut right = [0.0f32; 8];
-        super::fill_test_tone(&mut writer, 48_000, &mut tone, &mut left, &mut right);
+        fill_test_tone(&mut writer, 48_000, &mut tone, &mut left, &mut right);
         assert!(left[1].abs() > 0.0);
         assert_eq!(left, right);
 

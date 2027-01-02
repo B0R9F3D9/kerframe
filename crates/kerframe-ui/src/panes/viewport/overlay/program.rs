@@ -1,6 +1,9 @@
 //! Interactive `shader::Program` combining safe zones, gizmo drawing and zero-message drag
 //! coalescing with a single preview override publication per redraw.
 
+use super::gizmos::length;
+use crate::panes::ModifierState;
+use crate::panes::local_point;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -111,9 +114,7 @@ pub struct OverlayState {
     drag: Option<DragState>,
     hover: Option<GizmoHandle>,
     snap_guides: Vec<SnapGuide>,
-    alt: bool,
-    ctrl: bool,
-    shift: bool,
+    modifiers: ModifierState,
 }
 
 impl OverlayState {
@@ -249,8 +250,7 @@ impl<Message> PlayerOverlayProgram<Message> {
         let Some(drag) = &state.drag else {
             return false;
         };
-        self.source_active
-            || (self.is_playing)()
+        self.source_or_playing()
             || drag.token.identity != self.snapshot.identity()
             || drag.token.revision != self.snapshot.revision()
             || !self.controller.is_edit_active(drag.token)
@@ -277,9 +277,9 @@ impl<Message> PlayerOverlayProgram<Message> {
         let mapping = self.mapping(bounds);
         let cursor_canvas = mapping.screen_to_canvas(Vec2::new(local.x, local.y));
         let modifiers = GizmoModifiers {
-            alt: state.alt,
-            ctrl: state.ctrl,
-            shift: state.shift,
+            alt: state.modifiers.alt,
+            ctrl: state.modifiers.ctrl,
+            shift: state.modifiers.shift,
             ui_scale: self.tokens.ui_scale,
             canvas_to_screen_scale: mapping.canvas_to_screen_scale(),
         };
@@ -291,7 +291,7 @@ impl<Message> PlayerOverlayProgram<Message> {
                 cursor_canvas.x - drag.start.start_cursor_canvas.x,
                 cursor_canvas.y - drag.start.start_cursor_canvas.y,
             );
-            let distance = (delta.x * delta.x + delta.y * delta.y).sqrt();
+            let distance = length(delta);
             let threshold = GIZMO_DRAG_THRESHOLD_PX * self.tokens.ui_scale
                 / mapping.canvas_to_screen_scale().max(0.01);
             if distance < threshold {
@@ -326,17 +326,15 @@ impl<Message> PlayerOverlayProgram<Message> {
         state.snap_guides = update.snap_guides;
     }
 
-    fn hover_at(&self, bounds: Rectangle, local: Point) -> Option<GizmoHandle> {
-        if self.source_active
-            || (self.is_playing)()
-            || self.selected.is_empty()
-            || local.x < 0.0
-            || local.y < 0.0
-            || local.x > bounds.width
-            || local.y > bounds.height
-        {
-            return None;
-        }
+    fn source_or_playing(&self) -> bool {
+        self.source_active || (self.is_playing)()
+    }
+
+    fn gizmos_disabled(&self) -> bool {
+        self.source_or_playing() || self.selected.is_empty()
+    }
+
+    fn resolve_active_gizmo_target(&self) -> Option<GizmoTarget> {
         let project = self.snapshot.project();
         let canvas = &project.canvas;
         let playhead = (self.playhead)();
@@ -350,6 +348,19 @@ impl<Message> PlayerOverlayProgram<Message> {
         if target.locked {
             return None;
         }
+        Some(target)
+    }
+
+    fn hover_at(&self, bounds: Rectangle, local: Point) -> Option<GizmoHandle> {
+        if self.gizmos_disabled()
+            || local.x < 0.0
+            || local.y < 0.0
+            || local.x > bounds.width
+            || local.y > bounds.height
+        {
+            return None;
+        }
+        let target = self.resolve_active_gizmo_target()?;
         let mapping = self.mapping(bounds);
         hit_test_gizmo(
             &target.geometry,
@@ -598,15 +609,12 @@ impl<Message> PlayerOverlayProgram<Message> {
         cursor: iced::mouse::Cursor,
         position: Point,
     ) -> Option<Action<Message>> {
-        let local = cursor.position().map_or(
-            Point::new(position.x - bounds.x, position.y - bounds.y),
-            |point| Point::new(point.x - bounds.x, point.y - bounds.y),
-        );
+        let local = local_point(bounds, cursor.position().unwrap_or(position));
         if state.drag.is_some() {
             state.pending_cursor = Some(local);
             return Some(Action::request_redraw().and_capture());
         }
-        if self.source_active || (self.is_playing)() || self.selected.is_empty() {
+        if self.gizmos_disabled() {
             state.pending_cursor = None;
             if state.hover.take().is_some() {
                 return Some(Action::request_redraw());
@@ -632,20 +640,8 @@ impl<Message> PlayerOverlayProgram<Message> {
         cursor: iced::mouse::Cursor,
     ) -> Option<(Point, GizmoTarget, GizmoHandle)> {
         let position = cursor.position_over(bounds)?;
-        let local = Point::new(position.x - bounds.x, position.y - bounds.y);
-        let project = self.snapshot.project();
-        let canvas = &project.canvas;
-        let playhead = (self.playhead)();
-        let target = find_gizmo_target(
-            project,
-            &self.selected,
-            playhead,
-            canvas.width as f32,
-            canvas.height as f32,
-        )?;
-        if target.locked {
-            return None;
-        }
+        let local = local_point(bounds, position);
+        let target = self.resolve_active_gizmo_target()?;
         let mapping = self.mapping(bounds);
         let handle = hit_test_gizmo(
             &target.geometry,
@@ -665,7 +661,7 @@ impl<Message> PlayerOverlayProgram<Message> {
         if state.drag.is_some() {
             return Some(Action::capture());
         }
-        if self.source_active || (self.is_playing)() {
+        if self.source_or_playing() {
             return None;
         }
         let (local, target, handle) = self.press_hit(bounds, cursor)?;
@@ -726,7 +722,7 @@ impl<Message> PlayerOverlayProgram<Message> {
         state.drag = Some(drag);
         let final_local = cursor
             .position()
-            .map(|point| Point::new(point.x - bounds.x, point.y - bounds.y))
+            .map(|point| local_point(bounds, point))
             .or_else(|| state.pending_cursor.take());
         if let Some(local) = final_local {
             self.apply_cursor(state, local, bounds, false);
@@ -769,20 +765,13 @@ impl<Message: 'static> shader::Program<Message> for PlayerOverlayProgram<Message
         bounds: Rectangle,
         cursor: iced::mouse::Cursor,
     ) -> Option<Action<Message>> {
-        if let iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(modifiers)) = event {
-            state.alt = modifiers.alt();
-            state.ctrl = modifiers.control() || modifiers.command();
-            state.shift = modifiers.shift();
-        }
-        if matches!(event, iced::Event::Window(iced::window::Event::Unfocused)) {
-            state.alt = false;
-            state.ctrl = false;
-            state.shift = false;
-            if state.drag.is_some() {
-                let moved = state.drag.as_ref().is_some_and(|drag| drag.moved);
-                self.cancel_drag(state, moved);
-                return Some(Action::request_redraw());
-            }
+        state.modifiers.sync(event);
+        if matches!(event, iced::Event::Window(iced::window::Event::Unfocused))
+            && let Some(drag) = state.drag.as_ref()
+        {
+            let moved = drag.moved;
+            self.cancel_drag(state, moved);
+            return Some(Action::request_redraw());
         }
         if matches!(
             event,
@@ -852,7 +841,7 @@ impl<Message: 'static> shader::Program<Message> for PlayerOverlayProgram<Message
         bounds: Rectangle,
         cursor: iced::mouse::Cursor,
     ) -> iced::mouse::Interaction {
-        if self.source_active || (self.is_playing)() || self.selected.is_empty() {
+        if self.gizmos_disabled() {
             return iced::mouse::Interaction::None;
         }
         if let Some(drag) = &state.drag

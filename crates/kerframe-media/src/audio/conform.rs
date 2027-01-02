@@ -1,6 +1,9 @@
 //! Fingerprinted, chunk-addressable planar audio cache. Reads use positional
 //! I/O; the decoder and all writes stay on audio preparation workers.
 
+use super::peaks::cached_waveform;
+use crate::paths::sync_parent;
+use crate::util::panic_message;
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Seek as _, SeekFrom, Write as _};
@@ -21,7 +24,7 @@ use crate::audio::peaks::{
 };
 use crate::audio::{PcmFrame, decode_audio_chunk_in};
 use crate::contract::MediaError;
-use crate::paths::{SourceFingerprint, ensure_online, fingerprint_file, resolve_asset_file_in};
+use crate::paths::{SourceFingerprint, ensure_online, fingerprint_file, resolve_asset_or_offline};
 
 const MAGIC: [u8; 4] = *b"KFCF";
 const VERSION: u16 = 1;
@@ -410,9 +413,7 @@ impl AudioConformCache {
         let source = source_path(asset, project_dir)?;
         let path = peaks_cache_path_in_cache_dir(&self.root.join("peaks"), &source, stream);
 
-        Ok(super::peaks::cached_waveform(
-            &path, &source, &asset.id, step_ms, select,
-        ))
+        Ok(cached_waveform(&path, &source, &asset.id, step_ms, select))
     }
 
     /// No decoder is opened for a cache hit.
@@ -656,7 +657,7 @@ pub fn spawn_audio_prepare(
             Ok(result) => result,
             Err(payload) => Err(MediaError::Other(format!(
                 "audio preparation worker panicked: {}",
-                crate::util::panic_message(payload.as_ref())
+                panic_message(payload.as_ref())
             ))),
         };
         let _ = send.send(result);
@@ -779,8 +780,7 @@ fn make_header(
 
 fn source_path(asset: &Asset, project_dir: Option<&Path>) -> Result<PathBuf, MediaError> {
     ensure_online(asset)?;
-    resolve_asset_file_in(asset, project_dir)
-        .ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))
+    resolve_asset_or_offline(asset, project_dir)
 }
 
 fn fingerprint_key(source: &Path) -> Result<[u8; 32], MediaError> {
@@ -792,10 +792,7 @@ fn fingerprint_key(source: &Path) -> Result<[u8; 32], MediaError> {
 
 fn hash_fingerprint(identity: &SourceFingerprint) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
-    h.update(&identity.size.to_le_bytes());
-    h.update(&identity.mtime_ns.to_le_bytes());
-    h.update(&identity.dev.to_le_bytes());
-    h.update(&identity.ino.to_le_bytes());
+    identity.hash_metadata(&mut h);
     *h.finalize().as_bytes()
 }
 
@@ -904,20 +901,6 @@ fn commit_file(
         }
     }
 }
-
-#[cfg(unix)]
-fn sync_parent(path: &Path) {
-    let parent = path
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    if let Ok(directory) = File::open(parent) {
-        let _ = directory.sync_all();
-    }
-}
-
-#[cfg(not(unix))]
-fn sync_parent(_path: &Path) {}
 
 #[cfg(windows)]
 #[expect(

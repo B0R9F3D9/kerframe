@@ -782,7 +782,7 @@ fn parse_encoder_options(
     options: &[String],
 ) -> Result<BTreeMap<String, String>> {
     fn option_key(key: &str) -> Result<String> {
-        let key = key.trim().trim_start_matches('-').trim_end_matches(":v");
+        let key = kerframe_session::export::normalize_codec_option_key(key);
         anyhow::ensure!(!key.is_empty(), "encoder option name must not be empty");
         Ok(key.to_owned())
     }

@@ -51,7 +51,7 @@ impl Hsva {
 }
 
 #[must_use]
-pub(crate) fn clamp_unit(value: f32) -> f32 {
+pub fn clamp_unit(value: f32) -> f32 {
     if value.is_finite() {
         value.clamp(0.0, 1.0)
     } else {

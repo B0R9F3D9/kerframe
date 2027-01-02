@@ -1,6 +1,8 @@
 //! Telemetry drawer, jobs and status-bar views.
 
 use crate::app::App;
+use crate::format::fps;
+use crate::modals::settings::tabs::keymaps::effective_chord;
 use crate::panes::telemetry::{HudSparklineSource, Panel, bytes, convert_ring};
 use crate::protocol::Message;
 use crate::protocol::jobs::{JobKind, JobStatus};
@@ -671,13 +673,8 @@ impl App {
         }
         let c = &self.snapshot.project().canvas;
         vec![
-            self.mono(format!(
-                "{}×{} | {} fps",
-                c.width,
-                c.height,
-                crate::format::fps(c.fps)
-            ))
-            .into(),
+            self.mono(format!("{}×{} | {} fps", c.width, c.height, fps(c.fps)))
+                .into(),
             self.status_bar_divider(s),
         ]
     }
@@ -686,7 +683,7 @@ impl App {
         let ui = &self.tokens.ui;
         let t = &self.hud.snapshot;
         let ring = &t.frame.ring;
-        let x = ring.samples[(ring.head as usize + 119) % 120];
+        let x = ring.latest_sample();
         let budget = t.frame.budget_us.unwrap_or(1e6 / 60.);
         let health = if self.preview_failure().is_some() {
             ui.danger
@@ -797,8 +794,7 @@ impl App {
         bar: iced::widget::Row<'a, Message>,
         s: f32,
     ) -> Element<'a, Message> {
-        let x = self.hud.snapshot.frame.ring.samples
-            [(self.hud.snapshot.frame.ring.head as usize + 119) % 120];
+        let x = self.hud.snapshot.frame.ring.latest_sample();
         let hint = self.telemetry_hint(x);
         tooltip(
             button(container(bar).center_y(22. * s).width(Fill).clip(true))
@@ -835,11 +831,7 @@ impl App {
     fn telemetry_hint(&self, x: kerframe_core::telemetry::FrameTimingSample) -> String {
         let g = &self.hud.snapshot.gpu;
 
-        let chord = crate::modals::settings::tabs::keymaps::effective_chord(
-            &self.settings,
-            "telemetry_drawer",
-        )
-        .unwrap_or_default();
+        let chord = effective_chord(&self.settings, "telemetry_drawer").unwrap_or_default();
         let [d, u, m, o, v] = x.stages().map(|n| n / 1000.);
         format!(
             "Telemetry Drawer ({chord})\n{} | {} | {}\nDecode {d:.2} / Upload {u:.2} / Composite {m:.2} / Output {o:.2} / UI {v:.2} ms",

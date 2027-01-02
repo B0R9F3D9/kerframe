@@ -1,5 +1,6 @@
 //! Background export orchestration: command channel, isolated GPU context and throttled status.
 
+use super::native::attach_smart_cut;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -103,7 +104,7 @@ struct JobUpdates {
 impl JobUpdates {
     fn publish(&self, mut status: ExportStatus) {
         if self.smart_cut && status.smart_cut.is_none() {
-            super::native::attach_smart_cut(&mut status, true, 0);
+            attach_smart_cut(&mut status, true, 0);
         }
 
         self.latest.send_replace(status.clone());
@@ -179,7 +180,7 @@ impl Jobs {
             output_path: Some(resolved.output_path.clone()),
             ..Default::default()
         };
-        super::native::attach_smart_cut(&mut initial, smart_cut, 0);
+        attach_smart_cut(&mut initial, smart_cut, 0);
         let (latest, rx) = watch::channel(initial.clone());
         let updates = JobUpdates {
             ui: ui.clone(),
@@ -389,6 +390,7 @@ fn throttled_emitter<'a>(
 
 #[cfg(test)]
 mod tests {
+    use super::resolve_export_config;
     use std::time::Duration;
 
     use kerframe_core::export::{
@@ -699,7 +701,7 @@ mod tests {
             pixel_format: ExportPixelFormat::Yuv420p,
             ..ExportConfig::default()
         };
-        assert!(super::resolve_export_config(&project, &config, &[info]).is_err());
+        assert!(resolve_export_config(&project, &config, &[info]).is_err());
         Ok(())
     }
 }

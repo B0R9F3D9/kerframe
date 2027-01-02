@@ -11,4 +11,5 @@ pub use table::{
 };
 pub(crate) use table::{
     IndexStream, likely_mp4, resolve_stream, resolve_stream_in_format, select_video_stream,
+    video_stream,
 };

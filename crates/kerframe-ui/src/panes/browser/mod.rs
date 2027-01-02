@@ -187,7 +187,7 @@ impl Browser {
     }
 
     pub(crate) fn watcher(&self) -> Subscription<Message> {
-        if self.dir.as_os_str().is_empty() {
+        if !self.has_dir() {
             Subscription::none()
         } else {
             Subscription::run_with(self.dir.clone(), |path| watch::watch(path))
@@ -439,7 +439,7 @@ impl Browser {
     }
 
     fn browse_to(&mut self, path: PathBuf) -> Task<Message> {
-        if self.dir != path && !self.dir.as_os_str().is_empty() {
+        if self.dir != path && self.has_dir() {
             self.back.push(self.dir.clone());
             if self.back.len() > 64 {
                 self.back.remove(0);
@@ -524,6 +524,7 @@ impl Browser {
     }
 
     fn navigate_back(&mut self, forward: bool) -> Task<Message> {
+        let has_dir = self.has_dir();
         let (from, to) = if forward {
             (&mut self.forward, &mut self.back)
         } else {
@@ -532,7 +533,7 @@ impl Browser {
         let Some(path) = from.pop() else {
             return Task::none();
         };
-        if !self.dir.as_os_str().is_empty() {
+        if has_dir {
             to.push(self.dir.clone());
         }
         if let Some(cached) = self.take_cached(&path) {
@@ -542,7 +543,7 @@ impl Browser {
     }
 
     pub(crate) fn toggle_favorite_dir(&mut self, favorites: &mut Vec<PathBuf>) -> bool {
-        if self.dir.as_os_str().is_empty() {
+        if !self.has_dir() {
             return false;
         }
         if let Some(i) = favorites.iter().position(|p| p == &self.dir) {
@@ -589,7 +590,7 @@ impl Browser {
         if !self.source_scrubbing.load(Ordering::Acquire) {
             self.resume_after_scrub = playing;
         }
-        src.pos = time.clamp(0, src.len.saturating_sub(1).max(0));
+        src.pos = src.clamp_time(time);
         self.source_scrubbing.store(true, Ordering::Release);
         Some(src.pos)
     }
@@ -617,7 +618,7 @@ impl Browser {
     pub(crate) fn step_source(&mut self, delta: i64, playhead: TimeUs) -> Option<i64> {
         let src = self.source.as_mut()?;
         if self.active {
-            src.pos = playhead.clamp(0, src.len.saturating_sub(1).max(0));
+            src.pos = src.clamp_time(playhead);
         }
         let frame_us = src
             .snapshot
@@ -693,7 +694,7 @@ impl Browser {
     pub(crate) fn prepare_source_monitor(&mut self) -> Option<(Arc<ProjectSnapshot>, i64, i64)> {
         let src = self.source.as_mut()?;
         let snapshot = Arc::clone(&src.snapshot);
-        let pos = src.pos.clamp(0, src.len.saturating_sub(1).max(0));
+        let pos = src.clamp_time(src.pos);
         src.pos = pos;
         let len = src.len;
         self.resume_after_scrub = false;
@@ -702,7 +703,7 @@ impl Browser {
 
     pub(crate) fn finish_program_monitor(&mut self, playhead: TimeUs) -> TimeUs {
         if let Some(src) = &mut self.source {
-            src.pos = playhead.clamp(0, src.len.saturating_sub(1).max(0));
+            src.pos = src.clamp_time(playhead);
         }
         self.active = false;
         self.source_scrubbing.store(false, Ordering::Release);
@@ -919,7 +920,7 @@ impl Browser {
         if self.active
             && let Some(src) = &mut self.source
         {
-            src.pos = playhead.clamp(0, src.len.saturating_sub(1).max(0));
+            src.pos = src.clamp_time(playhead);
         }
     }
 
@@ -939,7 +940,7 @@ impl Browser {
         let Some(src) = &mut self.source else {
             return false;
         };
-        src.pos = playhead.clamp(0, src.len.saturating_sub(1).max(0));
+        src.pos = src.clamp_time(playhead);
         src.mark(action);
         true
     }
@@ -978,6 +979,10 @@ fn browser_source_len(source: &Source) -> i64 {
 }
 
 impl Source {
+    fn clamp_time(&self, time: i64) -> i64 {
+        time.clamp(0, self.len.saturating_sub(1).max(0))
+    }
+
     pub(crate) fn still(&self) -> bool {
         self.asset.kind == AssetKind::Image
     }
@@ -1008,7 +1013,7 @@ impl Source {
             canvas.height = asset.metadata.height.clamp(2, 65534).next_multiple_of(2);
             canvas.fps = asset.metadata.fps.unwrap_or(canvas.fps);
         }
-        let audio_streams: Vec<u32> = if matches!(asset.kind, AssetKind::Video | AssetKind::Audio) {
+        let audio_streams: Vec<u32> = if asset.kind.supports_audio() {
             if asset.metadata.audio_streams.is_empty() {
                 if asset.kind == AssetKind::Audio {
                     vec![0]

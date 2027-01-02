@@ -13,11 +13,17 @@ use crate::boot::gpu_runtime;
 use crate::boot::gpu_runtime::DeviceLostHandler;
 use crate::boot::gpu_runtime::DeviceLostMonitor;
 use crate::boot::gpu_runtime::GpuContextSlot;
+#[cfg(target_os = "macos")]
+use crate::boot::platform::set_dirty;
 use crate::modals::export::ExportBridge;
+use crate::modals::settings::support::refresh_cache_usage_task;
+use crate::panes::telemetry::Hud;
 use crate::panes::timeline::TimelineTool;
 use crate::panes::timeline::geometry::TimelineView;
 use crate::panes::timeline::media::TimelineMediaService;
 use crate::panes::timeline::timeline_bound_us;
+use crate::panes::viewport::overlay::ViewportDisplayOptions;
+use crate::panes::viewport::overlay::allocate_overlay_id;
 use crate::protocol::Message;
 use iced::Task;
 use iced::widget::canvas;
@@ -40,7 +46,7 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 struct BootState {
-    hud: crate::panes::telemetry::Hud,
+    hud: Hud,
     engine: ProjectEngine,
     snapshot: Arc<ProjectSnapshot>,
     tokens: kerframe_design::theme::ThemeTokens,
@@ -63,17 +69,21 @@ struct BootState {
 }
 
 impl App {
-    /// Boots state from `settings.json`, user themes and a blank project canvas.
-    #[must_use]
-    pub fn boot() -> Self {
-        let settings = kerframe_session::settings_io::load_or_default();
+    pub(super) fn load_theme_registry() -> ThemeRegistry {
         let mut registry = ThemeRegistry::builtin();
         if let Some(dir) = kerframe_design::theme::user_themes_dir() {
             for (path, error) in registry.load_user_dir(&dir) {
                 tracing::warn!(path = %path.display(), %error, "skipping user theme");
             }
         }
-        Self::from_settings(settings, registry)
+        registry
+    }
+
+    /// Boots state from `settings.json`, user themes and a blank project canvas.
+    #[must_use]
+    pub fn boot() -> Self {
+        let settings = kerframe_session::settings_io::load_or_default();
+        Self::from_settings(settings, Self::load_theme_registry())
     }
 
     /// Deterministic constructor from explicit settings and a prepared theme registry.
@@ -159,8 +169,7 @@ impl App {
         let shared_packet_rings = Arc::new(
             kerframe_session::media::SharedPacketRingCache::for_hardware(&settings.hardware),
         );
-        let hud =
-            crate::panes::telemetry::Hud::new(&settings.hardware, timeline_media.jobs.clone());
+        let hud = Hud::new(&settings.hardware, timeline_media.jobs.clone());
         let app = Self::assemble_app(BootState {
             hud,
             engine,
@@ -248,9 +257,9 @@ impl App {
             cursor_pos: iced::Point::ORIGIN, safe_triangle: None,
             submenu_timer_gen: 0, pending_parent_hover: None,
             submenu_timer_pending: false, snap_enabled: true, link_selection: true,
-            viewport_display: crate::panes::viewport::overlay::ViewportDisplayOptions::default(),
+            viewport_display: ViewportDisplayOptions::default(),
             native_zoom: false, window_scale_factor: 1.0,
-            overlay_primitive_id: crate::panes::viewport::overlay::allocate_overlay_id(),
+            overlay_primitive_id: allocate_overlay_id(),
             match_banner: None, browser: Default::default(),
             cursor_tracker: Arc::new(Mutex::new(iced::Point::ORIGIN)),
             player_viewport: Arc::new(Mutex::new((0, 0))),
@@ -358,8 +367,7 @@ impl App {
         let end_us = transport_end_us(snapshot.project());
         let has_deferred_playback = playback_factory.is_some();
         let timeline_media = Arc::new(TimelineMediaService::with_session(1));
-        let hud =
-            crate::panes::telemetry::Hud::new(&settings.hardware, timeline_media.jobs.clone());
+        let hud = Hud::new(&settings.hardware, timeline_media.jobs.clone());
         if let Some(p) = &playback {
             p.attach_telemetry(Arc::clone(&hud.store))
         }
@@ -422,11 +430,7 @@ impl App {
         });
         app.configure_browser_busy_probe();
         app.configure_export_bridge();
-        let audio_config =
-            kerframe_session::audio::AudioOutputConfig::from_hardware(&app.settings.hardware);
-        if audio_config != kerframe_session::audio::AudioOutputConfig::default() {
-            app.transport.reconfigure_audio(audio_config);
-        }
+        app.apply_audio_hardware_config();
         if app.project_path.is_some() {
             app.notify_missing_media(None);
         }
@@ -453,7 +457,7 @@ impl App {
             self.initialize_recovery_state(startup_candidates);
         }
         #[cfg(target_os = "macos")]
-        crate::boot::platform::set_dirty(self.is_project_dirty());
+        set_dirty(self.is_project_dirty());
         let task = self.background_init_task();
         (self, task)
     }
@@ -479,10 +483,7 @@ impl App {
         let mut tasks = vec![
             gpu_ready,
             self.browse_home(),
-            crate::modals::settings::support::refresh_cache_usage_task(
-                self.hud.jobs.clone(),
-                &self.settings,
-            ),
+            refresh_cache_usage_task(self.hud.jobs.clone(), &self.settings),
         ];
 
         if self.recovery_prompt.is_some() {

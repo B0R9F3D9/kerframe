@@ -24,6 +24,9 @@
 //! assert_eq!(peaks.step_ms, 10);
 //! # Ok::<(), kerframe_media::MediaError>(())
 //! ```
+use crate::paths::resolve_asset_or_offline;
+use crate::paths::sync_parent;
+use crate::util::{WorkerJob, WorkerPool};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::ops::Range;
 use std::panic::AssertUnwindSafe;
@@ -331,8 +334,7 @@ pub fn compute_peaks_in(
 ) -> Result<AudioPeaks, MediaError> {
     ensure_online(asset)?;
     validate_step_ms(step_ms)?;
-    let path = resolve_asset_file_in(asset, project_dir)
-        .ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))?;
+    let path = resolve_asset_or_offline(asset, project_dir)?;
     compute_peaks_from_file(asset, &path, stream_index, step_ms).map(|computed| computed.peaks)
 }
 
@@ -791,16 +793,7 @@ fn write_binary_peaks_levels(
         file.sync_all()?;
         drop(file);
         std::fs::rename(&temp_path, path)?;
-        #[cfg(unix)]
-        {
-            let parent = path
-                .parent()
-                .filter(|dir| !dir.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            if let Ok(directory) = std::fs::File::open(parent) {
-                let _ = directory.sync_all();
-            }
-        }
+        sync_parent(path);
         Ok(())
     })();
     if let Err(err) = write_result {
@@ -857,8 +850,7 @@ pub fn load_or_compute_peaks_in(
 ) -> Result<AudioPeaks, MediaError> {
     ensure_online(asset)?;
     validate_step_ms(step_ms)?;
-    let source_path = resolve_asset_file_in(asset, project_dir)
-        .ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))?;
+    let source_path = resolve_asset_or_offline(asset, project_dir)?;
     let cache_dir = peaks_cache_dir();
     load_or_compute_peaks_with_cache_dir(
         asset,
@@ -879,8 +871,7 @@ pub fn load_or_compute_peaks_in_cache_dir(
 ) -> Result<AudioPeaks, MediaError> {
     ensure_online(asset)?;
     validate_step_ms(step_ms)?;
-    let source_path = resolve_asset_file_in(asset, project_dir)
-        .ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))?;
+    let source_path = resolve_asset_or_offline(asset, project_dir)?;
     load_or_compute_peaks_with_cache_dir(
         asset,
         &source_path,
@@ -1126,8 +1117,7 @@ fn load_or_compute_peaks_level_with_cache_dir(
 ) -> Result<PeaksLevel, MediaError> {
     ensure_online(asset)?;
     validate_step_ms(step_ms)?;
-    let source_path = resolve_asset_file_in(asset, project_dir)
-        .ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))?;
+    let source_path = resolve_asset_or_offline(asset, project_dir)?;
     let fingerprint =
         fingerprint_file(&source_path).ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))?;
     let fingerprint_id = source_fingerprint_id(&fingerprint);
@@ -1230,7 +1220,7 @@ pub fn spawn_peaks_level_generation_cancellable<F>(
 where
     F: FnOnce(Result<PeaksLevel, MediaError>) + Send + 'static,
 {
-    let job: PeaksJob = Box::new(move || {
+    let job: WorkerJob = Box::new(move || {
         if cancel.load(Ordering::Acquire) {
             on_complete(Err(MediaError::Other("Cancelled".into())));
             return;
@@ -1262,55 +1252,13 @@ where
 const MAX_PEAKS_WORKERS: usize = 4;
 const PEAKS_QUEUE_CAPACITY: usize = 64;
 
-type PeaksJob = Box<dyn FnOnce() + Send + 'static>;
+static PEAKS_POOL: OnceLock<WorkerPool> = OnceLock::new();
 
-struct PeaksPool {
-    sender: crossbeam_channel::Sender<PeaksJob>,
-    workers: usize,
-}
-
-impl PeaksPool {
-    fn new(max_workers: usize) -> Self {
-        let (sender, receiver) = crossbeam_channel::bounded::<PeaksJob>(PEAKS_QUEUE_CAPACITY);
-        let mut workers = 0usize;
-        for index in 0..max_workers.max(1) {
-            let jobs = receiver.clone();
-            match std::thread::Builder::new()
-                .name(format!("kerframe-peaks-{index}"))
-                .spawn(move || {
-                    while let Ok(job) = jobs.recv() {
-                        if std::panic::catch_unwind(AssertUnwindSafe(job)).is_err() {
-                            tracing::warn!("audio worker job panicked");
-                        }
-                    }
-                }) {
-                Ok(_) => workers += 1,
-                Err(err) => {
-                    tracing::warn!(error = %err, "failed to spawn peaks worker thread");
-                }
-            }
-        }
-        Self { sender, workers }
-    }
-
-    fn submit(&self, job: PeaksJob) -> Result<(), PeaksJob> {
-        if self.workers == 0 {
-            return Err(job);
-        }
-        match self.sender.try_send(job) {
-            Ok(()) => Ok(()),
-            Err(crossbeam_channel::TrySendError::Full(job))
-            | Err(crossbeam_channel::TrySendError::Disconnected(job)) => Err(job),
-        }
-    }
-}
-
-static PEAKS_POOL: OnceLock<PeaksPool> = OnceLock::new();
-
-pub(crate) fn submit_audio_job(job: PeaksJob) -> Result<(), PeaksJob> {
+pub(crate) fn submit_audio_job(job: WorkerJob) -> Result<(), WorkerJob> {
     PEAKS_POOL
-        .get_or_init(|| PeaksPool::new(MAX_PEAKS_WORKERS))
+        .get_or_init(|| WorkerPool::spawn("peaks", MAX_PEAKS_WORKERS, PEAKS_QUEUE_CAPACITY))
         .submit(job)
+        .map_err(crossbeam_channel::TrySendError::into_inner)
 }
 
 /// Computes (or loads) peaks on a bounded global worker pool and sends the single result through
@@ -1353,7 +1301,7 @@ fn spawn_peaks_generation_with_cache(
 ) -> crossbeam_channel::Receiver<Result<AudioPeaks, MediaError>> {
     let (sender, receiver) = crossbeam_channel::bounded(1);
     let error_sender = sender.clone();
-    let job: PeaksJob = Box::new(move || {
+    let job: WorkerJob = Box::new(move || {
         let result = run_guarded_peaks_job(|| match cache_dir.as_deref() {
             Some(dir) => load_or_compute_peaks_in_cache_dir(
                 &asset,
@@ -1443,11 +1391,12 @@ fn duration_from_samples(total_frames: u64, sample_rate: u32) -> TimeUs {
 #[cfg(test)]
 mod tests {
     use super::{
-        PEAKS_HEADER_SIZE, PEAKS_MAGIC, PEAKS_VERSION, PeaksHeader, PeaksPool, advance_peak_blocks,
-        block_boundary, block_samples, dequantize_peak_sample, duration_from_samples,
-        load_peaks_cache, load_peaks_header, load_peaks_level, peaks_cache_path_in_cache_dir,
-        peaks_path_hash, quantize_peak_sample, run_guarded_peaks_job, save_peaks_cache,
-        select_peaks_level_for_viewport, write_binary_peaks_file,
+        PEAKS_HEADER_SIZE, PEAKS_MAGIC, PEAKS_VERSION, PeaksHeader, WorkerPool,
+        advance_peak_blocks, block_boundary, block_samples, dequantize_peak_sample,
+        duration_from_samples, load_peaks_cache, load_peaks_header, load_peaks_level,
+        peaks_cache_path_in_cache_dir, peaks_path_hash, quantize_peak_sample,
+        run_guarded_peaks_job, save_peaks_cache, select_peaks_level_for_viewport,
+        write_binary_peaks_file,
     };
     use crate::contract::MediaError;
     use kerframe_core::AssetId;
@@ -1804,7 +1753,7 @@ mod tests {
 
     #[test]
     fn worker_pool_bounds_concurrent_jobs() -> Result<(), Box<dyn std::error::Error>> {
-        let pool = PeaksPool::new(2);
+        let pool = WorkerPool::spawn("peaks", 2, 16);
         let (started_tx, started_rx) = crossbeam_channel::unbounded::<()>();
         let (release_tx, release_rx) = crossbeam_channel::unbounded::<()>();
         let active = Arc::new(AtomicUsize::new(0));

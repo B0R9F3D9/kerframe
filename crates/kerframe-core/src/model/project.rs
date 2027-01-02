@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::animation::Animated;
 use crate::audio_dsp::AudioMaster;
+use crate::error::CoreError;
 use crate::geometry::Vec2;
 use crate::ids::{AssetId, ClipId, CompoundId, EffectId, LinkGroupId, MarkerId, TrackId};
 use crate::time::{Rational, TimeUs};
@@ -89,7 +90,7 @@ pub(crate) fn normalize_link_groups(project: &mut Project) {
     }
 
     let mut counts = BTreeMap::<LinkGroupId, usize>::new();
-    for timeline in std::iter::once(&project.timeline).chain(project.compounds.values()) {
+    for timeline in project.timelines() {
         for track in &timeline.tracks {
             for clip in &track.clips {
                 if let Some(group) = &clip.link_group {
@@ -111,7 +112,67 @@ pub(crate) fn normalize_link_groups(project: &mut Project) {
     }
 }
 
+impl Track {
+    fn reset_audio_gains(&mut self) {
+        self.gain_db = 0.0;
+        for clip in &mut self.clips {
+            if matches!(clip.audio.volume, Animated::Static(_)) {
+                Arc::make_mut(clip).audio.volume = Animated::Static(1.0);
+            }
+        }
+    }
+}
+
 impl Project {
+    pub(crate) fn clip(&self, track: usize, index: usize) -> Option<&Arc<Clip>> {
+        self.timeline.tracks.get(track)?.clips.get(index)
+    }
+
+    pub(crate) fn timelines(&self) -> impl Iterator<Item = &Timeline> {
+        std::iter::once(&self.timeline).chain(self.compounds.values())
+    }
+
+    fn all_tracks(&self) -> impl Iterator<Item = &Arc<Track>> {
+        self.timelines().flat_map(|timeline| &timeline.tracks)
+    }
+
+    pub(crate) fn track_mut_checked(&mut self, index: usize) -> Result<&mut Track, CoreError> {
+        self.track_mut(index)
+            .ok_or_else(|| CoreError::validation("track index out of bounds"))
+    }
+
+    pub(crate) fn clip_mut_or_err(
+        &mut self,
+        track_index: usize,
+        clip_index: usize,
+        clip_id: &ClipId,
+    ) -> Result<&mut Clip, CoreError> {
+        self.track_mut(track_index)
+            .and_then(|track| track.clip_mut(clip_index))
+            .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))
+    }
+
+    pub(crate) fn asset_or_err(&self, id: &AssetId) -> Result<&Arc<Asset>, CoreError> {
+        self.assets
+            .get(id)
+            .ok_or_else(|| CoreError::UnknownAsset(id.clone()))
+    }
+
+    /// Whether the main timeline contains no clips.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.timeline
+            .tracks
+            .iter()
+            .all(|track| track.clips.is_empty())
+    }
+
+    /// End of the last clip on the main timeline, excluding work area padding.
+    #[must_use]
+    pub fn timeline_duration_us(&self) -> TimeUs {
+        self.timeline.duration_us()
+    }
+
     pub fn new(canvas: CanvasSettings) -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
@@ -169,39 +230,29 @@ impl Project {
     }
 
     pub(crate) fn clip_id_exists(&self, clip_id: &ClipId) -> bool {
-        std::iter::once(&self.timeline)
-            .chain(self.compounds.values())
-            .flat_map(|timeline| &timeline.tracks)
+        self.all_tracks()
             .flat_map(|track| &track.clips)
             .any(|clip| &clip.id == clip_id)
     }
 
     pub(crate) fn effect_id_exists(&self, effect_id: &EffectId) -> bool {
-        std::iter::once(&self.timeline)
-            .chain(self.compounds.values())
-            .flat_map(|timeline| &timeline.tracks)
+        self.all_tracks()
             .flat_map(|track| &track.clips)
             .any(|clip| clip.effects.iter().any(|effect| &effect.id == effect_id))
     }
 
     pub(crate) fn track_id_exists(&self, track_id: &TrackId) -> bool {
-        std::iter::once(&self.timeline)
-            .chain(self.compounds.values())
-            .flat_map(|timeline| &timeline.tracks)
-            .any(|track| &track.id == track_id)
+        self.all_tracks().any(|track| &track.id == track_id)
     }
 
     pub(crate) fn marker_id_exists(&self, marker_id: &MarkerId) -> bool {
-        std::iter::once(&self.timeline)
-            .chain(self.compounds.values())
+        self.timelines()
             .flat_map(|timeline| &timeline.markers)
             .any(|marker| &marker.id == marker_id)
     }
 
     pub(crate) fn link_group_exists(&self, group: &LinkGroupId) -> bool {
-        std::iter::once(&self.timeline)
-            .chain(self.compounds.values())
-            .flat_map(|timeline| &timeline.tracks)
+        self.all_tracks()
             .flat_map(|track| &track.clips)
             .any(|clip| clip.link_group.as_ref() == Some(group))
     }
@@ -237,13 +288,7 @@ pub fn projects_equivalent_ignoring_audio_mix_params(previous: &Project, next: &
     fn normalized(mut project: Project) -> Project {
         for track in &mut project.timeline.tracks {
             let track = Arc::make_mut(track);
-            track.gain_db = 0.0;
-            for clip in &mut track.clips {
-                let clip = Arc::make_mut(clip);
-                if matches!(clip.audio.volume, Animated::Static(_)) {
-                    clip.audio.volume = Animated::Static(1.0);
-                }
-            }
+            track.reset_audio_gains();
         }
         project
     }
@@ -277,13 +322,7 @@ fn audio_project_view(
             });
         }
         if ignore_mix_params {
-            view.gain_db = 0.0;
-            for clip in &mut view.clips {
-                let clip = Arc::make_mut(clip);
-                if matches!(clip.audio.volume, Animated::Static(_)) {
-                    clip.audio.volume = Animated::Static(1.0);
-                }
-            }
+            view.reset_audio_gains();
         }
         for clip in &view.clips {
             if let Some(asset_id) = clip.asset_id()

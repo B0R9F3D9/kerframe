@@ -19,6 +19,21 @@ use crate::animation::{Animatable, Animated, trim_animated_end_with, trim_animat
 use crate::error::CoreError;
 use crate::time::TimeUs;
 
+/// Normalizes `rotation_deg` modulo 360 into counter-clockwise quarter turns (`0..=3`).
+///
+/// FFmpeg display-matrix metadata stores positive rotation as counter-clockwise rotation of the
+/// coded image for upright display. Arbitrary angles snap to the nearest quarter turn.
+#[must_use]
+pub fn rotation_quarters(rotation_deg: i32) -> u32 {
+    let degrees = rotation_deg.rem_euclid(360);
+    match degrees {
+        45..=134 => 1,
+        135..=224 => 2,
+        225..=315 => 3,
+        _ => 0,
+    }
+}
+
 /// A 2D vector in normalized canvas coordinates (`+x` right, `+y` down).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, schemars::JsonSchema, Default)]
 pub struct Vec2 {
@@ -521,37 +536,28 @@ impl Mask {
         Ok(())
     }
 
+    fn clamp_size(value: Vec2) -> Vec2 {
+        let clamp_axis = |axis: f32| {
+            if axis.is_finite() && axis > 0.0 {
+                axis.min(1.0)
+            } else {
+                f32::EPSILON
+            }
+        };
+        Vec2::new(clamp_axis(value.x), clamp_axis(value.y))
+    }
+
     pub(crate) fn trim_animations_start(&mut self, delta_us: TimeUs) {
-        fn clamp_size(value: Vec2) -> Vec2 {
-            let clamp_axis = |axis: f32| {
-                if axis.is_finite() && axis > 0.0 {
-                    axis.min(1.0)
-                } else {
-                    f32::EPSILON
-                }
-            };
-            Vec2::new(clamp_axis(value.x), clamp_axis(value.y))
-        }
         self.center = trim_animated_start_with(&self.center, delta_us, |value| value);
-        self.size = trim_animated_start_with(&self.size, delta_us, clamp_size);
+        self.size = trim_animated_start_with(&self.size, delta_us, Self::clamp_size);
         self.rotation_deg = trim_animated_start_with(&self.rotation_deg, delta_us, |value| value);
         self.feather =
             trim_animated_start_with(&self.feather, delta_us, |value| value.clamp(0.0, 1.0));
     }
 
     pub(crate) fn trim_animations_end(&mut self, new_duration_us: TimeUs) {
-        fn clamp_size(value: Vec2) -> Vec2 {
-            let clamp_axis = |axis: f32| {
-                if axis.is_finite() && axis > 0.0 {
-                    axis.min(1.0)
-                } else {
-                    f32::EPSILON
-                }
-            };
-            Vec2::new(clamp_axis(value.x), clamp_axis(value.y))
-        }
         self.center = trim_animated_end_with(&self.center, new_duration_us, |value| value);
-        self.size = trim_animated_end_with(&self.size, new_duration_us, clamp_size);
+        self.size = trim_animated_end_with(&self.size, new_duration_us, Self::clamp_size);
         self.rotation_deg =
             trim_animated_end_with(&self.rotation_deg, new_duration_us, |value| value);
         self.feather = trim_animated_end_with(&self.feather, new_duration_us, |value| {

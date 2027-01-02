@@ -1,5 +1,6 @@
 //! Timeline canvas widget wrapper and lightweight timecode canvas program.
 
+use crate::panes::apply_canvas_action;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
@@ -92,14 +93,7 @@ impl<'a, Message: TimelineMessage> TimelineWidget<'a, Message> {
             bounds,
             cursor,
         ) {
-            let (message, redraw_request, event_status) = action.into_inner();
-            shell.request_redraw_at(redraw_request);
-            if let Some(message) = message {
-                shell.publish(message);
-            }
-            if event_status == iced::event::Status::Captured {
-                shell.capture_event();
-            }
+            apply_canvas_action(shell, action);
         }
     }
 

@@ -15,6 +15,8 @@ mod widget;
 pub use crate::protocol::timeline::TimelineMessage;
 pub use crate::protocol::types::TimelineTool;
 
+use crate::panes::ModifierState;
+use kerframe_core::Track;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -143,6 +145,10 @@ pub struct TimelineProgram<'a> {
 }
 
 impl<'a> TimelineProgram<'a> {
+    fn is_track_locked(&self, track: &Track) -> bool {
+        track.locked || self.locked_tracks.contains(&track.id)
+    }
+
     #[must_use]
     pub(crate) fn with_agent_highlight(mut self, clips: &'a BTreeSet<ClipId>) -> Self {
         self.agent_clips = Some(clips);
@@ -331,9 +337,7 @@ impl<'a> TimelineProgram<'a> {
 pub struct TimelineState {
     scroll_offset: Vector,
     handle: Option<handles::Drag>,
-    alt: bool,
-    ctrl: bool,
-    shift: bool,
+    modifiers: ModifierState,
     marquee: Option<marquee::MarqueeDrag>,
     last_playhead_us: Option<TimeUs>,
     last_bounds: Option<(u32, u32)>,

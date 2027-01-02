@@ -36,7 +36,7 @@ impl TimelineProgram<'_> {
     ) -> Option<Cmd> {
         let threshold = ((v.span_us() as f64) * 6. / f64::from(v.width.max(1.0))) as i64;
         let playhead = (self.playhead)();
-        let raw = v.x_to_time(p.x).max(0);
+        let raw = v.x_to_clamped_time(p.x);
         let target = if v.track_heights.snap_enabled() {
             snap_marker_time(project, id, Some(playhead), raw, threshold)
         } else {

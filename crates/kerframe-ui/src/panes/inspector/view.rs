@@ -26,13 +26,10 @@ pub(crate) fn inspector_selection_header(host: &impl InspectorHost) -> Element<'
         ClipContent::Media { asset_id } => project
             .find_asset(asset_id)
             .map(|asset| {
-                std::path::Path::new(&asset.relative_path)
-                    .file_name()
-                    .or_else(|| std::path::Path::new(&asset.fallback_absolute_path).file_name())
-                    .map_or_else(
-                        || asset_id.to_string(),
-                        |name| name.to_string_lossy().into_owned(),
-                    )
+                asset.display_file_name().map_or_else(
+                    || asset_id.to_string(),
+                    |name| name.to_string_lossy().into_owned(),
+                )
             })
             .unwrap_or_else(|| asset_id.to_string()),
         ClipContent::Text(data) => {

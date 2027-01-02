@@ -1,8 +1,10 @@
 use super::item_draw;
+use crate::panes::apply_canvas_action;
 use crate::panes::browser::BrowserCardsService as CardsService;
 use crate::panes::browser::Event;
 use crate::panes::browser::Source;
 use crate::panes::browser::cards;
+use crate::panes::browser::item_draw::draw_frame_at;
 use crate::panes::timeline::media::TimelineMediaService;
 use crate::protocol::Message;
 #[cfg(test)]
@@ -267,9 +269,7 @@ impl Widget<Message, Theme, iced::Renderer> for SourceTimecode<'_> {
             ..Default::default()
         });
         renderer.with_layer(bounds, |renderer| {
-            renderer.with_translation(iced::Vector::new(bounds.x, bounds.y), |renderer| {
-                GeometryRenderer::draw_geometry(renderer, frame.into_geometry());
-            });
+            draw_frame_at(renderer, bounds, frame);
         });
     }
 }
@@ -658,14 +658,7 @@ impl Widget<Message, Theme, iced::Renderer> for SourceScrubber<'_> {
         state.sync_source(source);
         if let Some(action) = canvas::Program::update(self, &mut state.drag, event, bounds, cursor)
         {
-            let (message, redraw, status) = action.into_inner();
-            shell.request_redraw_at(redraw);
-            if let Some(message) = message {
-                shell.publish(message);
-            }
-            if status == iced::event::Status::Captured {
-                shell.capture_event();
-            }
+            apply_canvas_action(shell, action);
         }
         match event {
             iced::Event::Mouse(mouse::Event::CursorMoved { position })
@@ -884,9 +877,7 @@ impl Overlay<Message, Theme, iced::Renderer> for ScrubPreview<'_> {
             );
         }
         renderer.with_layer(bounds, |renderer| {
-            renderer.with_translation(iced::Vector::new(bounds.x, bounds.y), |renderer| {
-                GeometryRenderer::draw_geometry(renderer, frame.into_geometry())
-            });
+            draw_frame_at(renderer, bounds, frame);
             if let Some(picture) = &self.picture {
                 picture.draw(renderer, content, self.opacity);
             }

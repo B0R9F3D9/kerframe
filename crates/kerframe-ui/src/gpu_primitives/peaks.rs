@@ -305,10 +305,7 @@ pub fn encode_peak_bars_with_style(
     style: WaveformStyle,
 ) -> Vec<PeakInstance> {
     if peaks.is_empty()
-        || matches!(clip.time_remap, TimeRemap::FreezeFrame { .. })
-        || step_us <= 0
-        || clip.duration <= 0
-        || viewport_end_us <= viewport_start_us
+        || !peaks_visible(clip, step_us, viewport_start_us, viewport_end_us)
         || viewport_x.width <= 0.0
         || viewport_x.height <= 0.0
     {
@@ -445,10 +442,7 @@ pub fn encode_peak_bars_i16_with_style(
     style: WaveformStyle,
 ) -> Vec<PeakInstance> {
     if blocks.is_empty()
-        || matches!(clip.time_remap, TimeRemap::FreezeFrame { .. })
-        || block_span_us <= 0
-        || clip.duration <= 0
-        || viewport_end_us <= viewport_start_us
+        || !peaks_visible(clip, block_span_us, viewport_start_us, viewport_end_us)
         || !canvas_width.is_finite()
         || !canvas_height.is_finite()
         || canvas_width <= 0.0
@@ -544,4 +538,11 @@ pub fn encode_peak_bars_i16_with_style(
         ));
     }
     bars
+}
+
+fn peaks_visible(clip: &Clip, step: i64, start: i64, end: i64) -> bool {
+    !matches!(clip.time_remap, TimeRemap::FreezeFrame { .. })
+        && step > 0
+        && clip.duration > 0
+        && end > start
 }

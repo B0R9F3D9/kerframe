@@ -1,3 +1,9 @@
+use super::StartMode;
+use super::StreamDiagnostics;
+use crate::ClockSeqlock;
+use crate::ClockState;
+use crate::DeviceTiming;
+use crate::device_audio_ring;
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -335,12 +341,9 @@ fn playback_command_disconnect_and_coalesced_final_pause_without_audio_device()
 #[test]
 fn only_a_running_timeline_advances_during_device_startup() {
     let ready_after = Duration::from_millis(250);
-    assert_eq!(super::StartMode::advance(0, ready_after), 250_000);
-    assert_eq!(super::StartMode::advance(123_000, ready_after), 373_000);
-    assert_eq!(
-        super::StartMode::advance(TimeUs::MAX, ready_after),
-        TimeUs::MAX
-    );
+    assert_eq!(StartMode::advance(0, ready_after), 250_000);
+    assert_eq!(StartMode::advance(123_000, ready_after), 373_000);
+    assert_eq!(StartMode::advance(TimeUs::MAX, ready_after), TimeUs::MAX);
 }
 
 #[test]
@@ -494,9 +497,9 @@ fn source_error_publishes_tagged_fault_closes_events_and_marks_worker_exited()
 #[test]
 fn stream_reports_drain_partial_callbacks_across_reopens() -> Result<(), Box<dyn std::error::Error>>
 {
-    let mut diagnostics = super::StreamDiagnostics::default();
-    let clock = crate::ClockSeqlock::new(crate::ClockState::STOPPED);
-    let timing = crate::DeviceTiming {
+    let mut diagnostics = StreamDiagnostics::default();
+    let clock = ClockSeqlock::new(ClockState::STOPPED);
+    let timing = DeviceTiming {
         device_rate: 48000,
         callback_monotonic_ns: 0,
         output_latency_samples: 0,
@@ -505,7 +508,7 @@ fn stream_reports_drain_partial_callbacks_across_reopens() -> Result<(), Box<dyn
         .into_iter()
         .enumerate()
     {
-        let (mut writer, mut reader) = crate::device_audio_ring(8)?;
+        let (mut writer, mut reader) = device_audio_ring(8)?;
         let mut out = [0.0; 8];
         reader.render(&mut out, 2, timing, &clock, |v| v);
         assert_eq!(writer.take_underruns(), 0);

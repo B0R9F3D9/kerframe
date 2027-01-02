@@ -9,6 +9,7 @@ use super::{
     handle_color_picker_message, handle_inspector_command, inspector_effect_kind, parse_field_text,
     reset_effect_commands, set_ducking, text_content_command, text_content_key,
 };
+use crate::boot::platform::reveal;
 
 pub(crate) fn handle_inspector_begin_text(
     host: &mut impl InspectorHost,
@@ -54,7 +55,7 @@ pub(crate) fn handle_inspector_submit_text(
 }
 
 pub(crate) fn handle_inspector_cancel_text(host: &mut impl InspectorHost, field: &InspectorField) {
-    host.insp_inspector_mut().cancel_edit(&field.key());
+    host.insp_inspector_mut().clear_edit(&field.key());
 }
 
 pub(crate) fn handle_inspector_commit(
@@ -66,7 +67,7 @@ pub(crate) fn handle_inspector_commit(
     let Some(command) = field.command(host.insp_snapshot().project(), value) else {
         clear_inspector_live_preview(host, field);
         host.insp_preview_controller().cancel_interactions(true);
-        host.insp_inspector_mut().finish_edit(&field.key());
+        host.insp_inspector_mut().clear_edit(&field.key());
         return;
     };
     let transaction = Transaction::new(field.label(), EditSource::Human, vec![command]);
@@ -77,9 +78,9 @@ pub(crate) fn handle_inspector_commit(
     };
     clear_inspector_live_preview(host, field);
     if result.is_ok() {
-        host.insp_inspector_mut().finish_edit(&field.key());
+        host.insp_inspector_mut().clear_edit(&field.key());
     } else {
-        host.insp_inspector_mut().finish_edit(&field.key());
+        host.insp_inspector_mut().clear_edit(&field.key());
         host.insp_preview_controller().cancel_interactions(true);
     }
 }
@@ -547,7 +548,7 @@ pub(crate) fn handle_inspector_message(
         }
         Message::InspectorReveal(path) => Task::perform(
             async move {
-                tokio::task::spawn_blocking(move || crate::boot::platform::reveal(&path))
+                tokio::task::spawn_blocking(move || reveal(&path))
                     .await
                     .map_err(|error| error.to_string())?
                     .map_err(|error| error.to_string())

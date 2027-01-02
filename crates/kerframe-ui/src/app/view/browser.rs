@@ -6,6 +6,7 @@ use crate::panes::browser::DropTarget;
 use crate::panes::browser::Event;
 use crate::panes::browser::Source;
 use crate::panes::browser::list;
+use crate::panes::browser::list::CardListModel;
 use crate::panes::browser::list::CardListWidget;
 use crate::panes::browser::list::ExplorerListModel;
 use crate::panes::browser::list::GUTTER_WIDTH;
@@ -411,6 +412,16 @@ impl App {
             })
             .into()
     }
+    fn card_list_widget<'a, M: CardListModel + 'a>(&self, model: M) -> CardListWidget<'a, M> {
+        CardListWidget::new(
+            model,
+            self.browser.cards_handle(),
+            Arc::clone(&self.snapshot),
+            self.project_dir.clone(),
+            self.browser.drag_handle(),
+        )
+    }
+
     pub(crate) fn explorer(&self, width: f32) -> Element<'_, Message> {
         let b = &self.browser;
         let dir = b.dir_ref();
@@ -425,8 +436,7 @@ impl App {
         let indices = b.explorer_indices();
         let scroll_epoch = b.columns_epoch();
         let filter_revision = b.filter_revision();
-        let cards = b.cards_handle();
-        let drag = b.drag_handle();
+
         let options_open = b.options_open();
         let sort_index = b.sort_index();
         let s = self.tokens.ui_scale;
@@ -461,7 +471,7 @@ impl App {
                 1
             };
             let model = ExplorerListModel {
-                cards: Arc::clone(&cards),
+                cards: b.cards_handle(),
                 snapshot: Arc::clone(&snapshot),
                 indices: Arc::clone(&indices),
                 selected_index: selected
@@ -475,14 +485,7 @@ impl App {
                 columns,
                 row_height: 30. * s,
             };
-            let widget = CardListWidget::new(
-                model,
-                cards,
-                Arc::clone(&self.snapshot),
-                self.project_dir.clone(),
-                drag,
-            );
-            body = body.push(widget);
+            body = body.push(self.card_list_widget(model));
         }
         let panel = container(body.height(Fill).width(Fill).spacing(ROW_GAP * s))
             .padding([PANEL_INSET_Y * s, PANEL_INSET_X * s])
@@ -758,9 +761,8 @@ impl App {
         if asset.kind.is_visual() {
             return None;
         }
-        let name = Path::new(&asset.relative_path)
-            .file_name()
-            .or_else(|| Path::new(&asset.fallback_absolute_path).file_name())
+        let name = asset
+            .display_file_name()
             .unwrap_or_default()
             .to_string_lossy();
         let info = asset
@@ -900,14 +902,7 @@ impl App {
                 selected_bin: self.browser.selected_bin_value(),
                 renaming_bin: self.bin_rename.as_ref().map(|(id, _)| id),
             };
-            let widget = CardListWidget::new(
-                model,
-                self.browser.cards_handle(),
-                Arc::clone(&self.snapshot),
-                self.project_dir.clone(),
-                self.browser.drag_handle(),
-            );
-            body = body.push(widget);
+            body = body.push(self.card_list_widget(model));
         }
         let content: Element<'a, Message> = container(body)
             .width(Fill)

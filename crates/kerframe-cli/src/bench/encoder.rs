@@ -1,3 +1,4 @@
+use crate::codec_identity;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -17,7 +18,7 @@ pub(super) fn detect_encoder_candidates(
 ) -> Vec<EncoderInfo> {
     if !fresh
         && kerframe_media::preload_codec_cache(
-            &crate::codec_identity(gpu),
+            &codec_identity(gpu),
             &kerframe_session::diagnostics::codec_cache_path(),
         )
     {
@@ -42,7 +43,7 @@ pub(super) fn detect_encoder_candidates(
     }
     if let Ok(task) = kerframe_media::spawn_codec_probe_with_refresh(
         executable.clone(),
-        crate::codec_identity(gpu),
+        codec_identity(gpu),
         kerframe_session::diagnostics::codec_cache_path(),
         fresh,
     ) && let Ok(report) = task.recv()

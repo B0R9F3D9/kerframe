@@ -147,10 +147,7 @@ impl TimelineMediaState {
             return;
         }
         if !show_thumbnails
-            || !matches!(
-                asset.kind,
-                kerframe_core::AssetKind::Video | kerframe_core::AssetKind::Image
-            )
+            || !asset.kind.supports_filmstrip()
             || plan.planned_thumb_slots >= MAX_FILMSTRIP_SLOTS_TOTAL
         {
             return;

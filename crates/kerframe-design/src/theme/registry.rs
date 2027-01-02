@@ -143,13 +143,14 @@ pub fn config_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::{DEFAULT_THEME_ID, ThemeRegistry, load_theme_file};
+    use crate::test_support::tempdir;
     use crate::theme::HexColor;
     use crate::theme::ThemeOverrides;
 
     #[test]
     fn builtin_registry_loads_all_themes_and_skips_bad_user_files()
     -> Result<(), Box<dyn std::error::Error>> {
-        let dir = crate::test_support::tempdir()?;
+        let dir = tempdir()?;
         std::fs::write(dir.path().join("broken.json"), "{")?;
         let mut valid: serde_json::Value =
             serde_json::from_str(include_str!("../../../../assets/themes/shadcn-oled.json"))?;
@@ -204,7 +205,7 @@ mod tests {
 
     #[test]
     fn minimal_user_theme_loads_with_optional_defaults_and_schema() {
-        let dir = crate::test_support::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         let minimal = r##"{
             "schema_version": 1,
             "id": "minimal-user",

@@ -1,6 +1,7 @@
 //! UI adapter for OS drag-and-drop import: probes in the background, applies the session plan
 //! as one atomic transaction and updates modal/banner state.
 
+use crate::format::fps;
 #[cfg(test)]
 mod tests;
 
@@ -195,10 +196,5 @@ impl App {
 /// Formats a canvas settings summary for the Match First Clip banner.
 #[must_use]
 pub(crate) fn canvas_summary(canvas: &CanvasSettings) -> String {
-    format!(
-        "{}×{} {} fps",
-        canvas.width,
-        canvas.height,
-        crate::format::fps(canvas.fps)
-    )
+    format!("{}×{} {} fps", canvas.width, canvas.height, fps(canvas.fps))
 }

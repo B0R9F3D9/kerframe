@@ -284,6 +284,8 @@ pub fn available_disk_space(_path: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
+    use super::available_bytes;
+    #[cfg(unix)]
     use super::available_disk_space;
     use super::{
         CacheUsageSnapshot, cache_usage_snapshot, purge_caches, purge_caches_with_proxy_dir,
@@ -294,8 +296,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn disk_space_widens_before_multiplication() {
-        assert_eq!(super::available_bytes(1_048_576_u32, 4096_u64), 1_u64 << 32);
-        assert_eq!(super::available_bytes(u64::MAX, 4096_u32), u64::MAX);
+        assert_eq!(available_bytes(1_048_576_u32, 4096_u64), 1_u64 << 32);
+        assert_eq!(available_bytes(u64::MAX, 4096_u32), u64::MAX);
     }
 
     #[test]

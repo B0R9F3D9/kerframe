@@ -1,3 +1,4 @@
+use crate::load_recovered_project;
 use std::fs;
 
 use super::*;
@@ -71,7 +72,7 @@ fn history_after_save_survives_crash_and_stale_journal() -> Result<(), Box<dyn s
     let recover = || -> Result<Project, Box<dyn std::error::Error>> {
         let candidates = scan_recovery_candidates(&root, None);
         let candidate = candidates.first().ok_or("missing candidate")?;
-        Ok(crate::load_recovered_project(candidate)?.project)
+        Ok(load_recovered_project(candidate)?.project)
     };
     assert_eq!(&recover()?, undone.project());
     // Simulate process death between checkpoint rename and journal truncation.
@@ -122,7 +123,7 @@ fn full_queue_keeps_save_and_project_switch_in_order() -> Result<(), Box<dyn std
     assert!(events.pop().is_none());
     let candidates = scan_recovery_candidates(&root, None);
     assert_eq!(candidates.len(), 1);
-    let recovered = crate::load_recovered_project(&candidates[0])?;
+    let recovered = load_recovered_project(&candidates[0])?;
     assert_eq!(
         recovered.original_project_path,
         Some(normalize_project_path(&path))
@@ -311,7 +312,7 @@ fn split_replays_retired_id_collision_across_checkpoint_without_compacting()
         .pop()
         .ok_or("missing candidate")?;
     assert_eq!(candidate.effective_revision, 3);
-    let restored = crate::load_recovered_project(&candidate)?;
+    let restored = load_recovered_project(&candidate)?;
     assert_eq!(&restored.project, engine.project());
     assert!(restored.warnings.is_empty());
     Ok(())

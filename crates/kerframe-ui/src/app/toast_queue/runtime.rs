@@ -1,7 +1,9 @@
+use crate::app::editor_layout_metrics;
 use crate::app::{
     App, Message,
     toast_queue::{Toast, ToastAction, ToastKind},
 };
+use crate::boot::platform::reveal;
 use iced::{
     Element, Fill, Padding, Task,
     alignment::{Horizontal, Vertical},
@@ -24,7 +26,7 @@ impl App {
                 self.dismiss_toast(id);
                 Task::perform(
                     async move {
-                        tokio::task::spawn_blocking(move || crate::boot::platform::reveal(&path))
+                        tokio::task::spawn_blocking(move || reveal(&path))
                             .await
                             .map_err(|e| e.to_string())?
                             .map_err(|e| e.to_string())
@@ -91,8 +93,7 @@ impl App {
             _ => Vertical::Bottom,
         };
         let meter = if pos == BottomRight && !self.layout.timeline_collapsed {
-            crate::app::editor_layout_metrics(self.viewport_size, s, self.tokens.metrics.panel_gap)
-                .meter_width
+            editor_layout_metrics(self.viewport_size, s, self.tokens.metrics.panel_gap).meter_width
         } else {
             0.
         };

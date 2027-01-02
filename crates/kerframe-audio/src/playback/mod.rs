@@ -1082,7 +1082,7 @@ impl<'a, S: PlaybackSource> Worker<'a, S> {
             self.retired,
             self.session_id,
         );
-        let was_active = self.speed != ShuttleRate::PAUSED && self.renderer.is_some();
+        let was_active = self.is_actively_playing();
         self.fade_or_close_on_pause(position, was_active);
         self.renderer = None;
         self.meter = None;
@@ -1104,11 +1104,72 @@ impl<'a, S: PlaybackSource> Worker<'a, S> {
         self.shared.publish_paused(position, self.command_id);
     }
 
+    fn is_actively_playing(&self) -> bool {
+        self.speed != ShuttleRate::PAUSED && self.renderer.is_some()
+    }
+
+    fn enqueue_pending(&mut self, start: StartMode) {
+        self.pending = Some(start);
+        if self.outlet.is_none() {
+            self.shared.publish_paused(self.retired, self.command_id);
+        }
+        self.retry_due = Instant::now();
+    }
+
+    fn reset_playback_pipeline(&mut self, position: TimeUs) {
+        self.renderer = None;
+        self.meter = None;
+        reset_meters(&self.shared.meters, &mut self.meter_state);
+        self.draining = None;
+        self.pending = None;
+        self.pending_arm = None;
+        self.deferred_start_armed = None;
+        self.pause_drop_due = None;
+        self.awaiting = None;
+        self.active_generation = AnchorToken {
+            writer_id: 0,
+            generation: 0,
+        };
+        self.rendered_frames = 0;
+        self.speed = ShuttleRate::PAUSED;
+        self.retired = position.max(0);
+        self.retry = FIRST_RETRY;
+        self.awaiting_notice = false;
+    }
+
+    fn fail_and_close(&mut self, error: impl std::fmt::Display) {
+        self.sink.send(
+            self.session_id,
+            self.command_id,
+            PlaybackEvent::Fault(error.to_string()),
+        );
+        close_outlet(
+            &mut self.diagnostics,
+            &mut self.outlet,
+            &mut self.end_of_stream_pending,
+            "fault",
+        );
+        self.renderer = None;
+        self.draining = None;
+    }
+
+    fn install_renderer(&mut self, renderer: DeviceRenderer, rate: u32) {
+        self.renderer = Some(renderer);
+        self.meter = match LoudnessMeter::new(rate) {
+            Ok(new_meter) => Some(new_meter),
+            Err(error) => {
+                tracing::warn!(%error, "playback loudness meter disabled");
+                None
+            }
+        };
+        reset_meters(&self.shared.meters, &mut self.meter_state);
+    }
+
     fn locate_command(&mut self, timeline_us: TimeUs, rate: ShuttleRate, start: StartMode) {
         self.test_tone = None;
         disable_test_tone(&mut self.outlet);
         let position = timeline_us.max(0);
-        let was_active = self.speed != ShuttleRate::PAUSED && self.renderer.is_some();
+        let was_active = self.is_actively_playing();
         self.retired = position;
         self.speed = rate;
         self.renderer = None;
@@ -1132,11 +1193,7 @@ impl<'a, S: PlaybackSource> Worker<'a, S> {
             self.shared.publish_paused(self.retired, self.command_id);
         } else {
             self.pause_drop_due = None;
-            self.pending = Some(start);
-            if self.outlet.is_none() {
-                self.shared.publish_paused(self.retired, self.command_id);
-            }
-            self.retry_due = Instant::now();
+            self.enqueue_pending(start);
         }
     }
 
@@ -1180,11 +1237,7 @@ impl<'a, S: PlaybackSource> Worker<'a, S> {
             self.shared.publish_paused(self.retired, self.command_id);
         } else {
             self.pending_arm = Some(token);
-            self.pending = Some(start);
-            if self.outlet.is_none() {
-                self.shared.publish_paused(self.retired, self.command_id);
-            }
-            self.retry_due = Instant::now();
+            self.enqueue_pending(start);
         }
     }
 
@@ -1213,24 +1266,7 @@ impl<'a, S: PlaybackSource> Worker<'a, S> {
             &mut self.end_of_stream_pending,
             "reconfigure",
         );
-        self.renderer = None;
-        self.meter = None;
-        reset_meters(&self.shared.meters, &mut self.meter_state);
-        self.draining = None;
-        self.pending = None;
-        self.pending_arm = None;
-        self.deferred_start_armed = None;
-        self.pause_drop_due = None;
-        self.awaiting = None;
-        self.active_generation = AnchorToken {
-            writer_id: 0,
-            generation: 0,
-        };
-        self.rendered_frames = 0;
-        self.speed = ShuttleRate::PAUSED;
-        self.retired = position.max(0);
-        self.retry = FIRST_RETRY;
-        self.awaiting_notice = false;
+        self.reset_playback_pipeline(position);
         self.output_config = new_config;
         self.host = resolve_host(&self.output_config.host);
         self.retry_due = Instant::now();
@@ -1268,24 +1304,7 @@ impl<'a, S: PlaybackSource> Worker<'a, S> {
             self.open_requested = true;
             self.retry_due = Instant::now();
         }
-        self.renderer = None;
-        self.meter = None;
-        reset_meters(&self.shared.meters, &mut self.meter_state);
-        self.draining = None;
-        self.pending = None;
-        self.pending_arm = None;
-        self.deferred_start_armed = None;
-        self.pause_drop_due = None;
-        self.awaiting = None;
-        self.active_generation = AnchorToken {
-            writer_id: 0,
-            generation: 0,
-        };
-        self.rendered_frames = 0;
-        self.speed = ShuttleRate::PAUSED;
-        self.retired = position.max(0);
-        self.retry = FIRST_RETRY;
-        self.awaiting_notice = false;
+        self.reset_playback_pipeline(position);
         self.test_tone = Some(TestTone::new(frequency_hz, level_dbfs));
         self.shared.publish_paused(self.retired, self.command_id);
     }
@@ -1302,19 +1321,7 @@ impl<'a, S: PlaybackSource> Worker<'a, S> {
         position: TimeUs,
     ) -> bool {
         self.applied_snapshot = Some(snapshot);
-        self.sink.send(
-            self.session_id,
-            self.command_id,
-            PlaybackEvent::Fault(error.to_string()),
-        );
-        close_outlet(
-            &mut self.diagnostics,
-            &mut self.outlet,
-            &mut self.end_of_stream_pending,
-            "fault",
-        );
-        self.renderer = None;
-        self.draining = None;
+        self.fail_and_close(error);
         self.pending = None;
         self.awaiting = None;
         self.speed = ShuttleRate::PAUSED;
@@ -1332,7 +1339,7 @@ impl<'a, S: PlaybackSource> Worker<'a, S> {
         }) else {
             return true;
         };
-        let playing = self.speed != ShuttleRate::PAUSED && self.renderer.is_some();
+        let playing = self.is_actively_playing();
         let kind = self.source.project_update_kind(&snapshot);
         match kind {
             ProjectUpdate::VisualOnly => {
@@ -1410,15 +1417,7 @@ impl<'a, S: PlaybackSource> Worker<'a, S> {
             Ok(renderer) => renderer,
             Err(error) => return self.fault_with_snapshot(snapshot, &error, position),
         };
-        self.renderer = Some(renderer);
-        self.meter = match LoudnessMeter::new(rate) {
-            Ok(new_meter) => Some(new_meter),
-            Err(error) => {
-                tracing::warn!(%error, "playback loudness meter disabled");
-                None
-            }
-        };
-        reset_meters(&self.shared.meters, &mut self.meter_state);
+        self.install_renderer(renderer, rate);
         self.meter_due = Instant::now();
         self.anchor_us = position;
         self.retired = position;
@@ -1557,19 +1556,7 @@ impl<'a, S: PlaybackSource> Worker<'a, S> {
                 true
             }
             Err(error @ (PlaybackError::SampleFormat(_) | PlaybackError::Config(_))) => {
-                self.sink.send(
-                    self.session_id,
-                    self.command_id,
-                    PlaybackEvent::Fault(error.to_string()),
-                );
-                close_outlet(
-                    &mut self.diagnostics,
-                    &mut self.outlet,
-                    &mut self.end_of_stream_pending,
-                    "fault",
-                );
-                self.renderer = None;
-                self.draining = None;
+                self.fail_and_close(error);
                 self.pending = None;
                 self.pending_arm = None;
                 self.deferred_start_armed = None;
@@ -1658,15 +1645,8 @@ impl<'a, S: PlaybackSource> Worker<'a, S> {
                             generation: output.writer.generation(),
                         };
                         CLOCK.grant_publisher(token.writer_id, token.generation);
-                        self.renderer = Some(new_renderer);
-                        self.meter = match LoudnessMeter::new(output.rate) {
-                            Ok(new_meter) => Some(new_meter),
-                            Err(error) => {
-                                tracing::warn!(%error, "playback loudness meter disabled");
-                                None
-                            }
-                        };
-                        reset_meters(&self.shared.meters, &mut self.meter_state);
+                        let rate = output.rate;
+                        self.install_renderer(new_renderer, rate);
                         self.meter_due = now;
                         self.anchor_us = position;
                         self.retired = position;
@@ -1678,6 +1658,7 @@ impl<'a, S: PlaybackSource> Worker<'a, S> {
                         anchor_set = true;
                         if let Some(requested) = self.deferred_start_armed.take()
                             && arm_token == Some(requested)
+                            && let Some(output) = self.outlet.as_mut()
                         {
                             let _ = output.writer.try_start_armed(requested);
                         }
@@ -1687,19 +1668,7 @@ impl<'a, S: PlaybackSource> Worker<'a, S> {
             }
         }
         if let Some(error) = renderer_error {
-            self.sink.send(
-                self.session_id,
-                self.command_id,
-                PlaybackEvent::Fault(error.to_string()),
-            );
-            close_outlet(
-                &mut self.diagnostics,
-                &mut self.outlet,
-                &mut self.end_of_stream_pending,
-                "fault",
-            );
-            self.renderer = None;
-            self.draining = None;
+            self.fail_and_close(error);
             self.pending = None;
             self.pending_arm = None;
             self.deferred_start_armed = None;
@@ -1822,19 +1791,7 @@ impl<'a, S: PlaybackSource> Worker<'a, S> {
                 self.retired,
                 self.session_id,
             );
-            self.sink.send(
-                self.session_id,
-                self.command_id,
-                PlaybackEvent::Fault(error.to_string()),
-            );
-            close_outlet(
-                &mut self.diagnostics,
-                &mut self.outlet,
-                &mut self.end_of_stream_pending,
-                "fault",
-            );
-            self.renderer = None;
-            self.draining = None;
+            self.fail_and_close(error);
             self.pending = None;
             self.awaiting = None;
             self.active_generation = AnchorToken {

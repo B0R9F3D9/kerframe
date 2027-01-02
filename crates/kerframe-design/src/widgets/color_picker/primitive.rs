@@ -1,5 +1,6 @@
 //! One shared GPU pipeline for SV squares, hue/alpha capsules and color swatches.
 
+use crate::theme::HexColor;
 use std::collections::BTreeMap;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,7 +42,7 @@ impl PickerTheme {
     #[must_use]
     pub fn from_tokens(tokens: &ThemeTokens) -> Self {
         // The shader consumes raw sRGB channels and converts once for sRGB targets.
-        let color = |value: crate::theme::HexColor| {
+        let color = |value: HexColor| {
             let value = value.to_iced();
             [value.r, value.g, value.b, value.a]
         };
@@ -314,6 +315,7 @@ impl Primitive for PickerPrimitive {
 
 #[cfg(test)]
 mod tests {
+    use crate::theme::fallback_shadcn_zinc;
     use std::mem::align_of;
 
     use super::*;
@@ -338,7 +340,7 @@ mod tests {
 
     #[test]
     fn constructors_encode_mode_split_and_color() {
-        let theme = PickerTheme::from_tokens(&crate::theme::fallback_shadcn_zinc());
+        let theme = PickerTheme::from_tokens(&fallback_shadcn_zinc());
         let sv = PickerData::sv(200.0, 132.0, [40.0, 0.5, 0.75, 1.0], &theme);
         assert_eq!(sv.geom, [200.0, 132.0, theme.radius_sm, 0.0]);
         assert_eq!(sv.hsva, [40.0, 0.5, 0.75, 1.0]);

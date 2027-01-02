@@ -1,4 +1,6 @@
 use super::support::*;
+use crate::test_support::deadline as test_deadline;
+use crate::test_support::pause;
 
 #[test]
 fn master_clock_schedules_ahead_keeps_30fps_dedup_and_pauses_latest_wins()
@@ -30,7 +32,7 @@ fn master_clock_schedules_ahead_keeps_30fps_dedup_and_pauses_latest_wins()
         .ok_or("initial playback frame")?;
     assert_eq!(first.pts_us, 0);
     let initial_count = renderer.rendered_count();
-    crate::test_support::pause(Duration::from_millis(35));
+    pause(Duration::from_millis(35));
     assert_eq!(
         renderer.rendered_count(),
         initial_count,
@@ -38,7 +40,7 @@ fn master_clock_schedules_ahead_keeps_30fps_dedup_and_pauses_latest_wins()
     );
 
     clock.set(40_000, true);
-    let deadline = crate::test_support::deadline(Duration::from_secs(2));
+    let deadline = test_deadline(Duration::from_secs(2));
     loop {
         if let Some(frame) = renderer.frame_for_current(40_000)
             && frame.pts_us == 33_333
@@ -48,7 +50,7 @@ fn master_clock_schedules_ahead_keeps_30fps_dedup_and_pauses_latest_wins()
         if deadline.expired() {
             return Err("worker did not render the next 30 FPS frame ahead of time".into());
         }
-        crate::test_support::pause(Duration::from_millis(5));
+        pause(Duration::from_millis(5));
     }
     {
         let log = seen.lock().map_err(|_| "seen lock poisoned")?;
@@ -60,7 +62,7 @@ fn master_clock_schedules_ahead_keeps_30fps_dedup_and_pauses_latest_wins()
         assert!(!log.contains(&66_667), "unexpected render beyond one vsync");
     }
     clock.set(70_000, true);
-    let deadline = crate::test_support::deadline(Duration::from_secs(2));
+    let deadline = test_deadline(Duration::from_secs(2));
     loop {
         if let Some(frame) = renderer.frame_for_current(70_000)
             && frame.pts_us == 66_667
@@ -71,10 +73,10 @@ fn master_clock_schedules_ahead_keeps_30fps_dedup_and_pauses_latest_wins()
             let log = seen.lock().map(|log| log.clone()).unwrap_or_default();
             return Err(format!("worker did not render 66.6ms ahead of 70ms: seen={log:?}").into());
         }
-        crate::test_support::pause(Duration::from_millis(5));
+        pause(Duration::from_millis(5));
     }
     let before_paused = renderer.rendered_count();
-    crate::test_support::pause(Duration::from_millis(25));
+    pause(Duration::from_millis(25));
     assert!(renderer.rendered_count() >= before_paused);
     assert!(renderer.frame_for_current(40_000).is_some());
 
@@ -89,7 +91,7 @@ fn master_clock_schedules_ahead_keeps_30fps_dedup_and_pauses_latest_wins()
     for _ in 0..4 {
         renderer.request(paused.clone());
     }
-    crate::test_support::pause(Duration::from_millis(25));
+    pause(Duration::from_millis(25));
     assert_eq!(renderer.rendered_count(), paused_count);
     assert_eq!(
         renderer
@@ -131,19 +133,19 @@ fn paused_worker_sleeps_without_vsync_polling_but_honors_wake()
             .is_some()
     );
     let calls = clock.calls.load(Ordering::Acquire);
-    crate::test_support::pause(Duration::from_millis(30));
+    pause(Duration::from_millis(30));
     assert_eq!(
         clock.calls.load(Ordering::Acquire),
         calls,
         "paused worker must not wake on the playback vsync interval"
     );
     renderer.wake();
-    let deadline = crate::test_support::deadline(Duration::from_secs(2));
+    let deadline = test_deadline(Duration::from_secs(2));
     while clock.calls.load(Ordering::Acquire) <= calls {
         if deadline.expired() {
             return Err("wake did not reach the paused worker".into());
         }
-        crate::test_support::pause(Duration::from_millis(2));
+        pause(Duration::from_millis(2));
     }
     Ok(())
 }
@@ -173,7 +175,7 @@ fn playback_clock_jump_invalidates_old_epoch_and_renders_new_target()
 
     clock.set(1_000_000, true);
     renderer.wake();
-    let deadline = crate::test_support::deadline(Duration::from_secs(2));
+    let deadline = test_deadline(Duration::from_secs(2));
     loop {
         if let Some(frame) = renderer.frame_for_current(1_000_000)
             && frame.pts_us == 1_000_000
@@ -183,7 +185,7 @@ fn playback_clock_jump_invalidates_old_epoch_and_renders_new_target()
         if deadline.expired() {
             return Err("clock jump target was not published in the new epoch".into());
         }
-        crate::test_support::pause(Duration::from_millis(5));
+        pause(Duration::from_millis(5));
     }
     Ok(())
 }
@@ -212,16 +214,16 @@ fn pause_after_playback_reuses_queued_frame_without_rerender()
         },
     )?;
     renderer.request(request(&project, 0, PreviewScale::Full));
-    let deadline = crate::test_support::deadline(Duration::from_secs(2));
+    let deadline = test_deadline(Duration::from_secs(2));
     while renderer.rendered_count() < 1 {
         if deadline.expired() {
             return Err("initial frame not rendered".into());
         }
-        crate::test_support::pause(Duration::from_millis(2));
+        pause(Duration::from_millis(2));
     }
     clock.set(40_000, true);
     renderer.wake();
-    let deadline = crate::test_support::deadline(Duration::from_secs(2));
+    let deadline = test_deadline(Duration::from_secs(2));
     loop {
         if renderer
             .frame_for_current(40_000)
@@ -232,7 +234,7 @@ fn pause_after_playback_reuses_queued_frame_without_rerender()
         if deadline.expired() {
             return Err("look-ahead frame was not rendered".into());
         }
-        crate::test_support::pause(Duration::from_millis(2));
+        pause(Duration::from_millis(2));
     }
     clock.set(40_000, false);
     let rendered_before = renderer.rendered_count();
@@ -250,7 +252,7 @@ fn pause_after_playback_reuses_queued_frame_without_rerender()
             .pts_us,
         33_333
     );
-    crate::test_support::pause(Duration::from_millis(30));
+    pause(Duration::from_millis(30));
     assert_eq!(renderer.rendered_count(), rendered_before);
     assert_eq!(
         renders.lock().map_err(|_| "renders lock poisoned")?.len(),
@@ -258,7 +260,7 @@ fn pause_after_playback_reuses_queued_frame_without_rerender()
     );
     // Same-pair repeated request also stays a cache hit.
     renderer.request(paused);
-    crate::test_support::pause(Duration::from_millis(20));
+    pause(Duration::from_millis(20));
     assert_eq!(renderer.rendered_count(), rendered_before);
     Ok(())
 }
@@ -279,7 +281,7 @@ fn epoch_change_releases_old_cpu_frames_and_preserves_exact_hit()
         },
     )?;
     renderer.request(request(&project, 0, PreviewScale::Full));
-    let deadline = crate::test_support::deadline(Duration::from_secs(2));
+    let deadline = test_deadline(Duration::from_secs(2));
     loop {
         if renderer.rendered_count() >= 2 {
             break;
@@ -287,7 +289,7 @@ fn epoch_change_releases_old_cpu_frames_and_preserves_exact_hit()
         if deadline.expired() {
             return Err("60fps current + lookahead were not rendered".into());
         }
-        crate::test_support::pause(Duration::from_millis(2));
+        pause(Duration::from_millis(2));
     }
     // Snapshot both queued frames; 0ms will be dropped on epoch change, 16.667ms kept as hit.
     let first = renderer.frame_for_current(0).ok_or("first queued frame")?;
@@ -330,7 +332,7 @@ fn sixty_fps_renders_current_then_lookahead_after_first_request_view_change_and_
     let renderer = PreviewRenderer::spawn_with_config(
         move |request: &PreviewRequest| {
             // Simulate a renderer slower than the 16.667 ms display interval.
-            crate::test_support::pause(Duration::from_millis(20));
+            pause(Duration::from_millis(20));
             render_log
                 .lock()
                 .map_err(|_| RenderError::Validation("renders lock poisoned".to_owned()))?
@@ -343,12 +345,12 @@ fn sixty_fps_renders_current_then_lookahead_after_first_request_view_change_and_
         },
     )?;
     renderer.request(request(&project, 0, PreviewScale::Full));
-    let deadline = crate::test_support::deadline(Duration::from_secs(3));
+    let deadline = test_deadline(Duration::from_secs(3));
     while renders.lock().map_err(|_| "renders lock poisoned")?.len() < 2 {
         if deadline.expired() {
             return Err("initial current + lookahead starved".into());
         }
-        crate::test_support::pause(Duration::from_millis(2));
+        pause(Duration::from_millis(2));
     }
     {
         let log = renders.lock().map_err(|_| "renders lock poisoned")?;
@@ -360,12 +362,12 @@ fn sixty_fps_renders_current_then_lookahead_after_first_request_view_change_and_
     }
     // View change while playing: current first, then lookahead in the new view.
     renderer.request(request(&project, 0, PreviewScale::Half));
-    let deadline = crate::test_support::deadline(Duration::from_secs(3));
+    let deadline = test_deadline(Duration::from_secs(3));
     while renders.lock().map_err(|_| "renders lock poisoned")?.len() < 4 {
         if deadline.expired() {
             return Err("view-change current + lookahead starved".into());
         }
-        crate::test_support::pause(Duration::from_millis(2));
+        pause(Duration::from_millis(2));
     }
     {
         let log = renders.lock().map_err(|_| "renders lock poisoned")?;
@@ -378,12 +380,12 @@ fn sixty_fps_renders_current_then_lookahead_after_first_request_view_change_and_
     // Clock jump: current frame at 1s first, then its lookahead at 1.016667s.
     clock.set(1_000_000, true);
     renderer.wake();
-    let deadline = crate::test_support::deadline(Duration::from_secs(3));
+    let deadline = test_deadline(Duration::from_secs(3));
     while renders.lock().map_err(|_| "renders lock poisoned")?.len() < 6 {
         if deadline.expired() {
             return Err("jump current + lookahead starved".into());
         }
-        crate::test_support::pause(Duration::from_millis(2));
+        pause(Duration::from_millis(2));
     }
     {
         let log = renders.lock().map_err(|_| "renders lock poisoned")?;
@@ -412,7 +414,7 @@ fn clock_jitter_and_reverse_decreasing_steps_keep_epoch_while_big_jump_resets()
         },
     )?;
     renderer.request(request(&project, 105_000, PreviewScale::Full));
-    let deadline = crate::test_support::deadline(Duration::from_secs(2));
+    let deadline = test_deadline(Duration::from_secs(2));
     loop {
         if renderer
             .frame_for_current(105_000)
@@ -423,7 +425,7 @@ fn clock_jitter_and_reverse_decreasing_steps_keep_epoch_while_big_jump_resets()
         if deadline.expired() {
             return Err("initial frame not ready".into());
         }
-        crate::test_support::pause(Duration::from_millis(2));
+        pause(Duration::from_millis(2));
     }
     renderer
         .wait_rendered(2, Duration::from_secs(2))
@@ -432,7 +434,7 @@ fn clock_jitter_and_reverse_decreasing_steps_keep_epoch_while_big_jump_resets()
     // Micro-jitter backwards within the same frame must not reset the epoch or purge frames.
     clock.set(104_500, true);
     renderer.wake();
-    crate::test_support::pause(Duration::from_millis(25));
+    pause(Duration::from_millis(25));
     assert!(
         renderer
             .frame_for_current(105_000)
@@ -442,7 +444,7 @@ fn clock_jitter_and_reverse_decreasing_steps_keep_epoch_while_big_jump_resets()
     // Ordinary reverse playback steps backwards without resetting the epoch.
     clock.set(88_334, true);
     renderer.wake();
-    let deadline = crate::test_support::deadline(Duration::from_secs(2));
+    let deadline = test_deadline(Duration::from_secs(2));
     loop {
         if let Some(frame) = renderer.frame_for_current(88_334)
             && frame.pts_us == 83_333
@@ -452,7 +454,7 @@ fn clock_jitter_and_reverse_decreasing_steps_keep_epoch_while_big_jump_resets()
         if deadline.expired() {
             return Err("reverse frame not ready".into());
         }
-        crate::test_support::pause(Duration::from_millis(2));
+        pause(Duration::from_millis(2));
     }
     assert!(
         renderer
@@ -463,7 +465,7 @@ fn clock_jitter_and_reverse_decreasing_steps_keep_epoch_while_big_jump_resets()
     // A large clock jump is a discontinuity and purges the old epoch.
     clock.set(2_000_000, true);
     renderer.wake();
-    let deadline = crate::test_support::deadline(Duration::from_secs(2));
+    let deadline = test_deadline(Duration::from_secs(2));
     loop {
         if let Some(frame) = renderer.frame_for_current(2_000_000)
             && frame.pts_us == 2_000_000
@@ -473,7 +475,7 @@ fn clock_jitter_and_reverse_decreasing_steps_keep_epoch_while_big_jump_resets()
         if deadline.expired() {
             return Err("post-jump frame not ready".into());
         }
-        crate::test_support::pause(Duration::from_millis(2));
+        pause(Duration::from_millis(2));
     }
     assert!(
         renderer.frame_for_current(105_000).is_none(),
@@ -487,7 +489,7 @@ fn wait_for_frame_pts(
     pts: i64,
     missing: &'static str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let deadline = crate::test_support::deadline(Duration::from_secs(2));
+    let deadline = test_deadline(Duration::from_secs(2));
     loop {
         if renderer
             .frame_for_current(pts)
@@ -498,7 +500,7 @@ fn wait_for_frame_pts(
         if deadline.expired() {
             return Err(missing.into());
         }
-        crate::test_support::pause(Duration::from_millis(2));
+        pause(Duration::from_millis(2));
     }
 }
 
@@ -615,7 +617,7 @@ fn reverse_playback_pause_clears_stale_reverse_flag() -> Result<(), Box<dyn std:
     }
     clock.set_with_speed(983_334, false, 0, 1);
     renderer.wake();
-    let deadline = crate::test_support::deadline(Duration::from_secs(2));
+    let deadline = test_deadline(Duration::from_secs(2));
     loop {
         let reverse = renderer
             .shared
@@ -629,7 +631,7 @@ fn reverse_playback_pause_clears_stale_reverse_flag() -> Result<(), Box<dyn std:
         if deadline.expired() {
             return Err("pause did not clear the stale reverse flag".into());
         }
-        crate::test_support::pause(Duration::from_millis(2));
+        pause(Duration::from_millis(2));
     }
     assert_eq!(
         renderer
@@ -739,7 +741,7 @@ fn worker_lookahead_failure_preserves_current_and_clears_activity()
     let (renderer, transitions) = lookahead_failing_renderer(&clock)?;
     let initial = request(&project, 0, PreviewScale::Full);
     renderer.request(initial);
-    let deadline = crate::test_support::deadline(Duration::from_secs(2));
+    let deadline = test_deadline(Duration::from_secs(2));
     while !renderer
         .last_error()
         .as_deref()
@@ -748,7 +750,7 @@ fn worker_lookahead_failure_preserves_current_and_clears_activity()
         if deadline.expired() {
             return Err("lookahead failure was not reported".into());
         }
-        crate::test_support::pause(Duration::from_millis(2));
+        pause(Duration::from_millis(2));
     }
     let current = renderer
         .frame_for_current(0)
@@ -758,7 +760,7 @@ fn worker_lookahead_failure_preserves_current_and_clears_activity()
         renderer.current_error().is_none(),
         "lookahead failure must not fail the already published current request"
     );
-    let deadline = crate::test_support::deadline(Duration::from_secs(2));
+    let deadline = test_deadline(Duration::from_secs(2));
     loop {
         let last = transitions
             .lock()
@@ -771,7 +773,7 @@ fn worker_lookahead_failure_preserves_current_and_clears_activity()
         if deadline.expired() {
             return Err("lookahead failure did not release foreground activity".into());
         }
-        crate::test_support::pause(Duration::from_millis(2));
+        pause(Duration::from_millis(2));
     }
     let recorded = transitions
         .lock()
@@ -791,7 +793,7 @@ fn worker_lookahead_failure_recovers_playback_without_new_request()
     let (renderer, transitions) = lookahead_failing_renderer(&clock)?;
     let initial = request(&project, 0, PreviewScale::Full);
     renderer.request(initial);
-    let deadline = crate::test_support::deadline(Duration::from_secs(2));
+    let deadline = test_deadline(Duration::from_secs(2));
     while !renderer
         .last_error()
         .as_deref()
@@ -800,9 +802,9 @@ fn worker_lookahead_failure_recovers_playback_without_new_request()
         if deadline.expired() {
             return Err("lookahead failure was not reported".into());
         }
-        crate::test_support::pause(Duration::from_millis(2));
+        pause(Duration::from_millis(2));
     }
-    let deadline = crate::test_support::deadline(Duration::from_secs(2));
+    let deadline = test_deadline(Duration::from_secs(2));
     loop {
         let last = transitions
             .lock()
@@ -815,7 +817,7 @@ fn worker_lookahead_failure_recovers_playback_without_new_request()
         if deadline.expired() {
             return Err("lookahead failure did not release foreground activity".into());
         }
-        crate::test_support::pause(Duration::from_millis(2));
+        pause(Duration::from_millis(2));
     }
 
     // Active playback recovers on the next valid frame without a new request.
@@ -828,7 +830,7 @@ fn worker_lookahead_failure_recovers_playback_without_new_request()
         .frame_for_current(66_667)
         .ok_or("recovered playback frame at 66_667us")?;
     assert_eq!(recovered.pts_us, 66_667);
-    let deadline = crate::test_support::deadline(Duration::from_secs(2));
+    let deadline = test_deadline(Duration::from_secs(2));
     loop {
         let recorded = transitions
             .lock()
@@ -844,7 +846,7 @@ fn worker_lookahead_failure_recovers_playback_without_new_request()
         if deadline.expired() {
             return Err("recovered playback did not restore foreground activity".into());
         }
-        crate::test_support::pause(Duration::from_millis(2));
+        pause(Duration::from_millis(2));
     }
     drop(renderer);
     let recorded = transitions
@@ -1068,7 +1070,7 @@ fn ring_image_preserves_ready_frames_on_render_error() -> Result<(), Box<dyn std
     renderer.wake();
     wait_ring_render_started(&started);
     release_ring_gate(&gate);
-    let deadline = crate::test_support::deadline(Duration::from_secs(2));
+    let deadline = test_deadline(Duration::from_secs(2));
     loop {
         if renderer
             .last_error()
@@ -1080,7 +1082,7 @@ fn ring_image_preserves_ready_frames_on_render_error() -> Result<(), Box<dyn std
         if deadline.expired() {
             return Err("injected render error was not reported".into());
         }
-        crate::test_support::pause(Duration::from_millis(2));
+        pause(Duration::from_millis(2));
     }
     let state = renderer
         .shared
@@ -1132,7 +1134,7 @@ fn dropping_gpu_preview_renderer_wakes_slot_waiter_and_exits()
     // All four slots are leased; the next request blocks in acquire_slot.
     let blocked = request(&snapshot, 160_000, PreviewScale::Full);
     renderer.request(blocked);
-    crate::test_support::pause(Duration::from_millis(20));
+    pause(Duration::from_millis(20));
     let (tx, rx) = std::sync::mpsc::channel();
     let joiner = std::thread::spawn(move || {
         drop(renderer);

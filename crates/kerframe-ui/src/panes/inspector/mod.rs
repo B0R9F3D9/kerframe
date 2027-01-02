@@ -141,14 +141,7 @@ impl State {
         self.editing = Some(key);
     }
 
-    fn finish_edit(&mut self, key: &str) {
-        self.text.remove(key);
-        if self.editing.as_deref() == Some(key) {
-            self.editing = None;
-        }
-    }
-
-    fn cancel_edit(&mut self, key: &str) {
+    fn clear_edit(&mut self, key: &str) {
         self.text.remove(key);
         if self.editing.as_deref() == Some(key) {
             self.editing = None;

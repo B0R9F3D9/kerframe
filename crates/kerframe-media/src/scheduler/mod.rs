@@ -1,5 +1,9 @@
 //! Video decode queues for active viewport streams, keyed by asset, stream, lane and slot.
 //! Workers share the decoded frame budget, hardware leases and packet readers.
+use crate::packet_ring::l2_bytes;
+use crate::paths::asset_path_candidates;
+use crate::paths::fingerprint_file;
+use crate::video::parallelism::available_cpus;
 mod types;
 pub use types::*;
 
@@ -126,6 +130,12 @@ struct QueuedRequest {
     reply: Sender<Result<FrameSet, MediaError>>,
 }
 
+impl QueuedRequest {
+    fn is_preemptible(&self) -> bool {
+        self.request.latest_wins || self.request.priority == MediaPriority::PlaybackPrefetch
+    }
+}
+
 struct ActiveRequest {
     id: u64,
     priority: MediaPriority,
@@ -144,8 +154,7 @@ struct WorkerQueue {
 impl WorkerQueue {
     fn preempt(&mut self, id: u64, priority: MediaPriority, counters: &Counters) {
         self.pending.retain(|old| {
-            let cancellable =
-                old.request.latest_wins || old.request.priority == MediaPriority::PlaybackPrefetch;
+            let cancellable = old.is_preemptible();
             if old.id >= id || !cancellable || old.request.priority > priority {
                 return true;
             }
@@ -280,14 +289,12 @@ impl MediaScheduler {
         shared_rings: Arc<SharedPacketRingCache>,
     ) -> Self {
         let hw_limiter = Arc::new(HwDecodeLimiter::from_settings(&config.hardware));
-        let cpu_limiter = Arc::new(CpuDecodeLimiter::from_cpus(
-            crate::video::parallelism::available_cpus(),
-        ));
+        let cpu_limiter = Arc::new(CpuDecodeLimiter::from_cpus(available_cpus()));
         let mut limits = config.frame_cache;
         let available = if config.shared_packet_rings {
             shared_rings.apply_hardware_limit(&config.hardware)
         } else {
-            crate::packet_ring::l2_bytes(&config.hardware)
+            l2_bytes(&config.hardware)
         };
         let byte_budget = available.max(1);
         if limits.max_bytes == 0 || limits.max_bytes > byte_budget {
@@ -386,7 +393,7 @@ impl MediaScheduler {
             || request.offsets.as_slice() != [0]
             || request.stream_index.is_some()
             || request.asset.status != AssetStatus::Online
-            || !matches!(request.asset.kind, AssetKind::Video | AssetKind::Image)
+            || !request.asset.kind.supports_filmstrip()
         {
             return None;
         }
@@ -396,12 +403,10 @@ impl MediaScheduler {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .candidate(&request.asset.id, cache_target(request))?;
-        let current = crate::paths::asset_path_candidates(
-            &request.asset,
-            self.inner.config.project_dir.as_deref(),
-        )
-        .iter()
-        .find_map(|path| crate::paths::fingerprint_file(path))?;
+        let current =
+            asset_path_candidates(&request.asset, self.inner.config.project_dir.as_deref())
+                .iter()
+                .find_map(|path| fingerprint_file(path))?;
         if current != source {
             return None;
         }
@@ -437,20 +442,24 @@ impl MediaScheduler {
         // and cancel its waiter so callers observe the newest submission. Independent
         // non-cancellable waiters keep their own queued entry.
         if let Some(existing_index) = queue.pending.iter().position(|old| {
-            (old.request.latest_wins || old.request.priority == MediaPriority::PlaybackPrefetch)
+            old.is_preemptible()
                 && old.request.target_pts_us == request.target_pts_us
                 && old.request.mode == request.mode
                 && old.request.offsets == request.offsets
                 && old.request.priority == request.priority
         }) && let Some(old) = queue.pending.remove(existing_index)
         {
-            old.cancel.store(true, Ordering::Release);
-            Counters::inc(&self.inner.counters.superseded);
-            Counters::inc(&self.inner.counters.cancelled);
-            let _ = old.reply.try_send(Err(MediaError::Cancelled(
-                "superseded duplicate".to_owned(),
-            )));
+            self.cancel_pending(&old, "superseded duplicate");
         }
+    }
+
+    fn cancel_pending(&self, queued: &QueuedRequest, reason: &str) {
+        queued.cancel.store(true, Ordering::Release);
+        Counters::inc(&self.inner.counters.superseded);
+        Counters::inc(&self.inner.counters.cancelled);
+        let _ = queued
+            .reply
+            .try_send(Err(MediaError::Cancelled(reason.to_owned())));
     }
 
     fn evict_stale_prefetch(&self, queue: &mut WorkerQueue, request: &MediaRequest) {
@@ -478,12 +487,7 @@ impl MediaScheduler {
                     old.request.target_pts_us > cutoff
                 };
             if stale {
-                old.cancel.store(true, Ordering::Release);
-                Counters::inc(&self.inner.counters.superseded);
-                Counters::inc(&self.inner.counters.cancelled);
-                let _ = old.reply.try_send(Err(MediaError::Cancelled(
-                    "stale playback prefetch behind foreground frame".to_owned(),
-                )));
+                self.cancel_pending(&old, "stale playback prefetch behind foreground frame");
             } else {
                 retained.push_back(old);
             }
@@ -497,12 +501,7 @@ impl MediaScheduler {
                 break;
             };
             if let Some(evicted) = queue.pending.remove(evict_index) {
-                evicted.cancel.store(true, Ordering::Release);
-                Counters::inc(&self.inner.counters.superseded);
-                Counters::inc(&self.inner.counters.cancelled);
-                let _ = evicted.reply.try_send(Err(MediaError::Cancelled(
-                    "evicted by bounded per-stream queue".to_owned(),
-                )));
+                self.cancel_pending(&evicted, "evicted by bounded per-stream queue");
             }
         }
     }
@@ -822,9 +821,7 @@ impl MediaScheduler {
             let upcoming_index = if let Some(active_index) = active_index {
                 active_index.saturating_add(1)
             } else {
-                track
-                    .clips
-                    .partition_point(|clip| clip.timeline_start < playhead_us)
+                track.first_clip_starting_at_or_after(playhead_us)
             };
             let upcoming = track.clips.iter().skip(upcoming_index).find_map(|clip| {
                 if !clip.enabled || clip.timeline_start < playhead_us {
@@ -1118,8 +1115,7 @@ fn worker_loop(
             queue.current = Some(ActiveRequest {
                 id: queued.id,
                 priority: queued.request.priority,
-                cancel_on_preempt: queued.request.latest_wins
-                    || queued.request.priority == MediaPriority::PlaybackPrefetch,
+                cancel_on_preempt: queued.is_preemptible(),
                 cancel: Arc::clone(&queued.cancel),
             });
             queued

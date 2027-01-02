@@ -1,6 +1,8 @@
 //! Exact presentation-time lookup for one video stream. MP4/MOV sample tables
 //! are preferred; other/fragmented containers use only demuxed packet headers.
 
+use crate::ffmpeg_util::packet_is_keyframe;
+use crate::paths::persist_temp;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -61,6 +63,19 @@ pub(crate) struct IndexStream {
     pub base: TimeUs,
     pub time_base: AVRational,
     pub video_delay: i32,
+}
+
+pub(crate) fn video_stream<'a>(
+    streams: &'a [AVStreamRef<'a>],
+    requested: Option<u32>,
+) -> Option<&'a AVStreamRef<'a>> {
+    match requested {
+        Some(index) => streams.iter().find(|stream| {
+            u32::try_from(stream.index).ok() == Some(index)
+                && stream.codecpar().codec_type == ffi::AVMEDIA_TYPE_VIDEO
+        }),
+        None => select_video_stream(streams),
+    }
 }
 
 /// Selects the primary visual stream consistently for probe, indexing and decoding.
@@ -434,7 +449,7 @@ pub(super) fn read_packets(
         };
         let raw = stream_ts_to_us(timestamp, stream.time_base);
         let pts = normalized_pts_us(raw, stream.base);
-        let sync = (i64::from(packet.flags) & i64::from(ffi::AV_PKT_FLAG_KEY)) != 0;
+        let sync = packet_is_keyframe(packet.flags);
         frames.push((pts, sync));
     }
     if missing_pts > 0 && (missing_pts > 16 || missing_pts.saturating_mul(100) > total_packets) {
@@ -547,8 +562,7 @@ pub(super) fn write_cache(
         writer.flush()?;
     }
     temp.as_file_mut().sync_all()?;
-    temp.persist(path)
-        .map_err(|error| MediaError::Io(error.error))?;
+    persist_temp(temp.into_temp_path(), path)?;
     #[cfg(unix)]
     if let Ok(dir) = File::open(parent) {
         let _ = dir.sync_all();
@@ -653,6 +667,8 @@ mod tests {
         FramePtsIndex, IndexStream, PtsIndexSource, decode_index, encode_index, index_error,
         read_cache, write_cache,
     };
+    use crate::paths::SourceFingerprint;
+    use crate::util::stream_ts_to_us;
     use kerframe_core::TimeUs;
     use rsmpeg::avutil::AVRational;
 
@@ -801,7 +817,7 @@ mod tests {
 
     struct CacheFixture {
         dir: tempfile::TempDir,
-        fingerprint: crate::paths::SourceFingerprint,
+        fingerprint: SourceFingerprint,
         stream: IndexStream,
         path: std::path::PathBuf,
         index: FramePtsIndex,
@@ -809,7 +825,7 @@ mod tests {
 
     fn cache_fixture() -> Result<CacheFixture, Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
-        let fingerprint = crate::paths::SourceFingerprint {
+        let fingerprint = SourceFingerprint {
             path: "/virtual/source.mkv".to_owned(),
             size: 42,
             mtime_ns: 100,
@@ -890,7 +906,7 @@ mod tests {
         let mut pts = Vec::new();
         let mut tick: TimeUs = 0;
         for i in 0..30 {
-            let us = crate::util::stream_ts_to_us(
+            let us = stream_ts_to_us(
                 tick,
                 AVRational {
                     num: 1,

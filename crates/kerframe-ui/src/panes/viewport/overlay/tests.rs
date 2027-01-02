@@ -1,5 +1,8 @@
 //! Overlay shader, safe-zone, hit-test and gesture math tests.
 
+use super::gizmos::find_gizmo_target;
+use super::gizmos::screen_layout;
+use crate::test_support::gpu_test_guard;
 use iced::widget::shader::{Pipeline, Primitive, Viewport};
 use iced::{Color, Rectangle, Size};
 use kerframe_core::{BlendMode, Crop, FitMode, Rational, SampledTransform, Vec2};
@@ -48,7 +51,7 @@ fn render_frame(
     format: wgpu::TextureFormat,
     instances: Vec<OverlayInstance>,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let _gpu_guard = crate::test_support::gpu_test_guard();
+    let _gpu_guard = gpu_test_guard();
     let Ok(gpu) = GpuContext::new() else {
         return Err("headless GPU unavailable".into());
     };
@@ -376,7 +379,7 @@ fn translucent_overlay_on_unorm_encodes_straight_color_not_premultiplied()
 
 #[test]
 fn overlay_buffer_versioning_skips_unchanged_writes() -> Result<(), Box<dyn std::error::Error>> {
-    let _gpu_guard = crate::test_support::gpu_test_guard();
+    let _gpu_guard = gpu_test_guard();
     let Ok(gpu) = GpuContext::new() else {
         return Ok(());
     };
@@ -520,7 +523,7 @@ fn gizmo_cover_keeps_true_frame_and_visible_edge_handles() {
     .expect("cover geometry");
     // Canvas 180x320 fitted into a 320x320 widget: canvas screen rect is x=70..250, y=0..320.
     let mapping = CanvasMapping::new(Size::new(320.0, 320.0), (180, 320), false, 1.0);
-    let layout = super::gizmos::screen_layout(&geometry, &mapping, 1.0);
+    let layout = screen_layout(&geometry, &mapping, 1.0);
     assert!(layout.visible);
     let expected = geometry
         .corners
@@ -573,7 +576,7 @@ fn gizmo_cover_hit_testing_prioritizes_rotate_scale_crop_and_move() {
     )
     .expect("cover geometry");
     let mapping = CanvasMapping::new(Size::new(320.0, 320.0), (180, 320), false, 1.0);
-    let layout = super::gizmos::screen_layout(&geometry, &mapping, 1.0);
+    let layout = screen_layout(&geometry, &mapping, 1.0);
     let top = layout.crop_centers[0].expect("top crop handle");
     let rotate = layout.rotate_center.expect("rotate handle");
     assert!((rotate.x - 160.0).abs() < 1e-4);
@@ -623,7 +626,7 @@ fn gizmo_rotated_cover_keeps_handles_distinct_and_visible() {
     )
     .expect("rotated cover geometry");
     let mapping = CanvasMapping::new(Size::new(320.0, 320.0), (180, 320), false, 1.0);
-    let layout = super::gizmos::screen_layout(&rotated, &mapping, 1.0);
+    let layout = screen_layout(&rotated, &mapping, 1.0);
     let expected = rotated
         .corners
         .map(|corner| mapping.canvas_to_screen(corner));
@@ -678,7 +681,7 @@ fn gizmo_crop_handles_follow_true_edge_without_stick_or_jump() {
             &crop,
         )
         .expect("geometry");
-        let layout = super::gizmos::screen_layout(&geometry, &mapping, 1.0);
+        let layout = screen_layout(&geometry, &mapping, 1.0);
         assert!(layout.visible);
         let expected_y = geometry.corners[0].y;
         assert!((layout.corners[0].y - expected_y).abs() < 1e-4);
@@ -715,7 +718,7 @@ fn gizmo_offscreen_layer_exposes_no_handles_or_hits() {
     )
     .expect("offscreen geometry");
     let mapping = CanvasMapping::new(Size::new(960.0, 540.0), (960, 540), false, 1.0);
-    let layout = super::gizmos::screen_layout(&geometry, &mapping, 1.0);
+    let layout = screen_layout(&geometry, &mapping, 1.0);
     assert!(!layout.visible);
     assert!(layout.crop_centers.iter().all(Option::is_none));
     assert!(layout.scale_centers.iter().all(Option::is_none));
@@ -746,7 +749,7 @@ fn gizmo_partial_rotated_layer_keeps_true_frame_and_clipped_handles() {
     )
     .expect("partial geometry");
     let mapping = CanvasMapping::new(Size::new(640.0, 360.0), (320, 180), false, 1.0);
-    let layout = super::gizmos::screen_layout(&geometry, &mapping, 1.0);
+    let layout = screen_layout(&geometry, &mapping, 1.0);
     assert!(layout.visible);
     let expected = geometry
         .corners
@@ -1013,8 +1016,7 @@ fn gizmo_geometry_uses_shared_rotation_sar_dimensions_and_hidpi_mapping() {
     ));
     project.push_track(track);
     let selected = BTreeSet::from([ClipId::from("c")]);
-    let target = super::gizmos::find_gizmo_target(&project, &selected, 0, 180.0, 320.0)
-        .expect("gizmo target");
+    let target = find_gizmo_target(&project, &selected, 0, 180.0, 320.0).expect("gizmo target");
     assert!((target.geometry.pre_crop_size_px.x - 90.0).abs() < 1e-4);
     assert!((target.geometry.pre_crop_size_px.y - 320.0).abs() < 1e-4);
 

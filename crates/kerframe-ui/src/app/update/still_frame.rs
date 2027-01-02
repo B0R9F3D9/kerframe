@@ -1,11 +1,12 @@
 //! Background full-resolution still-frame export on the shared GPU context.
 
+use crate::panes::timeline::format_timecode_us;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use iced::Task;
 use kerframe_core::TimeUs;
-use kerframe_render::StillFrameResult;
+use kerframe_session::still_frame::StillFrameResult;
 
 use crate::app::{App, Message};
 
@@ -31,8 +32,7 @@ impl App {
             }
         })
         .collect::<String>();
-        let timecode = crate::panes::timeline::format_timecode_us(self.pending_still_time_us)
-            .replace([':', '.'], "-");
+        let timecode = format_timecode_us(self.pending_still_time_us).replace([':', '.'], "-");
         let file_name = format!("{project_name}-{timecode}.png");
         let directory = self.project_dir.clone();
         Task::perform(

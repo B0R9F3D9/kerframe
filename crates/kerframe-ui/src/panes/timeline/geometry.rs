@@ -1,11 +1,10 @@
 //! Timeline viewports, track geometry and hit testing.
 
+use kerframe_design::style::positive_scale;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use kerframe_core::{
-    Clip, ClipId, Project, Rational, TimeUs, Track, TrackId, TrackKind, round_i128,
-};
+use kerframe_core::{Clip, ClipId, Project, Rational, TimeUs, Track, TrackId, TrackKind};
 use thiserror::Error;
 
 pub use crate::protocol::ui_layout::{DEFAULT_TRACK_HEIGHT, RULER_HEIGHT};
@@ -344,6 +343,10 @@ pub(crate) fn apply_track_heights(
 }
 
 impl TimelineViewport {
+    pub(crate) fn x_to_clamped_time(&self, x: f32) -> TimeUs {
+        self.x_to_time(x).max(0)
+    }
+
     pub fn new(start_us: TimeUs, end_us: TimeUs, width: f32) -> Result<Self, TimelineError> {
         if start_us < 0 || start_us >= end_us || !width.is_finite() || width <= 0.0 {
             return Err(TimelineError::InvalidViewport);
@@ -470,11 +473,7 @@ pub type TimelineGeometry = TrackLayout;
 impl TrackLayout {
     #[must_use]
     pub fn new(viewport: &TimelineViewport, ui_scale: f32) -> Self {
-        let scale = if ui_scale.is_finite() && ui_scale > 0.0 {
-            ui_scale
-        } else {
-            1.0
-        };
+        let scale = positive_scale(ui_scale);
         let base_track_height = if viewport.track_height.is_finite() && viewport.track_height > 0.0
         {
             viewport.track_height
@@ -522,7 +521,10 @@ impl TrackLayout {
 
     #[must_use]
     pub fn clip_vertical_range(&self, track_index: usize) -> (f32, f32) {
-        let top = self.track_top(track_index);
+        self.clip_vertical_range_from_top(self.track_top(track_index), track_index)
+    }
+
+    pub(super) fn clip_vertical_range_from_top(&self, top: f32, track_index: usize) -> (f32, f32) {
         let height = self.track_height_at(track_index);
         (top + self.clip_inset, top + height - self.clip_inset)
     }
@@ -569,6 +571,10 @@ impl TrackLayout {
     #[must_use]
     pub fn clip_content_range(&self, track_index: usize) -> (f32, f32) {
         let (top, bottom) = self.clip_vertical_range(track_index);
+        self.clip_content_range_from_clip(top, bottom)
+    }
+
+    pub(super) fn clip_content_range_from_clip(&self, top: f32, bottom: f32) -> (f32, f32) {
         (top + self.clip_header_height(), bottom)
     }
 }
@@ -586,29 +592,7 @@ pub enum TimelineHit<'a> {
 /// Computes the nearest rounded frame boundary of the project in absolute time.
 #[must_use]
 pub fn nearest_frame_boundary_us(fps: Rational, time_us: TimeUs) -> TimeUs {
-    if !fps.is_valid() {
-        return time_us.max(0);
-    }
-    let time_us = time_us.max(0);
-    let approx = round_i128(
-        i128::from(time_us) * i128::from(fps.num),
-        i128::from(fps.den) * 1_000_000,
-    )
-    .clamp(0, i128::from(i64::MAX)) as i64;
-    let mut best_boundary = fps.frame_to_us_round(approx).max(0);
-    let mut best_distance = (i128::from(best_boundary) - i128::from(time_us)).abs();
-    for candidate in [approx.saturating_sub(1), approx.saturating_add(1)] {
-        if candidate < 0 {
-            continue;
-        }
-        let boundary = fps.frame_to_us_round(candidate).max(0);
-        let distance = (i128::from(boundary) - i128::from(time_us)).abs();
-        if distance < best_distance {
-            best_boundary = boundary;
-            best_distance = distance;
-        }
-    }
-    best_boundary
+    fps.nearest_frame_boundary_us(time_us)
 }
 
 /// Hit-tests a canvas-relative pointer position against ruler, tracks and visible clip parts.
@@ -658,9 +642,7 @@ pub fn hit_test_timeline<'a>(
         return TimelineHit::Empty;
     }
     let raw_time = viewport.x_to_time(x);
-    let index = track
-        .clips
-        .partition_point(|clip| clip.timeline_end() <= raw_time);
+    let index = track.first_clip_ending_after(raw_time);
     let Some(clip) = track.clips.get(index) else {
         return TimelineHit::Empty;
     };
@@ -695,12 +677,8 @@ pub fn visible_clips(track: &Track, start_us: TimeUs, end_us: TimeUs) -> &[Arc<C
     if start_us >= end_us {
         return &[];
     }
-    let first = track
-        .clips
-        .partition_point(|clip| clip.timeline_end() <= start_us);
-    let last = track
-        .clips
-        .partition_point(|clip| clip.timeline_start < end_us);
+    let first = track.first_clip_ending_after(start_us);
+    let last = track.first_clip_starting_at_or_after(end_us);
     if first >= last {
         return &[];
     }

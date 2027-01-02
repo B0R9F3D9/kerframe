@@ -3,6 +3,7 @@
 use crate::app::Action;
 use crate::app::App;
 use crate::app::Message;
+use crate::modals::export;
 use iced::widget::column;
 use iced::widget::{
     button, container, mouse_area, opaque, pin, responsive, row, space, stack, text,
@@ -174,13 +175,8 @@ impl App {
             return stack![base].width(Fill).height(Fill).into();
         }
         if let Some(modal) = &self.export_modal {
-            let view = crate::modals::export::view(
-                modal,
-                &self.tokens,
-                self.snapshot.project(),
-                &self.encoders,
-            )
-            .map(Message::ExportModal);
+            let view = export::view(modal, &self.tokens, self.snapshot.project(), &self.encoders)
+                .map(Message::ExportModal);
             return stack![base, view].width(Fill).height(Fill).into();
         }
         let close = Message::Action(Action::Close);
@@ -362,9 +358,7 @@ impl App {
             if track.locked {
                 return None;
             }
-            let next_index = track
-                .clips
-                .partition_point(|clip| clip.timeline_start < time);
+            let next_index = track.first_clip_starting_at_or_after(time);
             if next_index
                 .checked_sub(1)
                 .and_then(|index| track.clips.get(index))

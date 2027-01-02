@@ -8,6 +8,7 @@ mod headers;
 
 pub(crate) use headers::*;
 
+use kerframe_design::style::positive_scale;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -214,11 +215,7 @@ pub(crate) fn recent_row_labels(path: &Path) -> (String, String) {
 
 #[must_use]
 pub(crate) fn open_recent_metrics(rows: &[(String, String)], scale: f32) -> OpenRecentMetrics {
-    let s = if scale.is_finite() && scale > 0.0 {
-        scale
-    } else {
-        1.0
-    };
+    let s = positive_scale(scale);
     let body_pad = SUBMENU_HORIZONTAL_PADDING * s;
     let gap = 6.0 * s;
     let width = if rows.is_empty() {
@@ -250,11 +247,7 @@ pub(crate) fn compute_top_menu_layout(
     file_menu_width: f32,
     metrics: OpenRecentMetrics,
 ) -> TopMenuLayout {
-    let s = if scale.is_finite() && scale > 0.0 {
-        scale
-    } else {
-        1.0
-    };
+    let s = positive_scale(scale);
     let item_height = TOP_MENU_ITEM_HEIGHT * s;
     let rule_height = TOP_MENU_RULE_HEIGHT * s;
     let pad = TOP_MENU_PAD * s;

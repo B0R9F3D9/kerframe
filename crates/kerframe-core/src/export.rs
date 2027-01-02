@@ -136,6 +136,11 @@ pub enum ExportPixelFormat {
     Yuv422p10le,
 }
 
+#[must_use]
+pub fn is_422_profile(profile: &str) -> bool {
+    matches!(profile, "high422" | "main422-10")
+}
+
 impl ExportPixelFormat {
     /// Canonical lowercase name matching FFmpeg pixel format identifiers.
     #[must_use]
@@ -788,6 +793,13 @@ pub enum ExportStage {
     Completed,
     Failed,
     Cancelled,
+}
+
+impl ExportStage {
+    #[must_use]
+    pub fn is_running(self) -> bool {
+        matches!(self, Self::Preparing | Self::Rendering | Self::Finalizing)
+    }
 }
 
 /// Pipeline stage currently limiting export throughput.

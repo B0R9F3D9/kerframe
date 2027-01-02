@@ -1,20 +1,8 @@
 //! Export modal parsing helpers.
 
 use kerframe_core::export::ExportContainer;
-use kerframe_core::{Project, Rational, TimeUs, TrackKind};
+use kerframe_core::{Project, Rational, TrackKind};
 use std::path::Path;
-
-pub(crate) fn timeline_duration_us(project: &Project) -> TimeUs {
-    project
-        .timeline
-        .tracks
-        .iter()
-        .flat_map(|track| track.clips.iter())
-        .map(|clip| clip.timeline_end())
-        .max()
-        .unwrap_or(0)
-        .max(0)
-}
 
 pub(crate) fn project_has_audio(project: &Project) -> bool {
     project

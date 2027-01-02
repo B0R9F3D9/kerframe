@@ -353,10 +353,8 @@ pub fn elide_text(content: &str, size: f32, font: iced::Font, max_width: f32) ->
         }
         let prefix = &candidate[..candidate.len().saturating_sub("…".len())];
         let shorter = remove_last_grapheme(prefix).trim_end();
-        let mut next = String::with_capacity(shorter.len() + "…".len());
-        next.push_str(shorter);
-        next.push('…');
-        candidate = next;
+        candidate.truncate(shorter.len());
+        candidate.push('…');
     }
 }
 
@@ -685,6 +683,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::pause;
     use iced::advanced::renderer::Headless;
     use std::sync::OnceLock;
 
@@ -882,7 +881,7 @@ mod tests {
         let HoverState::Hovered { at } = tree.state.downcast_ref::<ElidedState>().hover else {
             panic!("truncated hover must wait for its delay");
         };
-        crate::test_support::pause(Duration::from_millis(25));
+        pause(Duration::from_millis(25));
         let redraw = iced::Event::Window(iced::window::Event::RedrawRequested(at));
         let _ = update_element(
             &mut truncated,
@@ -1008,7 +1007,7 @@ mod tests {
         let HoverState::Hovered { at } = tree.state.downcast_ref::<ElidedState>().hover else {
             panic!("truncated hover must wait for its delay");
         };
-        crate::test_support::pause(Duration::from_millis(10));
+        pause(Duration::from_millis(10));
         let redraw = iced::Event::Window(iced::window::Event::RedrawRequested(at));
         let _ = update_element(
             &mut element,

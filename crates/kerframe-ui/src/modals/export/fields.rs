@@ -2,7 +2,9 @@ use super::{
     ExportField, ExportModalMessage as M, ExportModalState as State, ExportTab,
     controls::{View, action, fps_label, heading},
 };
+use crate::panes::timeline::format_timecode_us;
 use kerframe_design::icons::Icon;
+use kerframe_design::widgets::controls::clear_icon_button;
 use kerframe_design::{
     fonts,
     style::{self, divider, hint, segments, toggle, toggle_maybe},
@@ -242,12 +244,10 @@ impl<'a> Form<'a> {
                 }
             },
         );
-        let duration = text(crate::panes::timeline::format_timecode_us(
-            self.state.duration_us(self.project),
-        ))
-        .size(11. * s)
-        .font(fonts::GEIST_MONO)
-        .color(t.ui.text_secondary.to_iced());
+        let duration = text(format_timecode_us(self.state.duration_us(self.project)))
+            .size(11. * s)
+            .font(fonts::GEIST_MONO)
+            .color(t.ui.text_secondary.to_iced());
 
         let format = self.line().push(self.unit("Format")).push(formats);
         let range = self
@@ -275,9 +275,7 @@ impl<'a> Form<'a> {
             text_input(placeholder, value)
                 .size(12. * s)
                 .padding([6. * s, 8. * s])
-                .style(move |_, status| {
-                    style::input_text(t, matches!(status, text_input::Status::Focused { .. }))
-                })
+                .style(style::input_text_fn(t))
         };
         let file = self
             .line()
@@ -801,12 +799,7 @@ impl<'a> Form<'a> {
                         .size(12. * s)
                         .padding([6. * s, 8. * s])
                         .font(fonts::GEIST_MONO)
-                        .style(move |_, status| {
-                            style::input_text(
-                                t,
-                                matches!(status, text_input::Status::Focused { .. }),
-                            )
-                        })
+                        .style(style::input_text_fn(t))
                 };
                 table = table.push(
                     self.line()
@@ -819,12 +812,7 @@ impl<'a> Form<'a> {
                             input("Value", value)
                                 .on_input(move |v| M::EncoderOptionValueChanged(index, v)),
                         )
-                        .push(
-                            button(container(Icon::X.view(14. * s)).center(28. * s))
-                                .padding(0)
-                                .on_press(M::RemoveEncoderOption(index))
-                                .style(move |_, status| style::button_ghost(t, status)),
-                        ),
+                        .push(clear_icon_button(t, M::RemoveEncoderOption(index))),
                 );
             }
         }

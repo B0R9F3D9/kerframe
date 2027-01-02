@@ -131,6 +131,7 @@ pub mod frames;
 mod pipeline;
 pub mod scene;
 pub use pipeline::shaders;
+mod limits;
 pub mod still;
 #[cfg(test)]
 mod test_support;
@@ -148,7 +149,5 @@ pub use scene::{
     LayerScreenGeometry, PreviewOverride, SampledColorGrade, SceneRenderOptions,
     compute_layer_screen_geometry, displayed_source_dimensions,
 };
-pub use still::{
-    StillFormat, StillFrameResult, encode_still, export_still_frame, resolve_still_format,
-};
+pub use still::{StillFormat, encode_still, render_still_frame, resolve_still_format};
 pub use wgpu;

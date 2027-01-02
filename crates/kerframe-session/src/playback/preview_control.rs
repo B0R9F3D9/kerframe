@@ -132,6 +132,10 @@ impl ControllerInner {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn is_active_scrub(state: &ControlState, token: ActiveInteractiveEdit) -> bool {
+        Self::token_is_current(state, token) && token.kind == InteractiveEditKind::Scrub
+    }
+
     fn token_is_current(state: &ControlState, token: ActiveInteractiveEdit) -> bool {
         state.active_edit == Some(token)
             && token.identity == state.snapshot.identity()
@@ -216,7 +220,7 @@ impl ControllerInner {
         let Some(backend) = state.backend.as_ref().map(Arc::clone) else {
             return;
         };
-        if project_is_empty(state.snapshot.project()) {
+        if state.snapshot.project().is_empty() {
             backend.clear();
             return;
         }
@@ -694,9 +698,7 @@ impl PreviewController {
     /// transport fade-out, while the playhead/frame move locally with no audio command spam.
     pub fn scrub_begin(&self, token: ActiveInteractiveEdit, time_us: TimeUs) {
         let mut state = self.inner.lock_state();
-        if !ControllerInner::token_is_current(&state, token)
-            || token.kind != InteractiveEditKind::Scrub
-        {
+        if !ControllerInner::is_active_scrub(&state, token) {
             return;
         }
         state.preroll = None;
@@ -712,8 +714,7 @@ impl PreviewController {
         self.inner.submit_locked(&mut state);
     }
 
-    fn scrub_seek_locked(&self, state: &mut ControlState, time_us: TimeUs, moving: bool) {
-        self.inner.transport.scrub_seek(time_us);
+    fn schedule_seek_locked(&self, state: &mut ControlState, moving: bool) {
         let now = Instant::now();
         let debounce = state.scrub_debounce;
         let interactive = state.has_timer
@@ -731,33 +732,22 @@ impl PreviewController {
         self.inner.submit_locked(state);
     }
 
+    fn scrub_seek_locked(&self, state: &mut ControlState, time_us: TimeUs, moving: bool) {
+        self.inner.transport.scrub_seek(time_us);
+        self.schedule_seek_locked(state, moving);
+    }
+
     fn seek_locked(&self, state: &mut ControlState, time_us: TimeUs, moving: bool) {
         state.preroll = None;
         self.inner.transport.seek(time_us);
-        let now = Instant::now();
-        let debounce = state.scrub_debounce;
-        let interactive = state.has_timer
-            && state.scrub_downscale_enabled
-            && (moving
-                || state.interactive_scrub
-                || state
-                    .scrub_last_seek_at
-                    .is_some_and(|last| now.saturating_duration_since(last) < debounce));
-        state.scrub_last_seek_at = Some(now);
-        let generation = state.next_scrub_generation();
-        state.interactive_scrub = interactive;
-        state.deadline = interactive.then_some((generation, now + debounce));
-        self.inner.wake.notify_all();
-        self.inner.submit_locked(state);
+        self.schedule_seek_locked(state, moving);
     }
 
     /// Updates an active scrub gesture: seeks locally, enters interactive downscale and resets
     /// the single 60 ms debounce deadline. No audio command is queued while dragging.
     pub fn scrub_update(&self, token: ActiveInteractiveEdit, time_us: TimeUs) {
         let mut state = self.inner.lock_state();
-        if !ControllerInner::token_is_current(&state, token)
-            || token.kind != InteractiveEditKind::Scrub
-        {
+        if !ControllerInner::is_active_scrub(&state, token) {
             return;
         }
         let transport = &self.inner.transport;
@@ -776,9 +766,7 @@ impl PreviewController {
         final_time_us: Option<TimeUs>,
         resume_playback: bool,
     ) {
-        if !ControllerInner::token_is_current(state, token)
-            || token.kind != InteractiveEditKind::Scrub
-        {
+        if !ControllerInner::is_active_scrub(state, token) {
             return;
         }
         if let Some(time_us) = final_time_us {
@@ -886,14 +874,6 @@ impl Drop for PreviewController {
     }
 }
 
-fn project_is_empty(project: &Project) -> bool {
-    project
-        .timeline
-        .tracks
-        .iter()
-        .all(|track| track.clips.is_empty())
-}
-
 fn scrub_timer_loop(weak: &Weak<ControllerInner>) {
     let Some(inner) = weak.upgrade() else {
         return;
@@ -969,6 +949,8 @@ fn scrub_timer_loop(weak: &Weak<ControllerInner>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::pause;
+    use crate::test_support::wait_until;
     use crate::{PreviewFrame, PreviewRenderer};
     use kerframe_core::{CanvasSettings, Clip, ClipId, TextClipData, Track, TrackId, TrackKind};
     use kerframe_render::RgbaFrame;
@@ -1140,7 +1122,7 @@ mod tests {
         assert!(controller.is_interactive_scrub());
         assert!(controller.has_pending_scrub_debounce());
         assert!(
-            crate::test_support::wait_until(
+            wait_until(
                 || !controller.is_interactive_scrub(),
                 Duration::from_secs(2)
             ),
@@ -1149,7 +1131,7 @@ mod tests {
         assert!(!controller.is_interactive_scrub());
         assert!(!controller.has_pending_scrub_debounce());
         assert!(
-            crate::test_support::wait_until(
+            wait_until(
                 || renders
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -1186,7 +1168,7 @@ mod tests {
         assert!(!controller.has_pending_scrub_debounce());
         assert!(!controller.is_interactive_scrub());
         assert!(
-            crate::test_support::wait_until(
+            wait_until(
                 || renders
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -1205,7 +1187,7 @@ mod tests {
             1,
             "cancel must submit one exact frame"
         );
-        crate::test_support::pause(Duration::from_millis(80));
+        pause(Duration::from_millis(80));
         let entries = renders
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1378,7 +1360,7 @@ mod tests {
         assert!(!requests[0].interactive_scrub);
         assert_eq!(requests[0].playhead_us, 400_000);
         drop(requests);
-        crate::test_support::pause(Duration::from_millis(10));
+        pause(Duration::from_millis(10));
         assert!(
             transport.take_test_command_log().is_empty(),
             "gate stays closed until the exact frame completes"
@@ -1388,7 +1370,7 @@ mod tests {
             .complete
             .store(true, std::sync::atomic::Ordering::Release);
         assert!(
-            crate::test_support::wait_until(
+            wait_until(
                 || !controller.is_preroll_waiting(),
                 Duration::from_millis(500)
             ),
@@ -1446,7 +1428,7 @@ mod tests {
             "reverse preroll at zero must arm at the normalized end: {commands:?}"
         );
         assert!(
-            crate::test_support::wait_until(
+            wait_until(
                 || renders
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -1491,7 +1473,7 @@ mod tests {
         controller.toggle_playback();
         assert!(controller.is_preroll_waiting());
         assert!(
-            crate::test_support::wait_until(
+            wait_until(
                 || !controller.is_preroll_waiting(),
                 Duration::from_millis(500)
             ),

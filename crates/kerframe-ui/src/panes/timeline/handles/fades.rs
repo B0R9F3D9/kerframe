@@ -204,11 +204,7 @@ impl TimelineProgram<'_> {
         let fade_color = n.keyframe_diamond.to_iced();
         for (track_index, track) in project.timeline.tracks.iter().enumerate() {
             let (clip_top, clip_bottom) = g.clip_vertical_range(track_index);
-            if clip_bottom <= 0.0
-                || clip_top >= frame.height()
-                || track.locked
-                || self.locked_tracks.contains(&track.id)
-            {
+            if clip_bottom <= 0.0 || clip_top >= frame.height() || self.is_track_locked(track) {
                 continue;
             }
             let top = clip_top + 1. * scale;

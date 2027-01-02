@@ -1,6 +1,7 @@
 //! Splitter widgets and shared shell layout helpers.
 
 use crate::app::{App, Message, PanelKind, SplitterKind};
+use crate::panes::timeline::RULER_HEIGHT;
 use crate::protocol::ui_layout::PANEL_HEADER_HEIGHT;
 use crate::protocol::ui_layout::UiLayout;
 use iced::advanced::layout::{self, Layout};
@@ -359,7 +360,7 @@ impl App {
             .iter()
             .map(|t| self.track_height(&t.id))
             .sum();
-        let full = rows + crate::panes::timeline::RULER_HEIGHT + FOOTER_HEIGHT;
+        let full = rows + RULER_HEIGHT + FOOTER_HEIGHT;
         if (0.0..=style::CONTROL_HEIGHT).contains(&(full - layout.timeline_height_px)) {
             layout.timeline_height_px = full;
             layout.clamp_for_viewport(viewport_width, viewport_height);

@@ -251,10 +251,7 @@ impl TimelineMediaState {
             if filmstrip_instances.len() >= MAX_FILMSTRIP_SLOTS_TOTAL {
                 continue;
             }
-            if !matches!(
-                item.asset_kind,
-                kerframe_core::AssetKind::Video | kerframe_core::AssetKind::Image
-            ) {
+            if !item.asset_kind.supports_filmstrip() {
                 continue;
             }
             let plans = filmstrip_slot_plans(

@@ -1,5 +1,7 @@
 use crate::app::App;
 use crate::app::tests::test_app_with_project;
+use crate::app::tests::test_renderer;
+use crate::panes::browser::Event;
 use crate::panes::browser::list::CardListModel;
 use crate::panes::browser::list::CardListWidget;
 use crate::panes::browser::media_panel::*;
@@ -98,12 +100,8 @@ fn table_mode_sorts_assets_by_size_and_keeps_columns_hit_testable()
     let temp = tempfile::tempdir()?;
     let mut app = test_app_with_project(Project::new(kerframe_core::CanvasSettings::default()))?;
     seed_table_assets(&mut app, temp.path())?;
-    let _ = app
-        .browser
-        .handle_event(crate::panes::browser::Event::MediaView(ViewMode::Table));
-    let _ = app
-        .browser
-        .handle_event(crate::panes::browser::Event::MediaSort(1));
+    let _ = app.browser.handle_event(Event::MediaView(ViewMode::Table));
+    let _ = app.browser.handle_event(Event::MediaSort(1));
     let rows = app
         .browser
         .build_media_rows(&app.snapshot, Some(temp.path()), 2);
@@ -144,7 +142,7 @@ fn table_mode_sorts_assets_by_size_and_keeps_columns_hit_testable()
             assert!(model.thumb_rect(row, 0, 320.0).is_none());
         }
     }
-    let mut renderer = crate::app::tests::test_renderer()?;
+    let mut renderer = test_renderer()?;
     let widget = CardListWidget::new(
         model,
         std::sync::Arc::clone(&app.browser.cards),

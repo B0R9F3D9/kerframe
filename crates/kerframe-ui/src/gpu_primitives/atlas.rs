@@ -52,16 +52,15 @@ impl Default for ThumbnailAtlas {
 impl ThumbnailAtlas {
     #[must_use]
     pub fn new() -> Self {
-        let columns = ATLAS_SIZE / ATLAS_TILE_WIDTH;
-        let rows = ATLAS_SIZE / ATLAS_TILE_HEIGHT;
+        let columns = Self::columns();
+        let rows = Self::rows();
         Self::with_capacity((columns * rows) as usize)
     }
 
     /// Creates an atlas that uses only the first `capacity` slots of the shared 2048×2048 texture.
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
-        let max_capacity =
-            ((ATLAS_SIZE / ATLAS_TILE_WIDTH) * (ATLAS_SIZE / ATLAS_TILE_HEIGHT)) as usize;
+        let max_capacity = (Self::columns() * Self::rows()) as usize;
         let capacity = capacity.clamp(1, max_capacity.max(1));
         Self {
             slots: (0..capacity)

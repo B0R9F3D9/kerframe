@@ -1,5 +1,6 @@
 //! Clip content, time remapping, text and audio parameters.
 
+use crate::animation::trim_audio_volume_end;
 use serde::{Deserialize, Serialize};
 
 use crate::animation::Animated;
@@ -16,6 +17,16 @@ use crate::time::{TimeUs, scale_time_us};
 pub enum TrimEdge {
     Start,
     End,
+}
+
+impl TrimEdge {
+    #[must_use]
+    pub fn clip_time(self, clip: &Clip) -> TimeUs {
+        match self {
+            Self::Start => clip.timeline_start,
+            Self::End => clip.timeline_end(),
+        }
+    }
 }
 
 /// Upper bound accepted for `Constant.speed` and `SpeedCurve` knots to keep time arithmetic finite.
@@ -239,7 +250,7 @@ impl AudioParams {
     #[must_use]
     pub fn trimmed_end(&self, new_duration_us: TimeUs) -> Self {
         Self {
-            volume: crate::animation::trim_audio_volume_end(&self.volume, new_duration_us),
+            volume: trim_audio_volume_end(&self.volume, new_duration_us),
             ..self.clone()
         }
     }

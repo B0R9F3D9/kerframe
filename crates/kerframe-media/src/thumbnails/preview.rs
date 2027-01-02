@@ -1,5 +1,12 @@
 //! Strict I-frame keyframe decoding, tile rendering and preview frame extraction.
 
+use crate::ffmpeg_util::corrupt_frame;
+use crate::ffmpeg_util::frame_raw_pts;
+use crate::ffmpeg_util::packet_is_keyframe;
+use crate::ffmpeg_util::sane_time_base;
+use crate::ffmpeg_util::stream_base_us;
+use crate::index::video_stream;
+use kerframe_core::geometry::rotation_quarters;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -11,12 +18,9 @@ use rsmpeg::error::RsmpegError;
 use rsmpeg::ffi;
 
 use crate::contract::MediaError;
-use crate::index::select_video_stream;
+
 use crate::paths::open_media_input;
-use crate::util::{
-    base_stream_ts, container_base_us, normalized_pts_us, seek_target_ts, stream_start_us,
-    stream_ts_to_us, tick_us,
-};
+use crate::util::{base_stream_ts, normalized_pts_us, seek_target_ts, stream_ts_to_us, tick_us};
 use crate::video::frame_convert::RgbaScaler;
 use crate::video::hwaccel::open_cpu_video_decoder_single_thread;
 
@@ -70,13 +74,7 @@ impl KeyframeDecoder {
             video_delay,
         ) = {
             let streams = format.streams();
-            let picked = match requested_stream {
-                Some(wanted) => streams.iter().find(|stream| {
-                    u32::try_from(stream.index).ok() == Some(wanted)
-                        && stream.codecpar().codec_type == ffi::AVMEDIA_TYPE_VIDEO
-                }),
-                None => select_video_stream(streams),
-            };
+            let picked = video_stream(streams, requested_stream);
             let Some(stream) = picked else {
                 return Err(MediaError::Decode(format!(
                     "{} has no matching video stream",
@@ -84,13 +82,7 @@ impl KeyframeDecoder {
                 )));
             };
             let time_base = sane_time_base(stream.time_base);
-            let starts_us: Vec<Option<TimeUs>> = streams
-                .iter()
-                .map(|candidate| {
-                    stream_start_us(candidate.start_time, sane_time_base(candidate.time_base))
-                })
-                .collect();
-            let base_us = container_base_us(format_start_time, starts_us);
+            let base_us = stream_base_us(format_start_time, streams);
             let base_ts = base_stream_ts(base_us, time_base);
             let stream_start_ts = if stream.start_time != ffi::AV_NOPTS_VALUE {
                 stream.start_time
@@ -232,7 +224,7 @@ impl KeyframeDecoder {
                     "thumbnail keyframe scan exceeded packet budget".to_owned(),
                 ));
             }
-            if i64::from(packet.flags) & i64::from(ffi::AV_PKT_FLAG_KEY) == 0 {
+            if !packet_is_keyframe(packet.flags) {
                 continue;
             }
             let packet_pts = packet_timestamp_us(&packet, &self.stream);
@@ -304,7 +296,7 @@ impl KeyframeDecoder {
         color: ColorMetadata,
         rotation_deg: i32,
     ) -> Result<Option<Vec<u8>>, MediaError> {
-        if frame.flags & (ffi::AV_FRAME_FLAG_CORRUPT as i32) != 0 || frame.decode_error_flags != 0 {
+        if corrupt_frame(frame) {
             tracing::warn!(
                 pts_us = expected_pts_us,
                 "thumbnail frame reported corrupt flags; skipping"
@@ -374,7 +366,7 @@ impl KeyframeDecoder {
         color: ColorMetadata,
         rotation_deg: i32,
     ) -> Result<Vec<u8>, MediaError> {
-        if frame.flags & (ffi::AV_FRAME_FLAG_CORRUPT as i32) != 0 || frame.decode_error_flags != 0 {
+        if corrupt_frame(frame) {
             tracing::warn!("thumbnail image frame reported corrupt flags; skipping");
             return Err(MediaError::Decode(
                 "thumbnail image frame marked corrupt".to_owned(),
@@ -407,17 +399,6 @@ impl KeyframeDecoder {
     }
 }
 
-fn sane_time_base(time_base: AVRational) -> AVRational {
-    if time_base.num <= 0 || time_base.den <= 0 {
-        AVRational {
-            num: 1,
-            den: 1_000_000,
-        }
-    } else {
-        time_base
-    }
-}
-
 fn packet_timestamp_us(packet: &AVPacket, stream: &DecoderStreamInfo) -> Option<TimeUs> {
     let timestamp = if packet.pts != ffi::AV_NOPTS_VALUE {
         packet.pts
@@ -431,25 +412,11 @@ fn packet_timestamp_us(packet: &AVPacket, stream: &DecoderStreamInfo) -> Option<
 }
 
 fn frame_timestamp_us(frame: &AVFrame, stream: &DecoderStreamInfo, fallback: TimeUs) -> TimeUs {
-    let raw = if frame.best_effort_timestamp != ffi::AV_NOPTS_VALUE {
-        frame.best_effort_timestamp
-    } else {
-        frame.pts
-    };
+    let raw = frame_raw_pts(frame);
     if raw == ffi::AV_NOPTS_VALUE {
         fallback
     } else {
         normalized_pts_us(stream_ts_to_us(raw, stream.time_base), stream.base_us)
-    }
-}
-
-fn rotation_quarters(rotation_deg: i32) -> u32 {
-    let degrees = rotation_deg.rem_euclid(360);
-    match degrees {
-        45..=134 => 1,
-        135..=224 => 2,
-        225..=315 => 3,
-        _ => 0,
     }
 }
 
@@ -693,7 +660,7 @@ impl KeyframeDecoder {
             if packet.stream_index != self.stream.index {
                 continue;
             }
-            if fast && i64::from(packet.flags) & i64::from(ffi::AV_PKT_FLAG_KEY) == 0 {
+            if fast && !packet_is_keyframe(packet.flags) {
                 continue;
             }
             let mut retries = 0u8;
@@ -783,10 +750,6 @@ impl KeyframeDecoder {
         }
         Ok((valid, false))
     }
-}
-
-fn corrupt_frame(frame: &AVFrame) -> bool {
-    frame.flags & (ffi::AV_FRAME_FLAG_CORRUPT as i32) != 0 || frame.decode_error_flags != 0
 }
 
 #[cfg(test)]

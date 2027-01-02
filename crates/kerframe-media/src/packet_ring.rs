@@ -9,6 +9,8 @@
     reason = "cloning FFmpeg AVPacket headers and packet cache access require verified FFI in kerframe-media"
 )]
 
+use crate::ffmpeg_util::packet_is_keyframe;
+use crate::ffmpeg_util::sane_time_base;
 use std::cmp::Reverse;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -25,7 +27,7 @@ use rustc_hash::FxHashMap;
 
 use crate::contract::MediaError;
 use crate::paths::{
-    SourceFingerprint, fingerprint_file, open_media_input_with_scrub, resolve_asset_file_in,
+    SourceFingerprint, fingerprint_file, open_media_input_with_scrub, resolve_asset_or_offline,
 };
 use crate::util::{
     base_stream_ts, container_base_us, normalized_pts_us, seek_target_ts, stream_start_us,
@@ -231,7 +233,19 @@ impl Drop for RingState {
     }
 }
 
+impl CachedPacket {
+    fn pts_at_or_before(&self, limit: TimeUs) -> bool {
+        self.pts_us.is_some_and(|pts| pts <= limit)
+    }
+}
+
 impl RingState {
+    fn extend_span(spans: &mut FxHashMap<i32, (TimeUs, TimeUs)>, stream: i32, pts: TimeUs) {
+        let span = spans.entry(stream).or_insert((pts, pts));
+        span.0 = span.0.min(pts);
+        span.1 = span.1.max(pts);
+    }
+
     fn clear_cache(&mut self) {
         self.cache.clear();
         self.budget
@@ -247,12 +261,7 @@ impl RingState {
         self.stream_spans.clear();
         for cached in &self.cache {
             if let Some(pts) = cached.pts_us {
-                let span = self
-                    .stream_spans
-                    .entry(cached.stream_index)
-                    .or_insert((pts, pts));
-                span.0 = span.0.min(pts);
-                span.1 = span.1.max(pts);
+                Self::extend_span(&mut self.stream_spans, cached.stream_index, pts);
             }
         }
     }
@@ -284,7 +293,7 @@ impl RingState {
                     .iter()
                     .filter(|cached| {
                         cached.key
-                            && cached.pts_us.is_some_and(|pts| pts <= cutoff)
+                            && cached.pts_at_or_before(cutoff)
                             && self
                                 .streams
                                 .get(&cached.stream_index)
@@ -367,9 +376,7 @@ impl RingState {
             ));
         }
         if let Some(pts) = pts_us {
-            let span = self.stream_spans.entry(stream_index).or_insert((pts, pts));
-            span.0 = span.0.min(pts);
-            span.1 = span.1.max(pts);
+            Self::extend_span(&mut self.stream_spans, stream_index, pts);
         }
         self.cache_bytes = self.cache_bytes.saturating_add(size);
         self.cache.push_back(CachedPacket {
@@ -390,7 +397,7 @@ impl RingState {
             .filter(|cached| {
                 cached.stream_index == stream_index
                     && cached.key
-                    && cached.pts_us.is_some_and(|pts| pts <= ceiling)
+                    && cached.pts_at_or_before(ceiling)
             })
             .filter_map(|cached| cached.pts_us)
             .max()
@@ -888,7 +895,7 @@ impl SharedPacketRing {
             let index = packet.stream_index;
             let packet_timing = state.streams.get(&index).copied().unwrap_or(timing);
             let pts_us = packet_timing.pts_us(&packet);
-            let key = i64::from(packet.flags) & i64::from(ffi::AV_PKT_FLAG_KEY) != 0;
+            let key = packet_is_keyframe(packet.flags);
             let packet_pts = pts_us;
             state
                 .push_packet(&mut prefix, packet, index, pts_us, key)
@@ -972,7 +979,7 @@ impl SharedPacketRing {
                 let index = packet.stream_index;
                 let packet_timing = state.streams.get(&index).copied().unwrap_or(timing);
                 let pts_us = packet_timing.pts_us(&packet);
-                let key = i64::from(packet.flags) & i64::from(ffi::AV_PKT_FLAG_KEY) != 0;
+                let key = packet_is_keyframe(packet.flags);
                 state
                     .push_packet(&mut prefix, packet, index, pts_us, key)
                     .inspect_err(|_| self.publish_cache_span(state))?;
@@ -1052,7 +1059,7 @@ fn cached_range(
         stream_packets
             .iter()
             .enumerate()
-            .filter(|(_, cached)| cached.key && cached.pts_us.is_some_and(|pts| pts <= ceiling))
+            .filter(|(_, cached)| cached.key && cached.pts_at_or_before(ceiling))
             .max_by_key(|(_, cached)| cached.pts_us)
             .map(|(index, _)| index)
             .or_else(|| stream_packets.iter().position(|cached| cached.key))
@@ -1063,7 +1070,7 @@ fn cached_range(
         stream_packets
             .iter()
             .enumerate()
-            .filter(|(_, cached)| cached.pts_us.is_some_and(|pts| pts <= ceiling))
+            .filter(|(_, cached)| cached.pts_at_or_before(ceiling))
             .max_by_key(|(_, cached)| cached.pts_us)
             .map(|(index, _)| index.saturating_sub(2))
             .unwrap_or(0)
@@ -1121,17 +1128,6 @@ fn clone_packet(packet: &AVPacket) -> Result<AVPacket, MediaError> {
         .ok_or_else(|| MediaError::Other("failed to clone cached AVPacket".to_owned()))?;
     // SAFETY: non-null pointer just returned by FFmpeg's av_packet_clone as a new owned packet.
     Ok(unsafe { AVPacket::from_raw(ptr) })
-}
-
-fn sane_time_base(time_base: AVRational) -> AVRational {
-    if time_base.num <= 0 || time_base.den <= 0 {
-        AVRational {
-            num: 1,
-            den: 1_000_000,
-        }
-    } else {
-        time_base
-    }
 }
 
 /// LRU cache of shared `(AssetId, time_cluster)` readers.
@@ -1265,8 +1261,7 @@ impl SharedPacketRingCache {
         project_dir: Option<&Path>,
         target_us: TimeUs,
     ) -> Result<Arc<SharedPacketRing>, MediaError> {
-        let path = resolve_asset_file_in(asset, project_dir)
-            .ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))?;
+        let path = resolve_asset_or_offline(asset, project_dir)?;
         self.ring_for(&asset.id, &path, target_us)
     }
 

@@ -1,3 +1,10 @@
+use super::SilentClock;
+use super::pack_rate;
+use super::transport_monotonic_ns;
+use super::transport_now_ns;
+use super::unpack_rate;
+use crate::test_support::deadline as test_deadline;
+use crate::test_support::pause;
 use std::time::Duration;
 
 use super::{Transport, TransportPlaybackEvent};
@@ -13,7 +20,7 @@ fn loop_reanchors_silent_transport() {
     t.toggle_loop();
     t.play();
     assert_eq!(t.anchor_us(), 10000);
-    crate::test_support::pause(Duration::from_millis(4));
+    pause(Duration::from_millis(4));
     assert_eq!(t.playhead_us(), 10000);
     assert!(t.is_playing());
 }
@@ -59,7 +66,7 @@ fn loop_wrap_pending_guard_prevents_command_spam() {
         .store(Some(std::sync::Arc::new((10_000, 30_000))));
     transport.toggle_loop();
     transport.play();
-    crate::test_support::pause(Duration::from_millis(35));
+    pause(Duration::from_millis(35));
     assert_eq!(transport.player_position(), 10_000);
     let wrapped_command = transport.expected_command_id.load(Ordering::Acquire);
     assert_eq!(
@@ -110,7 +117,7 @@ fn seek_clamps_and_play_pause_end_events_update_anchor_and_status() {
     assert!(transport.is_playing());
     let sample = transport.snapshot();
     assert!(sample.is_some_and(|sample| sample.playing));
-    crate::test_support::pause(Duration::from_millis(12));
+    pause(Duration::from_millis(12));
     transport.pause();
     assert!(!transport.is_playing());
     assert!(transport.anchor_us() >= 500_000);
@@ -138,13 +145,13 @@ fn silent_playback_reaches_timeline_end_and_reports_end_once() {
     let transport = Transport::new(None, None, 2_000);
     transport.play();
     assert!(transport.is_playing());
-    let deadline = crate::test_support::deadline(Duration::from_secs(2));
+    let deadline = test_deadline(Duration::from_secs(2));
     while transport.is_playing() {
         let _ = transport.playhead_us();
         if deadline.expired() {
             break;
         }
-        crate::test_support::pause(Duration::from_millis(2));
+        pause(Duration::from_millis(2));
     }
     assert!(!transport.is_playing());
     assert_eq!(transport.anchor_us(), 2_000);
@@ -195,7 +202,7 @@ fn waiting_is_remembered_while_paused_repeated_waiting_keeps_silent_time_and_dev
     // Playback starts a silent clock from the new anchor and current Instant.
     transport.play();
     assert!(transport.is_playing());
-    crate::test_support::pause(Duration::from_millis(25));
+    pause(Duration::from_millis(25));
     let before_waiting = transport.playhead_us();
     assert!(before_waiting >= 300_000);
     // Repeated Waiting does not reset or rewind the silent timeline.
@@ -205,7 +212,7 @@ fn waiting_is_remembered_while_paused_repeated_waiting_keeps_silent_time_and_dev
         after_waiting >= before_waiting,
         "repeated Waiting must not reset silent time"
     );
-    crate::test_support::pause(Duration::from_millis(15));
+    pause(Duration::from_millis(15));
     assert!(transport.playhead_us() > after_waiting);
     // Device becoming available while playing updates status without jumping time backwards
     // or clearing playback.
@@ -316,7 +323,7 @@ fn worker_disconnect_keeps_playback_on_silent_clock_without_resetting_time() {
     let transport = Transport::new(None, None, 2_000_000);
     transport.seek(100_000);
     transport.play();
-    crate::test_support::pause(Duration::from_millis(20));
+    pause(Duration::from_millis(20));
     let before = transport.playhead_us();
     let command = transport
         .expected_command_id
@@ -341,7 +348,7 @@ fn worker_disconnect_keeps_playback_on_silent_clock_without_resetting_time() {
         after >= before,
         "disconnect must not rewind silent playback"
     );
-    crate::test_support::pause(Duration::from_millis(15));
+    pause(Duration::from_millis(15));
     assert!(transport.playhead_us() > after);
 }
 
@@ -353,9 +360,9 @@ fn silent_end_event_wakes_without_playhead_polling_and_uses_unified_status()
     let deadline = transport.silent_end_deadline_ns();
     assert!(deadline.is_some());
     // Drive the same code path the event stream timer uses; no playhead polling occurs.
-    let deadline = crate::test_support::deadline(Duration::from_secs(2));
+    let deadline = test_deadline(Duration::from_secs(2));
     loop {
-        let now = super::transport_monotonic_ns();
+        let now = transport_monotonic_ns();
         if transport
             .silent_end_deadline_ns()
             .is_some_and(|value| value <= now)
@@ -366,7 +373,7 @@ fn silent_end_event_wakes_without_playhead_polling_and_uses_unified_status()
         if deadline.expired() {
             return Err("silent end deadline did not fire".into());
         }
-        crate::test_support::pause(Duration::from_millis(1));
+        pause(Duration::from_millis(1));
     }
     assert!(!transport.is_playing());
     let event = transport
@@ -393,7 +400,7 @@ fn source_fault_and_worker_stop_events_are_tagged_and_do_not_overwrite_fault_sta
     let session_id = playback.session_id();
     let transport = Transport::new(Some(playback), None, 1_000_000);
     transport.seek(375_000);
-    let deadline = crate::test_support::deadline(Duration::from_secs(2));
+    let deadline = test_deadline(Duration::from_secs(2));
     let fault = loop {
         if let Some(envelope) = transport.try_tagged_playback_event()
             && let PlaybackEvent::Fault(_) = envelope.event
@@ -403,7 +410,7 @@ fn source_fault_and_worker_stop_events_are_tagged_and_do_not_overwrite_fault_sta
         if deadline.expired() {
             return Err("source failure Fault event was not delivered".into());
         }
-        crate::test_support::pause(Duration::from_millis(2));
+        pause(Duration::from_millis(2));
     };
     assert_eq!(fault.session_id, session_id);
     let item = TransportPlaybackEvent::from_envelope(fault);
@@ -412,7 +419,7 @@ fn source_fault_and_worker_stop_events_are_tagged_and_do_not_overwrite_fault_sta
     assert!(transport.status_text().contains("Audio fault:"));
     assert!(transport.status_text().contains("test source failure"));
     assert_eq!(transport.playhead_us(), 375_000);
-    let deadline = crate::test_support::deadline(Duration::from_secs(2));
+    let deadline = test_deadline(Duration::from_secs(2));
     // Stale synthetic silent/worker-stop events from another session or command must not
     // mutate this session's status/playback state.
     let stale_silent = TransportPlaybackEvent {
@@ -440,7 +447,7 @@ fn source_fault_and_worker_stop_events_are_tagged_and_do_not_overwrite_fault_sta
         if deadline.expired() {
             return Err("worker-stopped event was not produced".into());
         }
-        crate::test_support::pause(Duration::from_millis(2));
+        pause(Duration::from_millis(2));
     };
     assert!(stopped.worker_stopped);
     assert!(!transport.apply_transport_event(stopped));
@@ -567,7 +574,7 @@ fn silent_end_cancels_pending_audio_and_rejects_late_device_notice()
     let stopped_id = transport.expected_command_id.load(Ordering::Acquire);
     release.send(())?;
     assert_ne!(playing_id, stopped_id);
-    let deadline = crate::test_support::deadline(Duration::from_secs(2));
+    let deadline = test_deadline(Duration::from_secs(2));
     loop {
         if let Some(snapshot) = sync.try_clock_snapshot()
             && snapshot.command_id == stopped_id
@@ -579,7 +586,7 @@ fn silent_end_cancels_pending_audio_and_rejects_late_device_notice()
         if deadline.expired() {
             return Err("worker did not acknowledge silent EOF".into());
         }
-        crate::test_support::pause(Duration::from_millis(2));
+        pause(Duration::from_millis(2));
     }
     transport.apply_transport_event(TransportPlaybackEvent {
         event: PlaybackEvent::Device {
@@ -697,7 +704,7 @@ fn consecutive_seeks_to_same_position_get_distinct_command_ids() {
 
 #[test]
 fn silent_clock_applies_signed_shuttle_rates_without_wall_clock() {
-    let clock = |rate: ShuttleRate| super::SilentClock {
+    let clock = |rate: ShuttleRate| SilentClock {
         command_id: 1,
         anchor_us: 5_000_000,
         origin_ns: 1_000_000_000,
@@ -714,11 +721,11 @@ fn silent_clock_applies_signed_shuttle_rates_without_wall_clock() {
     assert_eq!(paused.position_at(9_000_000_000), 5_000_000);
 }
 
-fn make_silent_clock(anchor_us: i64, rate: ShuttleRate) -> super::SilentClock {
-    super::SilentClock {
+fn make_silent_clock(anchor_us: i64, rate: ShuttleRate) -> SilentClock {
+    SilentClock {
         command_id: 0,
         anchor_us,
-        origin_ns: super::transport_now_ns(),
+        origin_ns: transport_now_ns(),
         rate,
         last_us: std::sync::atomic::AtomicI64::new(anchor_us),
         confirmed: std::sync::atomic::AtomicBool::new(false),
@@ -847,7 +854,7 @@ fn seek_preserving_playback_falls_back_to_normal_when_stored_rate_is_paused() {
     assert!(transport.is_playing());
     transport
         .rate
-        .store(super::pack_rate(ShuttleRate::PAUSED), Ordering::Release);
+        .store(pack_rate(ShuttleRate::PAUSED), Ordering::Release);
     transport.seek_preserving_playback(250_000);
     assert!(transport.is_playing());
     assert_eq!(
@@ -866,7 +873,7 @@ fn packed_shuttle_rate_roundtrips_fractional_values() {
         ShuttleRate::new(3, 2).unwrap(),
         ShuttleRate::new(-8, 1).unwrap(),
     ] {
-        assert_eq!(super::unpack_rate(super::pack_rate(rate)), rate);
+        assert_eq!(unpack_rate(pack_rate(rate)), rate);
     }
 }
 
@@ -894,6 +901,6 @@ fn stale_test_tone_stop_cannot_invalidate_active_playback_clock() {
     assert!(transport.is_playing());
 
     let before = transport.playhead_us();
-    crate::test_support::pause(Duration::from_millis(5));
+    pause(Duration::from_millis(5));
     assert!(transport.playhead_us() > before);
 }

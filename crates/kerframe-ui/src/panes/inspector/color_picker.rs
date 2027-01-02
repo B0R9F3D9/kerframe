@@ -1,5 +1,7 @@
 //! Inspector-side color picker integration: previews, commits, targeted edits and overlays.
 
+use crate::protocol::ui_layout::TOP_MENU_BAR_HEIGHT;
+use kerframe_design::widgets::color_picker::clamp_unit;
 use std::sync::Arc;
 
 use iced::{Element, Fill, Task};
@@ -17,6 +19,10 @@ use kerframe_design::widgets::color_picker::{
     popover_geometry,
 };
 use kerframe_session::playback::preview_control::{ActiveInteractiveEdit, InteractiveEditKind};
+
+fn normalized_color(project: &Project, target: &ColorPickerTarget) -> Option<Rgba> {
+    hex_color_for(project, target).map(|value| normalize_target_color(target, value))
+}
 
 impl ColorPickerTarget {
     #[must_use]
@@ -89,14 +95,6 @@ fn same_hsva(left: Hsva, right: Hsva) -> bool {
         && (left.s - right.s).abs() <= 1e-4
         && (left.v - right.v).abs() <= 1e-4
         && (left.a - right.a).abs() <= 1e-4
-}
-
-fn clamp_unit(value: f32) -> f32 {
-    if value.is_finite() {
-        value.clamp(0.0, 1.0)
-    } else {
-        0.0
-    }
 }
 
 fn sanitize_hsva(hsva: Hsva, show_alpha: bool) -> Hsva {
@@ -297,8 +295,7 @@ fn apply_picker_color(host: &mut impl InspectorHost, hsva: Hsva, gesture: bool) 
         });
         (target, color)
     };
-    let current = hex_color_for(host.insp_snapshot().project(), &target)
-        .map(|value| normalize_target_color(&target, value));
+    let current = normalized_color(host.insp_snapshot().project(), &target);
     if current.is_some_and(|existing| same_rgba(existing, color)) {
         return false;
     }
@@ -334,8 +331,7 @@ fn finish_picker_drag(host: &mut impl InspectorHost, hsva: Hsva) {
     } else {
         final_hsva.with_alpha(1.0).to_rgba()
     });
-    let current = hex_color_for(host.insp_snapshot().project(), &target)
-        .map(|value| normalize_target_color(&target, value));
+    let current = normalized_color(host.insp_snapshot().project(), &target);
     let changed = current.is_none_or(|existing| !same_rgba(existing, final_color));
     if let Some(token) = token {
         host.insp_preview_controller()
@@ -581,8 +577,7 @@ fn picker_open(
 
 fn picker_reset(host: &mut impl InspectorHost, target: &ColorPickerTarget) -> Task<Message> {
     let color = normalize_target_color(target, target.default_color());
-    let current = hex_color_for(host.insp_snapshot().project(), target)
-        .map(|value| normalize_target_color(target, value));
+    let current = normalized_color(host.insp_snapshot().project(), target);
     if !current.is_some_and(|existing| same_rgba(existing, color))
         && let Some(command) = color_command(host.insp_snapshot().project(), target, color)
     {
@@ -695,7 +690,7 @@ pub(crate) fn color_picker_overlay<'a>(
         } else {
             size.width - layout.inspector_width_px * tokens.ui_scale
         };
-        let top_inset = (crate::protocol::ui_layout::TOP_MENU_BAR_HEIGHT + 6.0) * tokens.ui_scale;
+        let top_inset = (TOP_MENU_BAR_HEIGHT + 6.0) * tokens.ui_scale;
         let bottom_inset = (22.0 + 6.0) * tokens.ui_scale;
         let (origin, card_size) = popover_geometry(
             size,

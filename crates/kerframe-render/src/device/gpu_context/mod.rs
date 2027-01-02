@@ -1,5 +1,11 @@
 //! Unified render context shared by preview, export, MCP renders and headless tests.
 
+use super::diagnostics::gpu_details;
+use crate::SceneRenderOptions;
+use crate::limits::{validate_even_dimensions, validate_texture_size};
+use crate::pipeline::common::device_validation_for;
+use crate::scene::prepare_scene_with_override_and_options;
+use crate::still::{StillFormat, render_still_frame};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -75,7 +81,7 @@ pub struct GpuContext {
 
 impl GpuContext {
     pub fn diagnostics(&self) -> super::GpuDiagnosticDetails {
-        super::diagnostics::gpu_details(
+        gpu_details(
             &self.device,
             &self.info,
             self.nv12_storage_supported,
@@ -114,7 +120,7 @@ impl GpuContext {
             device_lost_handler,
         )?;
         let context = Self::from_render_device(device)?;
-        crate::pipeline::common::device_validation_for(context.device())?.share_with_ui();
+        device_validation_for(context.device())?.share_with_ui();
         Ok(context)
     }
 
@@ -262,7 +268,7 @@ impl GpuContext {
         width: u32,
         height: u32,
         preview_override: Option<&PreviewOverride>,
-        options: crate::SceneRenderOptions,
+        options: SceneRenderOptions,
         target_view: &wgpu::TextureView,
     ) -> Result<(u64, FrameTimings), RenderError> {
         if self.is_lost() {
@@ -275,7 +281,7 @@ impl GpuContext {
         let PreparedScene {
             layers,
             decode_time,
-        } = crate::scene::prepare_scene_with_override_and_options(
+        } = prepare_scene_with_override_and_options(
             project,
             time_us,
             provider,
@@ -314,20 +320,8 @@ impl GpuContext {
         width: u32,
         height: u32,
     ) -> Result<PlanarCopyLayout, RenderError> {
-        if width == 0 || height == 0 {
-            return Err(RenderError::InvalidConfig(format!(
-                "planar copy dimensions must be positive, got {width}x{height}"
-            )));
-        }
-        if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
-            return Err(RenderError::OddDimensions { width, height });
-        }
-        let max_dim = self.device.limits().max_texture_dimension_2d;
-        if width > max_dim || height > max_dim {
-            return Err(RenderError::InvalidConfig(format!(
-                "planar copy dimensions {width}x{height} exceed max_texture_dimension_2d {max_dim}"
-            )));
-        }
+        validate_even_dimensions(width, height, "planar copy")?;
+        validate_texture_size(width, height, &self.device.limits(), "planar copy")?;
         let supported = match format {
             PlanarPixelFormat::Nv12 => self.tier2_nv12_supported,
             PlanarPixelFormat::P010 => self.tier2_p010_supported,
@@ -488,15 +482,14 @@ impl GpuContext {
         })
     }
 
-    /// Renders and atomically writes a full-resolution PNG/JPEG on a paced blocking worker.
-    pub fn export_still_frame(
+    /// Renders and encodes a full-resolution PNG/JPEG on a paced blocking worker.
+    pub fn render_still_frame(
         &self,
         project: &Project,
         time_us: TimeUs,
         provider: &mut dyn FrameProvider,
-        path: &std::path::Path,
-        format: Option<crate::still::StillFormat>,
-    ) -> Result<crate::still::StillFrameResult, RenderError> {
+        format: StillFormat,
+    ) -> Result<Vec<u8>, RenderError> {
         if self.is_lost() {
             return Err(RenderError::DeviceLost(
                 "GPU device was lost before still frame export".to_owned(),
@@ -504,14 +497,13 @@ impl GpuContext {
         }
         let job = || {
             let compositor = Compositor::new(&self.device)?;
-            crate::still::export_still_frame(
+            render_still_frame(
                 &self.device,
                 &self.queue,
                 &compositor,
                 project,
                 time_us,
                 provider,
-                path,
                 format,
             )
         };
@@ -552,7 +544,7 @@ impl GpuContext {
             width,
             height,
             preview_override,
-            crate::SceneRenderOptions::default(),
+            SceneRenderOptions::default(),
         )
     }
 
@@ -565,7 +557,7 @@ impl GpuContext {
         width: u32,
         height: u32,
         preview_override: Option<&PreviewOverride>,
-        options: crate::SceneRenderOptions,
+        options: SceneRenderOptions,
     ) -> Result<RgbaFrame, RenderError> {
         let compositor = self
             .compositor

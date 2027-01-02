@@ -6,13 +6,22 @@ use crate::app::EditorOptions;
 use crate::app::MAX_COLOR_SPACE_ATTEMPTS;
 use crate::app::Message;
 use crate::app::PlaybackFactory;
+use crate::app::mcp_control::subscription::subscription as mcp_subscription;
 use crate::app::update;
 use crate::boot::gpu_runtime::DeviceLostHandler;
 use crate::boot::gpu_runtime::DeviceLostInfo;
 use crate::boot::gpu_runtime::DeviceLostMonitor;
 use crate::boot::gpu_runtime::GpuContextSlot;
 use crate::boot::gpu_runtime::install_gpu_hooks;
+#[cfg(target_os = "macos")]
+use crate::boot::platform::clear_shutdown;
+#[cfg(target_os = "macos")]
+use crate::boot::platform::install_shutdown;
+use crate::modals::command_palette;
 use crate::modals::export::ExportBridge;
+use crate::modals::settings::SettingsMessage;
+use crate::modals::settings::key_event;
+use crate::modals::settings::tabs::keymaps::effective_chord;
 use crate::panes::browser;
 use crate::panes::timeline::media::TimelineMediaService;
 use iced::Subscription;
@@ -148,25 +157,40 @@ impl std::hash::Hash for TimelineMediaSubscriptionKey {
 pub(crate) type TimelineMediaEventStream =
     std::pin::Pin<Box<dyn Stream<Item = ()> + Send + 'static>>;
 
+fn service_event_stream<S: Send + Sync + 'static>(
+    service: &Arc<S>,
+    subscribe: fn(&S) -> Arc<tokio::sync::Notify>,
+    take_wake: fn(&S) -> bool,
+) -> TimelineMediaEventStream {
+    let weak = Arc::downgrade(service);
+    Box::pin(iced::futures::stream::unfold(
+        weak,
+        move |weak| async move {
+            loop {
+                let service = weak.upgrade()?;
+                let notify = subscribe(&service);
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if take_wake(&service) {
+                    drop(service);
+                    return Some(((), weak));
+                }
+                drop(service);
+                notified.await;
+            }
+        },
+    ))
+}
+
 pub(crate) fn timeline_media_event_stream(
     key: &TimelineMediaSubscriptionKey,
 ) -> TimelineMediaEventStream {
-    let weak = Arc::downgrade(&key.0);
-    Box::pin(iced::futures::stream::unfold(weak, |weak| async move {
-        loop {
-            let service = weak.upgrade()?;
-            let notify = service.subscribe_notify();
-            let notified = notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if service.take_wake() {
-                drop(service);
-                return Some(((), weak));
-            }
-            drop(service);
-            notified.await;
-        }
-    }))
+    service_event_stream(
+        &key.0,
+        TimelineMediaService::subscribe_notify,
+        TimelineMediaService::take_wake,
+    )
 }
 
 pub(crate) fn timeline_media_event_subscription(
@@ -191,22 +215,11 @@ impl std::hash::Hash for BrowserCardsSubscriptionKey {
 pub(crate) fn browser_cards_event_stream(
     key: &BrowserCardsSubscriptionKey,
 ) -> TimelineMediaEventStream {
-    let weak = Arc::downgrade(&key.0);
-    Box::pin(iced::futures::stream::unfold(weak, |weak| async move {
-        loop {
-            let service = weak.upgrade()?;
-            let notify = service.subscribe_notify();
-            let notified = notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if service.take_wake() {
-                drop(service);
-                return Some(((), weak));
-            }
-            drop(service);
-            notified.await;
-        }
-    }))
+    service_event_stream(
+        &key.0,
+        browser::BrowserCardsService::subscribe_notify,
+        browser::BrowserCardsService::take_wake,
+    )
 }
 
 pub(crate) fn browser_cards_event_subscription(
@@ -369,7 +382,7 @@ pub(crate) fn run_application(
                 let layout = app.layout_writer.clone();
                 let settings = app.settings_writer.clone();
                 let slot = Arc::clone(&boot_gpu_slot);
-                crate::boot::platform::install_shutdown(move || {
+                install_shutdown(move || {
                     // A user-requested exit must never dispatch a pending recovery restart.
                     if let Some(context) = slot.current() {
                         context.begin_shutdown();
@@ -400,7 +413,7 @@ pub(crate) fn run_application(
         service.shutdown_thread();
     }
     #[cfg(target_os = "macos")]
-    crate::boot::platform::clear_shutdown();
+    clear_shutdown();
     finish_application_run(&gpu_slot, &device_lost_monitor, device_lost_handler);
     drop(hooks_guard);
     result
@@ -408,13 +421,7 @@ pub(crate) fn run_application(
 
 pub(crate) fn load_boot_assets() -> (Settings, ThemeRegistry) {
     let settings = kerframe_session::settings_io::load_or_default();
-    let mut registry = ThemeRegistry::builtin();
-    if let Some(dir) = kerframe_design::theme::user_themes_dir() {
-        for (path, error) in registry.load_user_dir(&dir) {
-            tracing::warn!(path = %path.display(), %error, "skipping user theme");
-        }
-    }
-    (settings, registry)
+    (settings, App::load_theme_registry())
 }
 
 /// Runs the native Kerframe editor window on the `iced_wgpu` backend.
@@ -682,7 +689,7 @@ impl App {
             self.mcp_bridge
                 .as_ref()
                 .map_or_else(Subscription::none, |bridge| {
-                    crate::app::mcp_control::subscription::subscription(bridge).map(Message::Mcp)
+                    mcp_subscription(bridge).map(Message::Mcp)
                 }),
             self.hud_subscription(),
         ];
@@ -701,9 +708,8 @@ impl App {
                 .as_ref()
                 .is_some_and(|a| a.probes_running || a.cache_loading)
             {
-                iced::time::every(Duration::from_millis(100)).map(|_| {
-                    Message::Settings(crate::modals::settings::SettingsMessage::LoadingFrame)
-                })
+                iced::time::every(Duration::from_millis(100))
+                    .map(|_| Message::Settings(SettingsMessage::LoadingFrame))
             } else {
                 Subscription::none()
             },
@@ -723,27 +729,19 @@ impl App {
                     None
                 }
             })
-            .with(
-                crate::modals::settings::tabs::keymaps::effective_chord(
-                    &self.settings,
-                    "command_palette",
-                )
-                .unwrap_or_default(),
-            )
+            .with(effective_chord(&self.settings, "command_palette").unwrap_or_default())
             .filter_map(|(toggle, event)| {
-                crate::modals::command_palette::key(event, &toggle).map(Message::Palette)
+                command_palette::key(event, &toggle).map(Message::Palette)
             })
         } else if let Some(modal) = &self.settings_modal {
             if modal.keymap_editing.is_some() || modal.keymap_search_recording {
                 iced::event::listen_with(|event, _, _| {
-                    crate::modals::settings::key_event(event, false).map(Message::Settings)
+                    key_event(event, false).map(Message::Settings)
                 })
             } else {
-                iced::event::listen_with(|event, _, _| {
-                    match crate::modals::settings::key_event(event, true)? {
-                        crate::modals::settings::SettingsMessage::Record(_) => None,
-                        msg => Some(Message::Settings(msg)),
-                    }
+                iced::event::listen_with(|event, _, _| match key_event(event, true)? {
+                    SettingsMessage::Record(_) => None,
+                    msg => Some(Message::Settings(msg)),
                 })
             }
         } else {
@@ -763,8 +761,7 @@ impl App {
                 self.settings.keymap_overrides.clone(),
             ))
             .filter_map(|((vegas, bindings), (event, status, window))| {
-                if let Some(crate::modals::settings::SettingsMessage::Record(chord)) =
-                    crate::modals::settings::key_event(event.clone(), false)
+                if let Some(SettingsMessage::Record(chord)) = key_event(event.clone(), false)
                     && let Some(mapped) = update::custom_shortcut(&chord, vegas, &bindings)
                 {
                     return mapped;

@@ -276,9 +276,7 @@ impl FrameCache {
             return;
         }
         let size = frame_payload_bytes(&frame);
-        if let Some(index) = self.map.get(&key).copied() {
-            self.remove_entry(index, false);
-        }
+        self.remove(&key);
         if self.config.max_bytes > 0 && size > self.config.max_bytes {
             return;
         }
@@ -317,9 +315,7 @@ impl FrameCache {
             .cloned()
             .collect();
         for key in keys {
-            if let Some(index) = self.map.get(&key).copied() {
-                self.remove_entry(index, false);
-            }
+            self.remove(&key);
         }
     }
 
@@ -449,6 +445,8 @@ fn frame_payload_bytes(frame: &VideoFrame) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use super::FramePtsIndex;
+    use super::SourceFingerprint;
     use super::{FrameCache, FrameCacheConfig};
     use crate::contract::{Plane, VideoFrame};
     use kerframe_core::{AssetId, ColorMetadata, PixelFormat};
@@ -490,17 +488,15 @@ mod tests {
     fn lazy_index_applies_to_existing_frames_and_survives_unindexed_writes()
     -> Result<(), crate::MediaError> {
         let mut cache = FrameCache::new(FrameCacheConfig::new(3, 0));
-        let source = super::SourceFingerprint {
+        let source = SourceFingerprint {
             path: "clip.mkv".into(),
             size: 12,
             mtime_ns: 1,
             dev: 1,
             ino: 1,
         };
-        let index = std::sync::Arc::new(super::FramePtsIndex::test_index(vec![
-            (0, true),
-            (33_367, false),
-        ])?);
+        let index =
+            std::sync::Arc::new(FramePtsIndex::test_index(vec![(0, true), (33_367, false)])?);
         cache.insert_file(&key("a", 0), frame(1), &source, None);
         cache.insert_file(&key("a", 33_367), frame(2), &source, None);
         assert!(cache.candidate(&AssetId::from("a"), 33_365).is_none());

@@ -45,6 +45,14 @@ pub fn is_image_path(path: &Path) -> bool {
 }
 
 /// Returns true when the asset is not marked [`AssetStatus::MissingMedia`].
+pub(crate) fn resolve_asset_or_offline(
+    asset: &Asset,
+    project_dir: Option<&Path>,
+) -> Result<PathBuf, MediaError> {
+    resolve_asset_file_in(asset, project_dir)
+        .ok_or_else(|| MediaError::AssetOffline(asset.id.clone()))
+}
+
 pub(crate) fn ensure_online(asset: &Asset) -> Result<(), MediaError> {
     if asset.status == AssetStatus::MissingMedia {
         return Err(MediaError::AssetOffline(asset.id.clone()));
@@ -97,9 +105,63 @@ pub(crate) struct PrintfPattern {
     pub suffix: String,
 }
 
+fn valid_frame_digits(digits: &str) -> bool {
+    (1..=12).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+impl PrintfPattern {
+    fn frame_key(&self, name: &str) -> Option<(u64, usize)> {
+        let digits = name
+            .strip_prefix(&self.prefix)?
+            .strip_suffix(&self.suffix)?;
+        // image2 permits extra digits only when the number overflows the field width.
+        if digits.len() < self.width
+            || !valid_frame_digits(digits)
+            || (digits.len() > self.width && digits.starts_with('0'))
+        {
+            return None;
+        }
+        Some((digits.parse().ok()?, digits.len()))
+    }
+}
+
+#[must_use]
+pub fn first_sequence_frame(pattern: &Path) -> Option<PathBuf> {
+    let file_name = pattern.file_name()?.to_str()?;
+    let pattern_spec = parse_printf_pattern(file_name)?;
+    let directory = parent_dir(pattern);
+
+    // Deterministic key: (frame number, digit length). Two files with the same prefix/suffix,
+    // numeric value and digit length necessarily have identical names, so no further tie-break
+    // field is needed and directory iteration order cannot affect the result.
+    let mut best: Option<(u64, usize, PathBuf)> = None;
+    for entry in std::fs::read_dir(directory).ok()?.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(candidate_key) = pattern_spec.frame_key(name) else {
+            continue;
+        };
+        let is_better = best
+            .as_ref()
+            .is_none_or(|(best_number, best_len, _)| candidate_key < (*best_number, *best_len));
+        if !is_better {
+            continue;
+        }
+        // Only stat entries that would actually replace the current best candidate.
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        best = Some((candidate_key.0, candidate_key.1, path));
+    }
+    best.map(|(_, _, path)| path)
+}
+
 /// Parses the file-name portion of a printf-style frame pattern such as `frame_%04d.png`.
 ///
-/// Mirrors `kerframe-core::persistence::parse_sequence_pattern` exactly: `%d`, `%Nd` and `%0Nd`
+/// Accepts `%d`, `%Nd` and `%0Nd`
 /// with `1 <= N <= 12`; `%%` decodes to a literal `%` in prefix/suffix; a lone `%` that is not a
 /// conversion is tolerated before the real conversion; invalid widths such as `%0d`, `%00d`,
 /// `%004d`, `%13d`, `%013d` or `%100d` are rejected. A second conversion in the suffix is
@@ -177,7 +239,22 @@ fn unescape_percent_literals(text: &str) -> String {
     result
 }
 
-fn parent_dir(path: &Path) -> &Path {
+#[cfg(unix)]
+pub(crate) fn sync_parent(path: &Path) {
+    if let Ok(directory) = File::open(parent_dir(path)) {
+        let _ = directory.sync_all();
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn sync_parent(_path: &Path) {}
+
+pub(crate) fn persist_temp(temp: tempfile::TempPath, path: &Path) -> Result<(), MediaError> {
+    temp.persist(path)
+        .map_err(|error| MediaError::Io(error.error))
+}
+
+pub(crate) fn parent_dir(path: &Path) -> &Path {
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
@@ -198,7 +275,7 @@ pub(crate) fn split_trailing_number(path: &Path) -> Option<(&str, &str, &str)> {
         .find(|(_, character)| !character.is_ascii_digit())
         .map_or(0, |(index, character)| index + character.len_utf8());
     let digits = stem.get(digit_start..)?;
-    if digits.is_empty() || digits.len() > 12 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+    if !valid_frame_digits(digits) {
         return None;
     }
     Some((stem.get(..digit_start)?, digits, suffix))
@@ -222,10 +299,7 @@ pub(crate) fn concrete_sequence_frames(path: &Path) -> Vec<PathBuf> {
             }
             let name = candidate.file_name()?.to_str()?;
             let middle = name.strip_prefix(prefix)?.strip_suffix(suffix)?;
-            if middle.is_empty()
-                || middle.len() > 12
-                || !middle.bytes().all(|byte| byte.is_ascii_digit())
-            {
+            if !valid_frame_digits(middle) {
                 return None;
             }
             let number = middle.parse::<u64>().ok()?;
@@ -336,21 +410,8 @@ pub fn sequence_frame_paths(path: &Path) -> Vec<PathBuf> {
             if !candidate.is_file() {
                 return None;
             }
-            let name = candidate.file_name()?.to_str()?.to_owned();
-            let middle = name
-                .strip_prefix(&pattern.prefix)?
-                .strip_suffix(&pattern.suffix)?;
-            if middle.is_empty() || middle.len() > 12 || !middle.bytes().all(|b| b.is_ascii_digit())
-            {
-                return None;
-            }
-            if middle.len() < pattern.width
-                || (middle.len() > pattern.width && middle.starts_with('0'))
-            {
-                return None;
-            }
-            let number = middle.parse::<u64>().ok()?;
-            Some((number, middle.len(), candidate))
+            let (number, len) = pattern.frame_key(candidate.file_name()?.to_str()?)?;
+            Some((number, len, candidate))
         })
         .collect();
     numbered.sort_by(|left, right| {
@@ -624,10 +685,7 @@ pub(crate) fn source_fingerprint_id(fingerprint: &SourceFingerprint) -> AssetFin
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"kerframe-asset-fingerprint-v1");
     hasher.update(fingerprint.path.as_bytes());
-    hasher.update(&fingerprint.size.to_le_bytes());
-    hasher.update(&fingerprint.mtime_ns.to_le_bytes());
-    hasher.update(&fingerprint.dev.to_le_bytes());
-    hasher.update(&fingerprint.ino.to_le_bytes());
+    fingerprint.hash_metadata(&mut hasher);
     let digest = hasher.finalize();
     let mut bytes = [0u8; 8];
     bytes.copy_from_slice(&digest.as_bytes()[..8]);
@@ -655,12 +713,21 @@ impl SourceFingerprint {
 }
 
 /// Reads filesystem metadata for `path` into a [`SourceFingerprint`].
+impl SourceFingerprint {
+    pub(crate) fn hash_metadata(&self, hasher: &mut blake3::Hasher) {
+        hasher.update(&self.size.to_le_bytes());
+        hasher.update(&self.mtime_ns.to_le_bytes());
+        hasher.update(&self.dev.to_le_bytes());
+        hasher.update(&self.ino.to_le_bytes());
+    }
+}
+
 pub(crate) fn fingerprint_file(path: &Path) -> Option<SourceFingerprint> {
     let metadata = std::fs::metadata(path).ok()?;
     Some(fingerprint_from_metadata(path, &metadata))
 }
 
-fn fingerprint_from_metadata(path: &Path, metadata: &std::fs::Metadata) -> SourceFingerprint {
+pub(crate) fn metadata_stamp(metadata: &std::fs::Metadata) -> (i64, u64, u64) {
     #[cfg(unix)]
     let (mtime_ns, dev, ino) = {
         use std::os::unix::fs::MetadataExt as _;
@@ -682,6 +749,11 @@ fn fingerprint_from_metadata(path: &Path, metadata: &std::fs::Metadata) -> Sourc
             .unwrap_or(0);
         (nanos, 0u64, 0u64)
     };
+    (mtime_ns, dev, ino)
+}
+
+fn fingerprint_from_metadata(path: &Path, metadata: &std::fs::Metadata) -> SourceFingerprint {
+    let (mtime_ns, dev, ino) = metadata_stamp(metadata);
     SourceFingerprint {
         path: path.to_string_lossy().into_owned(),
         size: metadata.len(),
@@ -693,6 +765,8 @@ fn fingerprint_from_metadata(path: &Path, metadata: &std::fs::Metadata) -> Sourc
 
 #[cfg(test)]
 mod tests {
+    use super::asset_path_candidates;
+    use super::concrete_sequence_frames;
     use super::{
         PrintfPattern, SEEK_SET, media_file_url_string, natural_cmp_names, parse_printf_pattern,
         seek_media_file, sequence_frame_paths, split_trailing_number,
@@ -860,7 +934,7 @@ mod tests {
 
     #[test]
     fn unicode_filenames_do_not_panic_in_sequence_helpers() {
-        assert!(super::concrete_sequence_frames(Path::new("фото.png")).is_empty());
+        assert!(concrete_sequence_frames(Path::new("фото.png")).is_empty());
         assert_eq!(
             split_trailing_number(Path::new("кадр1.png")),
             Some(("кадр", "1", ".png"))
@@ -977,10 +1051,10 @@ mod tests {
         );
 
         assert_eq!(
-            super::asset_path_candidates(&asset, Some(Path::new("/project"))),
+            asset_path_candidates(&asset, Some(Path::new("/project"))),
             vec![PathBuf::from("/project/clip.mp4"), fallback.clone()]
         );
-        assert_eq!(super::asset_path_candidates(&asset, None), vec![fallback]);
+        assert_eq!(asset_path_candidates(&asset, None), vec![fallback]);
         Ok(())
     }
 }

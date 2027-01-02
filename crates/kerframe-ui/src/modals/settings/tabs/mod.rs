@@ -1,3 +1,4 @@
+use super::format_field;
 mod appearance;
 mod audio;
 mod export_mcp_diag;
@@ -211,10 +212,9 @@ impl<'a> Page<'a> {
         self.push(divider(t, false));
     }
     fn field(&mut self, title: &'static str, desc: &str, keywords: &str, f: F, control: View<'a>) {
-        let reset = super::format_field(&self.defaults, f)
+        let reset = format_field(&self.defaults, f)
             .filter(|v| {
-                self.a.error(f).is_some()
-                    || super::format_field(&self.a.draft, f).as_ref() != Some(v)
+                self.a.error(f).is_some() || format_field(&self.a.draft, f).as_ref() != Some(v)
             })
             .map(|v| M::TextChanged(f, v));
         self.row(title, desc, keywords, reset, control);

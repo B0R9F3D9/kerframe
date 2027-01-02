@@ -1,5 +1,7 @@
 //! Shared compact buttons, segmented controls and tooltips.
 
+pub use crate::style::segment_container as segment;
+use iced::widget::{row, space};
 use std::time::Duration;
 
 use iced::widget::{button, container, text};
@@ -31,13 +33,7 @@ pub fn compact_button<'a, M: Clone + 'a>(
     .height(Length::Fixed(style::COMPACT_HEIGHT * s))
     .padding([0., 5. * s])
     .on_press(msg)
-    .style(move |_, status| {
-        if active {
-            style::selected(tokens, status)
-        } else {
-            button_ghost(tokens, status)
-        }
-    })
+    .style(toggle_button_style(tokens, active))
     .into()
 }
 
@@ -82,24 +78,7 @@ pub fn segment_button_enabled<'a, M: Clone + 'a>(
     msg: M,
     tip: impl Into<String>,
 ) -> Element<'a, M> {
-    let s = tokens.ui_scale;
-    let control = button(style::button_label(
-        label,
-        style::FONT_CONTROL * s,
-        Some(fonts::GEIST),
-        false,
-    ))
-    .height(Length::Fixed(style::COMPACT_HEIGHT * s))
-    .padding([0., 6. * s])
-    .on_press_maybe(enabled.then_some(msg))
-    .style(move |_, status| {
-        let status = if enabled {
-            status
-        } else {
-            button::Status::Disabled
-        };
-        style::button_segment(tokens, active, status)
-    });
+    let control = style::segment_control(tokens, label, active, enabled.then_some(msg));
     let tip = tip.into();
     if tip.is_empty() {
         control.into()
@@ -162,20 +141,6 @@ pub fn control_button<'a, M: Clone + 'a>(
 }
 
 #[must_use]
-pub fn segment<'a, M: Clone + 'a>(
-    tokens: &'a ThemeTokens,
-    items: Element<'a, M>,
-) -> Element<'a, M> {
-    container(items)
-        .padding(2. * tokens.ui_scale)
-        .style(move |_| container::Style {
-            background: Some(tokens.ui.bg_base.to_iced().into()),
-            ..style::card_surface(tokens)
-        })
-        .into()
-}
-
-#[must_use]
 pub fn owned_compact_button<'a, M: Clone + 'a>(
     tokens: &'a ThemeTokens,
     label: String,
@@ -197,13 +162,7 @@ pub fn owned_compact_button<'a, M: Clone + 'a>(
     .height(Length::Fixed(style::COMPACT_HEIGHT * s))
     .padding([0.0, 5.0 * s])
     .on_press(msg)
-    .style(move |_, status| {
-        if active {
-            style::selected(tokens, status)
-        } else {
-            button_ghost(tokens, status)
-        }
-    })
+    .style(toggle_button_style(tokens, active))
     .into()
 }
 
@@ -243,12 +202,82 @@ pub fn compact_icon<'a, M: Clone + 'a>(
     button(container(icon.view(14. * tokens.ui_scale)).center(side))
         .padding(0)
         .on_press(msg)
-        .style(move |_, status| {
-            if active {
-                style::selected(tokens, status)
-            } else {
-                button_ghost(tokens, status)
-            }
-        })
+        .style(toggle_button_style(tokens, active))
         .into()
+}
+
+fn toggle_button_style(
+    tokens: &ThemeTokens,
+    active: bool,
+) -> impl Fn(&iced::Theme, button::Status) -> button::Style + '_ {
+    move |_, status| {
+        if active {
+            style::selected(tokens, status)
+        } else {
+            button_ghost(tokens, status)
+        }
+    }
+}
+
+pub fn clear_icon_button<'a, M: Clone + 'a>(tokens: &'a ThemeTokens, message: M) -> Element<'a, M> {
+    let scale = tokens.ui_scale;
+    button(container(Icon::X.view(14. * scale)).center(28. * scale))
+        .padding(0)
+        .on_press(message)
+        .style(move |_, status| button_ghost(tokens, status))
+        .into()
+}
+
+pub fn modal_sidebar_nav_item<'a, M: Clone + 'a>(
+    t: &'a ThemeTokens,
+    label: &'a str,
+    active: bool,
+    message: M,
+    count: Option<usize>,
+) -> Element<'a, M> {
+    let s = t.ui_scale;
+    let stripe = container(space())
+        .height(16. * s)
+        .width(2. * s)
+        .style(move |_| container::Style {
+            background: active.then(|| t.ui.accent.to_iced().into()),
+            ..Default::default()
+        });
+    let mut content = row![
+        stripe,
+        text(label)
+            .size(13. * s)
+            .width(Fill)
+            .wrapping(text::Wrapping::None)
+    ];
+    if let Some(count) = count {
+        content = content.push(
+            container(
+                text(count)
+                    .size(11. * s)
+                    .color(t.ui.text_secondary.to_iced()),
+            )
+            .padding([0., 8. * s]),
+        );
+    }
+    button(
+        content
+            .spacing(9. * s)
+            .align_y(Alignment::Center)
+            .height(Fill),
+    )
+    .padding(0)
+    .height(32. * s)
+    .width(Fill)
+    .clip(true)
+    .on_press(message)
+    .style(move |_, status| {
+        let mut item = button_ghost(t, status);
+        if active {
+            item.background = Some(t.ui.bg_hover.to_iced().into());
+            item.text_color = t.ui.text_primary.to_iced();
+        }
+        item
+    })
+    .into()
 }

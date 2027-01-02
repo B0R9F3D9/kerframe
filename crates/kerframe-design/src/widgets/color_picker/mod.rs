@@ -7,7 +7,7 @@ pub mod program;
 mod view;
 
 pub use channel::{ChannelField, channel_input_id};
-pub use hsv::{Hsva, format_hex, parse_hex_rgba};
+pub use hsv::{Hsva, clamp_unit, format_hex, parse_hex_rgba};
 pub use view::{color_field_row, color_picker_card, color_swatch_trigger, popover_geometry};
 
 use iced::Rectangle;

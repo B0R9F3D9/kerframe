@@ -1,3 +1,4 @@
+use crate::app::resolve_theme_for;
 use crate::app::{App, Message};
 use iced::Task;
 use kerframe_core::frames::{CachePurgeReport, CacheScope, L3Category};
@@ -126,7 +127,7 @@ impl App {
             || old.theme_overrides != new.theme_overrides
             || (old.appearance.ui_scale - new.appearance.ui_scale).abs() > f32::EPSILON;
         if theme_changed
-            && let Some(tokens) = crate::app::resolve_theme_for(
+            && let Some(tokens) = resolve_theme_for(
                 &self.theme_registry,
                 &new.theme,
                 &new.theme_overrides,
@@ -135,9 +136,7 @@ impl App {
             && tokens != self.tokens
         {
             self.tokens = tokens;
-            if let Some(state) = self.settings_modal.as_mut() {
-                state.fit_to_window(&self.tokens, self.viewport_size);
-            }
+            self.refit_settings_modal();
             self.theme_generation = self.theme_generation.wrapping_add(1);
             self.clear_timeline_caches();
             *self.timeline_key.borrow_mut() = None;
@@ -333,8 +332,7 @@ impl App {
         };
         let action = state.text(SettingsField::KeymapAction).trim().to_owned();
         let chord = state.text(SettingsField::KeymapChord).trim().to_owned();
-        state.clear_error(SettingsField::KeymapAction);
-        state.clear_error(SettingsField::KeymapChord);
+        state.clear_keymap_errors();
         let mut invalid = false;
         if action.is_empty() {
             state.set_error(
@@ -364,8 +362,7 @@ impl App {
         if self.settings == candidate
             && let Some(state) = self.settings_modal.as_mut()
         {
-            state.clear_error(SettingsField::KeymapAction);
-            state.clear_error(SettingsField::KeymapChord);
+            state.clear_keymap_errors();
             state.keymap_search_recording = false;
             state.keymap_editing = Some(action);
         }
@@ -387,8 +384,7 @@ impl App {
                 let chord = effective_chord(&self.settings, action).unwrap_or_default();
                 state.set_text(SettingsField::KeymapChord, chord);
             }
-            state.clear_error(SettingsField::KeymapAction);
-            state.clear_error(SettingsField::KeymapChord);
+            state.clear_keymap_errors();
         }
         task
     }

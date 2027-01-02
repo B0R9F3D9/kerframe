@@ -1,5 +1,6 @@
 use super::*;
 use crate::app::EditorOptions;
+use crate::test_support::pause;
 use kerframe_core::settings::{HardwareSettings, PreviewScale as CorePreviewScale};
 use kerframe_core::{
     CanvasSettings, Clip, ClipId, Rational, TextClipData, Track, TrackId, TrackKind,
@@ -251,7 +252,7 @@ fn preview_controller_debounce_runs_without_app_messages_and_cancels_on_reset()
     assert!(!app.preview_controller.has_pending_scrub_debounce());
     assert!(!app.preview_controller.is_interactive_scrub());
     let rendered_before = renderer.rendered_count();
-    crate::test_support::pause(SCRUB_DEBOUNCE + Duration::from_millis(20));
+    pause(SCRUB_DEBOUNCE + Duration::from_millis(20));
     assert_eq!(
         renderer.rendered_count(),
         rendered_before,

@@ -24,6 +24,9 @@
 //! assert!(snapshot.timeline.tracks.is_empty());
 //! # Ok::<(), kerframe_core::CoreError>(())
 //! ```
+use crate::command::FreshInsertGroups;
+use crate::model::normalize_link_groups;
+use crate::time::TimeUs;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Deref;
 use std::sync::Arc;
@@ -525,7 +528,9 @@ impl ProjectEngine {
         if replay.is_some_and(|values| values.len() != id_suffixes.len()) {
             return Err(CoreError::validation("unused journal ID suffixes"));
         }
-        ensure_no_retired_ids_introduced(&self.retired, &self.project, &working)?;
+        let before_ids = collect_active_ids(&self.project);
+        let after_ids = collect_active_ids(&working);
+        ensure_no_retired_ids_introduced(&self.retired, &before_ids, &after_ids)?;
         let changed_entities = diff_entities(&self.project, &working);
         let mut merge_key = coalesce
             .then(|| derive_merge_key(&transaction, &self.project, &working))
@@ -551,7 +556,7 @@ impl ProjectEngine {
                 key.operation = operation;
             }
         }
-        update_retired(&mut self.retired, &self.project, &working);
+        update_retired(&mut self.retired, &before_ids, &after_ids);
         let previous = std::mem::replace(&mut self.project, working);
         self.revision = self.revision.saturating_add(1);
         let merge = merge_key.as_ref().is_some_and(|key| {
@@ -612,7 +617,7 @@ impl ProjectEngine {
         };
         let changed_entities = diff_entities(&self.project, &entry.snapshot);
         self.merge_series = None;
-        unretire_active(&mut self.retired, &entry.snapshot);
+        unretire_active(&mut self.retired, &collect_active_ids(&entry.snapshot));
         let after_snapshot = std::mem::replace(&mut self.project, entry.snapshot);
         self.revision = self.revision.saturating_add(1);
         tracing::debug!(rev = self.revision, "project_undone");
@@ -643,14 +648,15 @@ impl ProjectEngine {
         let Some(entry) = self.redo_stack.pop_back() else {
             return Err(CoreError::NothingToRedo);
         };
-        if let Err(error) =
-            ensure_no_retired_ids_introduced(&self.retired, &self.project, &entry.snapshot)
+        let before_ids = collect_active_ids(&self.project);
+        let after_ids = collect_active_ids(&entry.snapshot);
+        if let Err(error) = ensure_no_retired_ids_introduced(&self.retired, &before_ids, &after_ids)
         {
             self.redo_stack.push_back(entry);
             return Err(error);
         }
         let changed_entities = diff_entities(&self.project, &entry.snapshot);
-        update_retired(&mut self.retired, &self.project, &entry.snapshot);
+        update_retired(&mut self.retired, &before_ids, &after_ids);
         self.merge_series = None;
         let before_snapshot = std::mem::replace(&mut self.project, entry.snapshot);
         self.revision = self.revision.saturating_add(1);
@@ -741,7 +747,7 @@ impl ProjectEngine {
                 let Some(record) = self.undo_stack.pop_back() else {
                     break;
                 };
-                unretire_active(&mut self.retired, &record.snapshot);
+                unretire_active(&mut self.retired, &collect_active_ids(&record.snapshot));
                 let after_snapshot = std::mem::replace(&mut self.project, record.snapshot);
                 self.redo_stack.push_back(HistoryRecord {
                     snapshot: after_snapshot,
@@ -754,13 +760,14 @@ impl ProjectEngine {
         } else {
             let forward_steps = index + 1 - undo_len;
             let mut retired = self.retired.clone();
-            let mut current = &self.project;
+            let mut current = collect_active_ids(&self.project);
             for step in 0..forward_steps {
                 let position = redo_len - 1 - step;
                 let record = &self.redo_stack[position];
-                ensure_no_retired_ids_introduced(&retired, current, &record.snapshot)?;
-                update_retired(&mut retired, current, &record.snapshot);
-                current = &record.snapshot;
+                let next = collect_active_ids(&record.snapshot);
+                ensure_no_retired_ids_introduced(&retired, &current, &next)?;
+                update_retired(&mut retired, &current, &next);
+                current = next;
             }
             for _ in 0..forward_steps {
                 let Some(record) = self.redo_stack.pop_back() else {
@@ -1258,7 +1265,7 @@ fn execute_commands(
             .collect();
         apply_move_clips_group(&mut working, &moves)?;
     } else {
-        let mut fresh_groups = crate::command::FreshInsertGroups::default();
+        let mut fresh_groups = FreshInsertGroups::default();
         fresh_groups.reserve_commands(commands);
         let insert_links = prepare_insert_links(base, commands, &mut fresh_groups);
         let split_links = prepare_split_links(base, commands, &mut fresh_groups);
@@ -1286,7 +1293,7 @@ fn execute_commands(
                 | EditCommand::UnlinkClips { .. }
         )
     }) {
-        crate::model::normalize_link_groups(&mut working);
+        normalize_link_groups(&mut working);
     }
     working.validate()?;
     Ok(working)
@@ -1295,7 +1302,7 @@ fn execute_commands(
 fn prepare_insert_links(
     base: &Project,
     commands: &[EditCommand],
-    fresh_groups: &mut crate::command::FreshInsertGroups,
+    fresh_groups: &mut FreshInsertGroups,
 ) -> BTreeMap<usize, Option<LinkGroupId>> {
     let mut counts = BTreeMap::<LinkGroupId, usize>::new();
     for command in commands {
@@ -1344,10 +1351,10 @@ fn prepare_insert_links(
 fn prepare_split_links(
     base: &Project,
     commands: &[EditCommand],
-    fresh_groups: &mut crate::command::FreshInsertGroups,
+    fresh_groups: &mut FreshInsertGroups,
 ) -> BTreeMap<usize, LinkGroupId> {
     let mut group_members: BTreeMap<LinkGroupId, BTreeSet<ClipId>> = BTreeMap::new();
-    for timeline in std::iter::once(&base.timeline).chain(base.compounds.values()) {
+    for timeline in base.timelines() {
         for track in &timeline.tracks {
             for clip in &track.clips {
                 if let Some(group) = &clip.link_group {
@@ -1359,7 +1366,7 @@ fn prepare_split_links(
             }
         }
     }
-    let mut splits_by_clip: BTreeMap<ClipId, Vec<(crate::time::TimeUs, usize)>> = BTreeMap::new();
+    let mut splits_by_clip: BTreeMap<ClipId, Vec<(TimeUs, usize)>> = BTreeMap::new();
     for (index, command) in commands.iter().enumerate() {
         if let EditCommand::SplitClip { clip_id, at_us } = command {
             splits_by_clip
@@ -1404,7 +1411,7 @@ fn prepare_split_links(
             }
             continue;
         }
-        let mut cut_times: BTreeSet<crate::time::TimeUs> = BTreeSet::new();
+        let mut cut_times: BTreeSet<TimeUs> = BTreeSet::new();
         for id in members {
             if let Some(splits) = splits_by_clip.get(id) {
                 for &(at_us, _) in splits {
@@ -1442,7 +1449,7 @@ fn collect_active_ids(project: &Project) -> ActiveIds {
         bins: project.bins.iter().map(|bin| bin.id.clone()).collect(),
         ..ActiveIds::default()
     };
-    for timeline in std::iter::once(&project.timeline).chain(project.compounds.values()) {
+    for timeline in project.timelines() {
         ids.markers
             .extend(timeline.markers.iter().map(|marker| marker.id.clone()));
         for track in &timeline.tracks {
@@ -1460,11 +1467,9 @@ fn collect_active_ids(project: &Project) -> ActiveIds {
 
 fn ensure_no_retired_ids_introduced(
     retired: &RetiredIds,
-    before: &Project,
-    after: &Project,
+    old: &ActiveIds,
+    new: &ActiveIds,
 ) -> Result<(), CoreError> {
-    let old = collect_active_ids(before);
-    let new = collect_active_ids(after);
     for id in new.assets.difference(&old.assets) {
         if retired.assets.contains(id) {
             return Err(CoreError::DuplicateId {
@@ -1516,9 +1521,7 @@ fn ensure_no_retired_ids_introduced(
     Ok(())
 }
 
-fn update_retired(retired: &mut RetiredIds, before: &Project, after: &Project) {
-    let old = collect_active_ids(before);
-    let new = collect_active_ids(after);
+fn update_retired(retired: &mut RetiredIds, old: &ActiveIds, new: &ActiveIds) {
     retired
         .assets
         .extend(old.assets.difference(&new.assets).cloned());
@@ -1535,13 +1538,12 @@ fn update_retired(retired: &mut RetiredIds, before: &Project, after: &Project) {
     retired
         .markers
         .extend(old.markers.difference(&new.markers).cloned());
-    unretire_active(retired, after);
+    unretire_active(retired, new);
 }
 
 /// Entities restored by undo become active again and leave the retired set. Entities removed by
 /// undo were created by the undone transaction, so they are not retired and may be regenerated.
-fn unretire_active(retired: &mut RetiredIds, project: &Project) {
-    let active = collect_active_ids(project);
+fn unretire_active(retired: &mut RetiredIds, active: &ActiveIds) {
     for id in &active.assets {
         retired.assets.remove(id);
     }
@@ -1646,6 +1648,25 @@ fn diff_assets(before: &Project, after: &Project) -> Vec<AssetId> {
     changed.into_iter().collect()
 }
 
+fn changed_keys<K: Ord + Clone, V: PartialEq>(
+    before: &BTreeMap<K, V>,
+    after: &BTreeMap<K, V>,
+) -> Vec<K> {
+    let mut changed = Vec::new();
+    let mut remaining = after.iter().peekable();
+    for (key, value) in before {
+        while let Some((added, _)) = remaining.next_if(|(next, _)| *next < key) {
+            changed.push(added.clone());
+        }
+        let current = remaining.next_if(|(next, _)| *next == key);
+        if current.is_none_or(|(_, new)| new != value) {
+            changed.push(key.clone());
+        }
+    }
+    changed.extend(remaining.map(|(key, _)| key.clone()));
+    changed
+}
+
 fn diff_tracks_and_clips(before: &Project, after: &Project) -> (Vec<TrackId>, Vec<ClipId>) {
     let mut changed_tracks = BTreeSet::new();
     let mut track_ids = BTreeSet::new();
@@ -1671,15 +1692,9 @@ fn diff_tracks_and_clips(before: &Project, after: &Project) -> (Vec<TrackId>, Ve
 
     let before_clips = clip_contexts(before);
     let after_clips = clip_contexts(after);
-    let mut clip_ids = BTreeSet::new();
-    for clip_id in before_clips.keys().chain(after_clips.keys()) {
-        if before_clips.get(clip_id) != after_clips.get(clip_id) {
-            clip_ids.insert(clip_id.clone());
-        }
-    }
     (
         changed_tracks.into_iter().collect(),
-        clip_ids.into_iter().collect(),
+        changed_keys(&before_clips, &after_clips),
     )
 }
 
@@ -1704,7 +1719,7 @@ fn track_meta_equal(old: &Track, new: &Track) -> bool {
 
 fn clip_contexts(project: &Project) -> BTreeMap<ClipId, (TrackId, &Clip)> {
     let mut map = BTreeMap::new();
-    for timeline in std::iter::once(&project.timeline).chain(project.compounds.values()) {
+    for timeline in project.timelines() {
         for track in &timeline.tracks {
             for clip in &track.clips {
                 map.insert(clip.id.clone(), (track.id.clone(), clip.as_ref()));
@@ -1717,18 +1732,12 @@ fn clip_contexts(project: &Project) -> BTreeMap<ClipId, (TrackId, &Clip)> {
 fn diff_effects(before: &Project, after: &Project) -> Vec<EffectId> {
     let before_effects = effect_map(before);
     let after_effects = effect_map(after);
-    let mut changed = BTreeSet::new();
-    for effect_id in before_effects.keys().chain(after_effects.keys()) {
-        if before_effects.get(effect_id) != after_effects.get(effect_id) {
-            changed.insert(effect_id.clone());
-        }
-    }
-    changed.into_iter().collect()
+    changed_keys(&before_effects, &after_effects)
 }
 
 fn effect_map(project: &Project) -> BTreeMap<EffectId, (&ClipId, usize, &crate::effects::Effect)> {
     let mut map = BTreeMap::new();
-    for timeline in std::iter::once(&project.timeline).chain(project.compounds.values()) {
+    for timeline in project.timelines() {
         for track in &timeline.tracks {
             for clip in &track.clips {
                 for (index, effect) in clip.effects.iter().enumerate() {
@@ -1738,4 +1747,21 @@ fn effect_map(project: &Project) -> BTreeMap<EffectId, (&ClipId, usize, &crate::
         }
     }
     map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::changed_keys;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn changed_keys_merges_additions_removals_and_edits_in_order() {
+        let before = BTreeMap::from([(2, 10), (4, 20), (5, 30), (7, 40)]);
+        let after = BTreeMap::from([(1, 0), (2, 10), (3, 15), (5, 31), (8, 50)]);
+
+        let changes = changed_keys(&before, &after);
+
+        assert_eq!(changes, [1, 3, 4, 5, 7, 8]);
+        assert!(changed_keys(&before, &before).is_empty());
+    }
 }

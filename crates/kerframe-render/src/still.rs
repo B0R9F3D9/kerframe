@@ -1,8 +1,6 @@
-//! Full-resolution still-frame export (`export_still_frame`) through the shared `Compositor`.
+//! Full-resolution still-frame export (`render_still_frame`) through the shared `Compositor`.
 
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 
 use image::ExtendedColorType;
 use image::ImageEncoder;
@@ -15,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::compositor::Compositor;
 use crate::error::RenderError;
 
-/// Output image format for `export_still_frame`.
+/// Output image format for `render_still_frame`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StillFormat {
@@ -45,18 +43,6 @@ impl StillFormat {
     }
 }
 
-/// Metadata returned after an atomic still-frame write.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StillFrameResult {
-    pub path: PathBuf,
-    pub width: u32,
-    pub height: u32,
-    pub format: StillFormat,
-    pub bytes_written: u64,
-}
-
-static STILL_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
 /// Resolves the requested still format and rejects extension mismatches before rendering.
 pub fn resolve_still_format(
     path: &Path,
@@ -82,19 +68,17 @@ pub fn resolve_still_format(
     }
 }
 
-/// Renders `time_us` at full canvas resolution through `compositor` and atomically writes
+/// Renders `time_us` at full canvas resolution through `compositor` and encodes
 /// PNG (straight-alpha sRGB) or JPEG (opaque, alpha composited over black, quality 90).
-pub fn export_still_frame(
+pub fn render_still_frame(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     compositor: &Compositor,
     project: &Project,
     time_us: TimeUs,
     provider: &mut dyn FrameProvider,
-    path: &Path,
-    format: Option<StillFormat>,
-) -> Result<StillFrameResult, RenderError> {
-    let format = resolve_still_format(path, format)?;
+    format: StillFormat,
+) -> Result<Vec<u8>, RenderError> {
     let width = project.canvas.width;
     let height = project.canvas.height;
     if width == 0 || height == 0 {
@@ -110,15 +94,7 @@ pub fn export_still_frame(
             frame.width, frame.height, width, height
         )));
     }
-    let encoded = encode_still(&frame.data, width, height, format)?;
-    atomic_write(path, &encoded)?;
-    Ok(StillFrameResult {
-        path: path.to_path_buf(),
-        width,
-        height,
-        format,
-        bytes_written: encoded.len() as u64,
-    })
+    encode_still(&frame.data, width, height, format)
 }
 
 /// Encodes straight-alpha RGBA8 pixels into PNG or opaque JPEG bytes.
@@ -166,42 +142,9 @@ pub fn encode_still(
     Ok(output)
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), RenderError> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| RenderError::InvalidConfig("still frame path has no file name".to_owned()))?
-        .to_string_lossy()
-        .into_owned();
-    let sequence = STILL_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temp_path = parent.join(format!(
-        ".{file_name}.tmp-{}-{sequence}",
-        std::process::id()
-    ));
-    let write_result = (|| -> Result<(), RenderError> {
-        let mut file = std::fs::File::create(&temp_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temp_path, path)?;
-        Ok(())
-    })();
-    if write_result.is_err() {
-        let _ = std::fs::remove_file(&temp_path);
-    }
-    write_result?;
-    #[cfg(unix)]
-    let _ = std::fs::File::open(parent).and_then(|directory| directory.sync_all());
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{StillFormat, encode_still, export_still_frame, resolve_still_format};
+    use super::{StillFormat, encode_still, render_still_frame, resolve_still_format};
     use crate::{Compositor, RenderDevice, RenderError};
     use kerframe_core::frames::{FrameError, FrameProvider, FrameRequest, FrameSet};
     use kerframe_core::{CanvasSettings, Project};
@@ -266,7 +209,7 @@ mod tests {
     }
 
     #[test]
-    fn export_still_frame_renders_full_canvas_and_overwrites_atomically() {
+    fn still_images_use_full_canvas() {
         let Ok(gpu) = RenderDevice::new_headless() else {
             return;
         };
@@ -276,64 +219,31 @@ mod tests {
             height: 36,
             ..CanvasSettings::default()
         });
-        let dir = tempfile::tempdir().unwrap();
-        let png_path = dir.path().join("frame.png");
         let mut provider = NoFrames;
-        let result = export_still_frame(
-            &gpu.device,
-            &gpu.queue,
-            &compositor,
-            &project,
-            0,
-            &mut provider,
-            &png_path,
-            None,
-        )
-        .unwrap();
-        assert_eq!((result.width, result.height), (64, 36));
-        assert_eq!(result.format, StillFormat::Png);
-        assert_eq!(result.path, png_path);
-        let bytes = std::fs::read(&png_path).unwrap();
-        assert_eq!(bytes.len() as u64, result.bytes_written);
-        let decoded = image::load_from_memory(&bytes).unwrap().to_rgba8();
+        let mut render = |format| {
+            render_still_frame(
+                &gpu.device,
+                &gpu.queue,
+                &compositor,
+                &project,
+                0,
+                &mut provider,
+                format,
+            )
+        };
+
+        let png = render(StillFormat::Png).unwrap();
+        let jpeg = render(StillFormat::Jpeg).unwrap();
+
+        let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
         assert_eq!(decoded.dimensions(), (64, 36));
-        // Empty timeline renders the transparent canvas as straight-alpha RGBA.
         assert_eq!(&decoded.as_raw()[..4], &[0, 0, 0, 0]);
-
-        let jpg_path = dir.path().join("frame.jpg");
-        let result = export_still_frame(
-            &gpu.device,
-            &gpu.queue,
-            &compositor,
-            &project,
-            0,
-            &mut provider,
-            &jpg_path,
-            Some(StillFormat::Jpeg),
-        )
-        .unwrap();
-        assert_eq!(result.format, StillFormat::Jpeg);
-        assert!(result.bytes_written > 0);
-        assert!(image::load_from_memory(&std::fs::read(&jpg_path).unwrap()).is_ok());
-
-        // Mismatched explicit format must fail before replacing an existing file.
-        let before = std::fs::read(&png_path).unwrap();
-        let error = export_still_frame(
-            &gpu.device,
-            &gpu.queue,
-            &compositor,
-            &project,
-            0,
-            &mut provider,
-            &png_path,
-            Some(StillFormat::Jpeg),
+        assert_eq!(
+            image::load_from_memory(&jpeg)
+                .unwrap()
+                .to_rgb8()
+                .dimensions(),
+            (64, 36)
         );
-        assert!(error.is_err());
-        assert_eq!(std::fs::read(&png_path).unwrap(), before);
-        let entries: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        assert_eq!(entries.len(), 2, "no temp files remain: {entries:?}");
     }
 }

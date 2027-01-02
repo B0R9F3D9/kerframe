@@ -41,6 +41,7 @@ use kerframe_session::RecoveryCandidate;
 use kerframe_session::autosave::AutosaveEvent;
 use kerframe_session::control::Delivery;
 use kerframe_session::playback::transport::TransportPlaybackEvent;
+use kerframe_session::still_frame::StillFrameResult;
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -278,7 +279,7 @@ pub enum Message {
     },
     StillExportFinished {
         path: PathBuf,
-        result: Result<kerframe_render::StillFrameResult, String>,
+        result: Result<StillFrameResult, String>,
     },
     SetSafeZoneMode(SafeZoneMode),
     ToggleBypassAllFx,

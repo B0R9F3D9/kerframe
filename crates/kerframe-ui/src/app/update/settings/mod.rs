@@ -273,8 +273,7 @@ impl App {
                 state.set_text(SettingsField::KeymapChord, chord);
                 state.keymap_search_recording = false;
                 state.keymap_editing = Some(action);
-                state.clear_error(SettingsField::KeymapAction);
-                state.clear_error(SettingsField::KeymapChord);
+                state.clear_keymap_errors();
                 Task::none()
             }
             SettingsMessage::SaveKeymapOverride => self.save_keymap_override(),
@@ -284,8 +283,7 @@ impl App {
                     state.keymap_editing = None;
                     state.set_text(SettingsField::KeymapAction, String::new());
                     state.set_text(SettingsField::KeymapChord, String::new());
-                    state.clear_error(SettingsField::KeymapAction);
-                    state.clear_error(SettingsField::KeymapChord);
+                    state.clear_keymap_errors();
                 }
                 Task::none()
             }

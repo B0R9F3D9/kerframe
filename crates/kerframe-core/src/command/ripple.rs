@@ -4,7 +4,6 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use super::clip::repair_track_crossfades;
 use super::{TrimEdge, writable_track};
 use crate::error::CoreError;
 use crate::ids::{ClipId, TrackId};
@@ -40,10 +39,7 @@ pub(super) fn apply_ripple_delete_clips(
         }
         let (track_index, clip_index) = project.locate_clip(clip_id)?;
         let clip = project
-            .timeline
-            .tracks
-            .get(track_index)
-            .and_then(|track| track.clips.get(clip_index))
+            .clip(track_index, clip_index)
             .cloned()
             .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))?;
         targets.push((track_index, clip));
@@ -104,8 +100,7 @@ pub(super) fn apply_ripple_delete_clips(
     edit.validate(&project.timeline.tracks, &affected)?;
     edit.apply(&mut project.timeline.tracks, &affected)?;
     for index in touched {
-        repair_track_crossfades(project, index);
-        project.repair_track_transitions(index);
+        project.repair_track_transitions_and_crossfades(index);
     }
     Ok(())
 }
@@ -145,8 +140,7 @@ pub(super) fn apply_ripple_trim_clips(
     };
     edit.apply(&mut project.timeline.tracks, &plan.affected)?;
     for &index in &plan.affected {
-        repair_track_crossfades(project, index);
-        project.repair_track_transitions(index);
+        project.repair_track_transitions_and_crossfades(index);
     }
     Ok(())
 }
@@ -170,9 +164,7 @@ pub(super) fn apply_ripple_delete_gap(
         .ok_or_else(|| CoreError::UnknownTrack(track_id.clone()))?;
     // Locate the first clip starting at or after the requested point. A clip that strictly
     // contains `start_us` means the point is not inside a gap.
-    let next_index = track
-        .clips
-        .partition_point(|clip| clip.timeline_start < start_us);
+    let next_index = track.first_clip_starting_at_or_after(start_us);
     if let Some(previous) = next_index.checked_sub(1).and_then(|i| track.clips.get(i))
         && previous.timeline_end() > start_us
     {
@@ -219,8 +211,7 @@ pub(super) fn apply_ripple_delete_gap(
     edit.validate(&project.timeline.tracks, &affected)?;
     edit.apply(&mut project.timeline.tracks, &affected)?;
     for &index in &affected {
-        repair_track_crossfades(project, index);
-        project.repair_track_transitions(index);
+        project.repair_track_transitions_and_crossfades(index);
     }
     Ok(())
 }

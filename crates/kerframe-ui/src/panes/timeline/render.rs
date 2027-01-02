@@ -91,12 +91,7 @@ impl<'a> TimelineProgram<'a> {
                 ),
                 color.scale_alpha(0.85),
             );
-            let path = canvas::Path::new(|builder| {
-                builder.move_to(Point::new(x, top));
-                builder.line_to(Point::new(x + flag_width, top));
-                builder.line_to(Point::new(x, top + flag_height));
-                builder.close();
-            });
+            let path = draw::marker_flag(x, top, flag_width, flag_height);
             overlay.fill(&path, color);
         }
         let playhead_x = viewport.time_to_x((self.playhead)());
@@ -232,9 +227,7 @@ impl<'a> TimelineProgram<'a> {
                     let mut label = canvas::Text::from(name);
                     label.position = Point::new(visible_x0 + 12.0 * scale, clip_top + 1.5 * scale);
                     label.color = tokens.ui.text_primary.to_iced();
-                    label.size = (11.0 * scale).into();
-                    label.font = fonts::GEIST_MONO;
-                    frame.fill_text(label);
+                    draw::draw_mono_label(frame, label, scale);
                 }
             }
         }

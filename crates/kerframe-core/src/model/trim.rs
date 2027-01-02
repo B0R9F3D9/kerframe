@@ -57,11 +57,7 @@ fn trim_constant_end(
                 0
             };
             final_duration = new_duration.min(max_duration);
-            if final_duration <= 0 {
-                return Err(CoreError::validation(
-                    "trimmed clip duration must be positive",
-                ));
-            }
+            ensure_positive_duration(final_duration)?;
         }
         let total = scale_time_us(final_duration, speed)
             .ok_or_else(|| CoreError::validation("trim source range overflows"))?;
@@ -91,11 +87,7 @@ fn trim_clip_start(
             "trimmed timeline_start must be non-negative",
         ));
     }
-    if new_duration <= 0 {
-        return Err(CoreError::validation(
-            "trimmed clip duration must be positive",
-        ));
-    }
+    ensure_positive_duration(new_duration)?;
     trimmed.timeline_start = new_boundary;
     trimmed.duration = new_duration;
     match &original.time_remap {
@@ -152,9 +144,16 @@ fn trim_clip_start(
     }
     trim_clip_animations_start(trimmed, delta);
     if let Some(text) = trimmed.text_mut() {
-        let had_words = !text.words.is_empty();
-        text.words = split_words_right(&text.words, delta)?;
-        rebuild_text_from_words(text, had_words);
+        text.retain_words_after(delta)?;
+    }
+    Ok(())
+}
+
+fn ensure_positive_duration(duration: TimeUs) -> Result<(), CoreError> {
+    if duration <= 0 {
+        return Err(CoreError::validation(
+            "trimmed clip duration must be positive",
+        ));
     }
     Ok(())
 }
@@ -240,19 +239,13 @@ impl Project {
         let new_duration = new_boundary
             .checked_sub(original.timeline_start)
             .ok_or_else(|| CoreError::validation("trim range overflows"))?;
-        if new_duration <= 0 {
-            return Err(CoreError::validation(
-                "trimmed clip duration must be positive",
-            ));
-        }
+        ensure_positive_duration(new_duration)?;
         let final_duration =
             self.trim_clip_end_remap(original, trimmed, new_duration, time_dependent)?;
         trimmed.duration = final_duration;
         trim_clip_animations_end(trimmed, final_duration);
         if let Some(text) = trimmed.text_mut() {
-            let had_words = !text.words.is_empty();
-            text.words = split_words_left(&text.words, final_duration);
-            rebuild_text_from_words(text, had_words);
+            text.retain_words_before(final_duration);
         }
         Ok(())
     }
@@ -308,11 +301,7 @@ impl Project {
                     .inverse_integral_us(old_source_end)
                     .ok_or_else(|| CoreError::validation("trim source range overflows"))?;
                 final_duration = new_duration.min(max_duration);
-                if final_duration <= 0 {
-                    return Err(CoreError::validation(
-                        "trimmed clip duration must be positive",
-                    ));
-                }
+                ensure_positive_duration(final_duration)?;
             }
             let total = curve
                 .integral_us(final_duration)
@@ -337,11 +326,7 @@ impl Project {
                         .inverse_integral_us(max_source)
                         .ok_or_else(|| CoreError::validation("trim source range overflows"))?;
                     final_duration = new_duration.min(max_duration);
-                    if final_duration <= 0 {
-                        return Err(CoreError::validation(
-                            "trimmed clip duration must be positive",
-                        ));
-                    }
+                    ensure_positive_duration(final_duration)?;
                 }
             }
             trimmed.time_remap = TimeRemap::SpeedCurve {
@@ -392,10 +377,7 @@ impl Project {
     fn validate_preview_source_bounds(&self, clip: &Clip) -> Result<(), CoreError> {
         match &clip.content {
             ClipContent::Media { asset_id } => {
-                let asset = self
-                    .assets
-                    .get(asset_id)
-                    .ok_or_else(|| CoreError::UnknownAsset(asset_id.clone()))?;
+                let asset = self.asset_or_err(asset_id)?;
                 if asset.kind.is_static() {
                     if clip.source_in != 0 {
                         return Err(CoreError::validation(
@@ -456,10 +438,7 @@ impl Project {
             }
             let (track_index, clip_index) = self.locate_clip(clip_id)?;
             let clip = self
-                .timeline
-                .tracks
-                .get(track_index)
-                .and_then(|track| track.clips.get(clip_index))
+                .clip(track_index, clip_index)
                 .cloned()
                 .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))?;
             targets.push((clip_id.clone(), track_index, clip));
@@ -812,19 +791,34 @@ pub(crate) fn trim_clip_animations_end(clip: &mut Clip, new_duration_us: TimeUs)
     }
 }
 
-pub(crate) fn rebuild_text_from_words(text: &mut TextClipData, had_words: bool) {
-    if !had_words {
-        return;
+impl TextClipData {
+    fn rebuild_text_from_words(&mut self, had_words: bool) {
+        if !had_words {
+            return;
+        }
+        self.text = self
+            .words
+            .iter()
+            .map(|word| word.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
     }
-    text.text = text
-        .words
-        .iter()
-        .map(|word| word.text.as_str())
-        .collect::<Vec<_>>()
-        .join(" ");
+
+    pub(crate) fn retain_words_before(&mut self, cut: TimeUs) {
+        let had_words = !self.words.is_empty();
+        self.words = split_words_left(&self.words, cut);
+        self.rebuild_text_from_words(had_words);
+    }
+
+    pub(crate) fn retain_words_after(&mut self, cut: TimeUs) -> Result<(), CoreError> {
+        let had_words = !self.words.is_empty();
+        self.words = split_words_right(&self.words, cut)?;
+        self.rebuild_text_from_words(had_words);
+        Ok(())
+    }
 }
 
-pub(crate) fn split_words_left(words: &[WordTiming], cut: TimeUs) -> Vec<WordTiming> {
+fn split_words_left(words: &[WordTiming], cut: TimeUs) -> Vec<WordTiming> {
     words
         .iter()
         .filter_map(|word| {
@@ -841,10 +835,7 @@ pub(crate) fn split_words_left(words: &[WordTiming], cut: TimeUs) -> Vec<WordTim
         .collect()
 }
 
-pub(crate) fn split_words_right(
-    words: &[WordTiming],
-    cut: TimeUs,
-) -> Result<Vec<WordTiming>, CoreError> {
+fn split_words_right(words: &[WordTiming], cut: TimeUs) -> Result<Vec<WordTiming>, CoreError> {
     let mut result = Vec::new();
     for word in words {
         if word.end_us <= cut {
@@ -887,17 +878,19 @@ pub(crate) fn split_speed_curve(curve: &SpeedCurve, cut: TimeUs) -> (SpeedCurve,
         time_us: 0,
         speed: value,
     }];
-    right.extend(
-        curve
-            .points
-            .iter()
-            .filter(|point| point.time_us > cut)
-            .map(|point| SpeedPoint {
-                time_us: point.time_us - cut,
-                speed: point.speed,
-            }),
-    );
+    right.extend(speed_curve_tail(curve, cut));
     (SpeedCurve { points: left }, SpeedCurve { points: right })
+}
+
+fn speed_curve_tail(curve: &SpeedCurve, cut: TimeUs) -> impl Iterator<Item = SpeedPoint> {
+    curve
+        .points
+        .iter()
+        .filter(move |point| point.time_us > cut)
+        .map(move |point| SpeedPoint {
+            time_us: point.time_us - cut,
+            speed: point.speed,
+        })
 }
 
 pub(crate) fn rebase_speed_curve(curve: &SpeedCurve, delta: TimeUs) -> SpeedCurve {
@@ -910,16 +903,7 @@ pub(crate) fn rebase_speed_curve(curve: &SpeedCurve, delta: TimeUs) -> SpeedCurv
         speed: value,
     }];
     if delta > 0 {
-        points.extend(
-            curve
-                .points
-                .iter()
-                .filter(|point| point.time_us > delta)
-                .map(|point| SpeedPoint {
-                    time_us: point.time_us - delta,
-                    speed: point.speed,
-                }),
-        );
+        points.extend(speed_curve_tail(curve, delta));
     } else {
         points.extend(curve.points.iter().map(|point| SpeedPoint {
             time_us: point.time_us.saturating_sub(delta),

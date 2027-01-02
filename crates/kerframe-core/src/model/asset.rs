@@ -1,6 +1,8 @@
 //! Media assets, media bins and probe/color metadata types.
 
+use std::ffi::OsStr;
 use std::fmt;
+use std::path::Path;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
@@ -282,6 +284,14 @@ impl AssetKind {
         matches!(self, Self::Image)
     }
 
+    pub fn supports_filmstrip(self) -> bool {
+        matches!(self, Self::Video | Self::Image)
+    }
+
+    pub fn supports_audio(self) -> bool {
+        matches!(self, Self::Video | Self::Audio)
+    }
+
     pub fn is_visual(self) -> bool {
         matches!(self, Self::Video | Self::Image | Self::ImageSequence)
     }
@@ -314,6 +324,13 @@ pub struct Asset {
 }
 
 impl Asset {
+    #[must_use]
+    pub fn display_file_name(&self) -> Option<&OsStr> {
+        Path::new(&self.relative_path)
+            .file_name()
+            .or_else(|| Path::new(&self.fallback_absolute_path).file_name())
+    }
+
     pub fn new(
         id: AssetId,
         kind: AssetKind,

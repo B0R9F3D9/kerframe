@@ -800,11 +800,14 @@ pub fn fallback_shadcn_zinc() -> ThemeTokens {
 
 #[cfg(test)]
 mod tests {
+    use super::fallback_shadcn_zinc;
+    use super::mix;
     use super::{Appearance, HexColor, NEUTRAL_VIEWPORT, ThemeError, ThemeTokens};
+    use crate::theme::ThemeRegistry;
 
     #[test]
     fn validates_ui_scale_at_both_limits() {
-        let mut tokens = super::fallback_shadcn_zinc();
+        let mut tokens = fallback_shadcn_zinc();
 
         for scale in [0.5, 4.] {
             tokens.ui_scale = scale;
@@ -878,7 +881,7 @@ mod tests {
         let t: ThemeTokens = serde_json::from_value(doc.clone()).unwrap();
         assert_eq!(t.ui_scale, 1.);
         assert_eq!(t.ui.match_highlight, t.ui.accent);
-        let registry = crate::theme::ThemeRegistry::builtin();
+        let registry = ThemeRegistry::builtin();
         for id in registry.ids() {
             let theme = registry.get(id).unwrap();
             assert_ne!(theme.ui.match_highlight, theme.ui.text_primary);
@@ -892,7 +895,7 @@ mod tests {
         ] {
             assert_eq!(
                 border,
-                super::mix(HexColor::parse(color).unwrap(), t.ui.text_primary, amount)
+                mix(HexColor::parse(color).unwrap(), t.ui.text_primary, amount)
             );
         }
         doc["id"] = serde_json::json!("bad.id");

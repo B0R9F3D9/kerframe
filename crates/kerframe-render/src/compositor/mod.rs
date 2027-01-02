@@ -91,6 +91,9 @@ mod bench;
 mod encode;
 mod readback;
 
+use crate::limits::{
+    validate_buffer_size, validate_dimensions, validate_even_dimensions, validate_texture_size,
+};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
@@ -697,14 +700,7 @@ impl Compositor {
         build: impl FnOnce(u32) -> PreparedScene,
     ) -> Result<PendingFrame, RenderError> {
         self.validation.ensure_device(device)?;
-        match format {
-            OutputFormat::Rgba8 => validate_dimensions(width, height)?,
-            OutputFormat::Nv12
-            | OutputFormat::P010le
-            | OutputFormat::Yuv420p
-            | OutputFormat::Yuv422p10le
-            | OutputFormat::Planar10 => validate_even_dimensions(width, height)?,
-        }
+        format.validate_dimensions(width, height)?;
         let limits = device.limits();
         validate_project_canvas(project, &limits)?;
         validate_output_resources(device, width, height, format)?;
@@ -802,15 +798,10 @@ impl Compositor {
         height: u32,
         target_view: &wgpu::TextureView,
     ) -> Result<(), RenderError> {
-        validate_dimensions(width, height)?;
+        validate_dimensions(width, height, "render")?;
         let limits = device.limits();
         validate_project_canvas(project, &limits)?;
-        if width > limits.max_texture_dimension_2d || height > limits.max_texture_dimension_2d {
-            return Err(RenderError::InvalidConfig(format!(
-                "preview dimensions {width}x{height} exceed device max_texture_dimension_2d {}",
-                limits.max_texture_dimension_2d
-            )));
-        }
+        validate_texture_size(width, height, &limits, "preview")?;
         let target = target_view.texture();
         if target.format() != wgpu::TextureFormat::Rgba8UnormSrgb {
             return Err(RenderError::InvalidConfig(format!(
@@ -1134,15 +1125,10 @@ impl Compositor {
         surface_format: SurfaceOutputFormat,
     ) -> Result<[Vec<u8>; 2], RenderError> {
         self.validation.ensure_device(device)?;
-        validate_even_dimensions(width, height)?;
+        validate_even_dimensions(width, height, "render")?;
         let limits = device.limits();
         validate_project_canvas(project, &limits)?;
-        if width > limits.max_texture_dimension_2d || height > limits.max_texture_dimension_2d {
-            return Err(RenderError::InvalidConfig(format!(
-                "render dimensions {width}x{height} exceed device max_texture_dimension_2d {}",
-                limits.max_texture_dimension_2d
-            )));
-        }
+        validate_texture_size(width, height, &limits, "render")?;
         let (y_fmt, uv_fmt, bpe) = match surface_format {
             SurfaceOutputFormat::Nv12 => (
                 wgpu::TextureFormat::R8Unorm,
@@ -1315,27 +1301,15 @@ fn validate_output_resources(
     format: OutputFormat,
 ) -> Result<(), RenderError> {
     let limits = device.limits();
-    let max_dim = limits.max_texture_dimension_2d;
-    if width > max_dim || height > max_dim {
-        return Err(RenderError::InvalidConfig(format!(
-            "render dimensions {width}x{height} exceed device max_texture_dimension_2d {max_dim}"
-        )));
-    }
+    validate_texture_size(width, height, &limits, "render")?;
     pixel_count(width, height)?;
     let exact_bytes = format.byte_len(width, height)?;
     let aligned_bytes = align_up_4(exact_bytes)?;
-    if aligned_bytes > limits.max_buffer_size {
-        return Err(RenderError::InvalidConfig(format!(
-            "{format:?} dense output/staging buffer requires {aligned_bytes} bytes, exceeding device max_buffer_size {}",
-            limits.max_buffer_size
-        )));
-    }
-    if aligned_bytes > u64::from(limits.max_storage_buffer_binding_size) {
-        return Err(RenderError::InvalidConfig(format!(
-            "{format:?} dense output buffer requires {aligned_bytes} bytes, exceeding device max_storage_buffer_binding_size {}",
-            limits.max_storage_buffer_binding_size
-        )));
-    }
+    validate_buffer_size(
+        aligned_bytes,
+        &limits,
+        format_args!("{format:?} dense output/staging buffer"),
+    )?;
     Ok(())
 }
 
@@ -1353,23 +1327,6 @@ fn validate_project_canvas(project: &Project, limits: &wgpu::Limits) -> Result<(
             "project canvas {}x{} exceeds device max_texture_dimension_2d {max_dim}",
             canvas.width, canvas.height
         )));
-    }
-    Ok(())
-}
-
-fn validate_dimensions(width: u32, height: u32) -> Result<(), RenderError> {
-    if width == 0 || height == 0 {
-        return Err(RenderError::InvalidConfig(format!(
-            "render dimensions must be positive, got {width}x{height}"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_even_dimensions(width: u32, height: u32) -> Result<(), RenderError> {
-    validate_dimensions(width, height)?;
-    if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
-        return Err(RenderError::OddDimensions { width, height });
     }
     Ok(())
 }
@@ -1549,14 +1506,14 @@ mod tests {
     }
     #[test]
     fn dimension_validation_rejects_zero_and_odd_for_yuv() {
-        assert!(validate_dimensions(0, 180).is_err());
-        assert!(validate_dimensions(320, 0).is_err());
-        assert!(validate_dimensions(321, 181).is_ok());
+        assert!(validate_dimensions(0, 180, "render").is_err());
+        assert!(validate_dimensions(320, 0, "render").is_err());
+        assert!(validate_dimensions(321, 181, "render").is_ok());
         assert!(matches!(
-            validate_even_dimensions(321, 180),
+            validate_even_dimensions(321, 180, "render"),
             Err(RenderError::OddDimensions { .. })
         ));
-        assert!(validate_even_dimensions(320, 180).is_ok());
+        assert!(validate_even_dimensions(320, 180, "render").is_ok());
     }
 
     #[test]

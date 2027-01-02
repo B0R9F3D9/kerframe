@@ -3,6 +3,7 @@ use crate::app::tests::{ensure_test_fonts, test_app_with_project, test_renderer}
 use crate::modals::command_palette::*;
 use crate::modals::settings::tabs::keymaps;
 use crate::modals::settings::{SettingsField, SettingsTab as Tab};
+use crate::panes::browser::Event as BrowserEvent;
 use crate::protocol::Message as M;
 use iced::advanced::layout;
 use iced::advanced::widget::{Operation, Tree, operation::Focusable};
@@ -192,7 +193,7 @@ fn palette_settings_apply_without_modal_and_close_releases_results() {
         kerframe_core::settings::KeymapLayout::Vegas
     );
     assert!(a.settings_modal.is_none());
-    let _ = a.update(M::Browser(crate::panes::browser::Event::Options));
+    let _ = a.update(M::Browser(BrowserEvent::Options));
     assert!(a.browser.options_open());
     send(&mut a, Event::Toggle);
     assert!(!a.browser.options_open());

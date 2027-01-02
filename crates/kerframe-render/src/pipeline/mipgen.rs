@@ -1,5 +1,6 @@
 //! Scale-limited mip-chain generation pipeline for downscaled layers.
 
+use super::common::draw_fullscreen_triangle;
 use std::sync::Arc;
 
 use crate::error::RenderError;
@@ -149,8 +150,7 @@ impl MipgenPipeline {
                     occlusion_query_set: None,
                 });
                 pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &bind_group, &[]);
-                pass.draw(0..3, 0..1);
+                draw_fullscreen_triangle(&mut pass, &bind_group);
             }
             keep.store_bind_group(bind_group);
         }

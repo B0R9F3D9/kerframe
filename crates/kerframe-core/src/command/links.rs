@@ -44,10 +44,7 @@ fn set_link_group(
     link_group: Option<LinkGroupId>,
 ) -> Result<(), CoreError> {
     let (track_index, clip_index) = project.locate_clip(clip_id)?;
-    let clip = project
-        .track_mut(track_index)
-        .and_then(|track| track.clip_mut(clip_index))
-        .ok_or_else(|| CoreError::UnknownClip(clip_id.clone()))?;
+    let clip = project.clip_mut_or_err(track_index, clip_index, clip_id)?;
     clip.link_group = link_group;
     Ok(())
 }

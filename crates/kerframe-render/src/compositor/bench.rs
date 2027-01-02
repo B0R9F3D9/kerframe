@@ -1,5 +1,8 @@
 //! Stage-isolated frame benchmark for `kerframe bench`.
 
+use super::acquire_stage_timer_from;
+use super::encode::encode_scene_with;
+use super::recycle_stage_timer_to;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -17,8 +20,7 @@ use crate::scene::{PreparedLayer, PreparedScene, prepare_scene};
 
 use super::{
     BenchFrameTimings, BenchOutputFormat, Compositor, FramePaths, StageTimer, gpu_elapsed,
-    validate_dimensions, validate_even_dimensions, validate_output_resources,
-    validate_project_canvas,
+    validate_output_resources, validate_project_canvas,
 };
 
 struct BenchTarget {
@@ -43,14 +45,7 @@ impl BenchTarget {
             BenchOutputFormat::Yuv420p10le => OutputFormat::Planar10,
             BenchOutputFormat::Yuv422p10le => OutputFormat::Yuv422p10le,
         };
-        match format {
-            OutputFormat::Rgba8 => validate_dimensions(width, height)?,
-            OutputFormat::Nv12
-            | OutputFormat::P010le
-            | OutputFormat::Yuv420p
-            | OutputFormat::Yuv422p10le
-            | OutputFormat::Planar10 => validate_even_dimensions(width, height)?,
-        }
+        format.validate_dimensions(width, height)?;
         let limits = device.limits();
         validate_project_canvas(project, &limits)?;
         validate_output_resources(device, width, height, format)?;
@@ -159,7 +154,7 @@ impl<'a> BenchCapture<'a> {
                 .device
                 .features()
                 .contains(wgpu::Features::TIMESTAMP_QUERY))
-        .then(|| super::acquire_stage_timer_from(self.timers, self.device));
+        .then(|| acquire_stage_timer_from(self.timers, self.device));
         let upload_started = Instant::now();
         let mut keep_scene = KeepAlive::default();
         let mut scene_encoder =
@@ -168,18 +163,17 @@ impl<'a> BenchCapture<'a> {
                     label: Some("kerframe-bench-scene"),
                 });
         let queries = timer.as_ref().map(|t| &t.queries);
-        let (work_view, _work_generation, upload_copies, upload_bytes, _) =
-            super::encode::encode_scene_with(
-                self.scene,
-                self.device,
-                self.queue,
-                layers,
-                self.target.width,
-                self.target.height,
-                &mut scene_encoder,
-                queries,
-                &mut keep_scene,
-            )?;
+        let (work_view, _work_generation, upload_copies, upload_bytes, _) = encode_scene_with(
+            self.scene,
+            self.device,
+            self.queue,
+            layers,
+            self.target.width,
+            self.target.height,
+            &mut scene_encoder,
+            queries,
+            &mut keep_scene,
+        )?;
         let upload = upload_started.elapsed();
         let composite_started = Instant::now();
         let out_encoder = if timer.is_some() {
@@ -315,7 +309,7 @@ impl<'a> BenchCapture<'a> {
             }
             drop(bytes);
             timer.read.unmap();
-            super::recycle_stage_timer_to(self.timers, timer);
+            recycle_stage_timer_to(self.timers, timer);
             "gpu-timestamps (upload CPU)"
         } else {
             "cpu-wall"

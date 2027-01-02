@@ -1,6 +1,7 @@
 use super::elided;
 use crate::fonts;
 use crate::style;
+use crate::style::positive_scale;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Tree, Widget, tree};
 use iced::advanced::{Clipboard, Shell, overlay};
@@ -193,11 +194,7 @@ pub struct MenuWidth {
 impl MenuWidth {
     pub fn new(scale: f32) -> Self {
         Self {
-            scale: if scale.is_finite() && scale > 0.0 {
-                scale
-            } else {
-                1.0
-            },
+            scale: positive_scale(scale),
             max_label: 0.0,
             max_hint: 0.0,
             has_shortcuts: false,

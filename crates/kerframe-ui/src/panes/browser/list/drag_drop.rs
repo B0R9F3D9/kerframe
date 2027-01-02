@@ -1,3 +1,5 @@
+use crate::panes::timeline::TrackLayout;
+use crate::panes::timeline::geometry::apply_track_heights;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -56,7 +58,7 @@ pub(crate) struct TimelineDropTarget<'a> {
 
 impl TimelineDropTarget<'_> {
     fn viewport(&self, width: f32) -> TimelineViewport {
-        crate::panes::timeline::geometry::apply_track_heights(
+        apply_track_heights(
             &self.view.viewport(width),
             self.project,
             self.track_heights,
@@ -134,14 +136,13 @@ impl canvas::Program<Message> for DropTarget<'_> {
                 DropTargetKind::Pool => Destination::Pool,
                 DropTargetKind::Timeline(target) => {
                     let viewport = target.viewport(bounds.width);
-                    let geometry =
-                        crate::panes::timeline::TrackLayout::new(&viewport, self.tokens.ui_scale);
+                    let geometry = TrackLayout::new(&viewport, self.tokens.ui_scale);
                     let track = target
                         .project
                         .timeline
                         .tracks
                         .get(geometry.track_index_at_y(pos.y));
-                    let raw_time = viewport.x_to_time(pos.x).max(0);
+                    let raw_time = viewport.x_to_clamped_time(pos.x);
                     Destination::Timeline(
                         snap_drop_time(
                             target.project,
@@ -199,7 +200,7 @@ impl canvas::Program<Message> for DropTarget<'_> {
             }
             DropTargetKind::Timeline(target) => {
                 let viewport = target.viewport(bounds.width);
-                let layout = crate::panes::timeline::TrackLayout::new(&viewport, tokens.ui_scale);
+                let layout = TrackLayout::new(&viewport, tokens.ui_scale);
                 let index = layout.track_index_at_y(pos.y);
                 frame.fill_rectangle(
                     Point::new(0.0, layout.track_top(index)),
@@ -211,7 +212,7 @@ impl canvas::Program<Message> for DropTarget<'_> {
                     target.playhead_us,
                     &viewport,
                     bounds.width,
-                    viewport.x_to_time(pos.x).max(0),
+                    viewport.x_to_clamped_time(pos.x),
                 );
                 let guide_x = viewport.time_to_x(snapped).clamp(0.0, bounds.width);
                 frame.fill_rectangle(
@@ -219,13 +220,7 @@ impl canvas::Program<Message> for DropTarget<'_> {
                     Size::new(tokens.metrics.border_width, bounds.height),
                     color,
                 );
-                let label = match &*payload {
-                    DragPayload::Path(path) => path
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                    DragPayload::Asset(id) => id.to_string(),
-                };
+                let label = payload.display_label();
                 let mut text = canvas::Text::from(label);
                 text.position = Point::new(pos.x + 8.0, pos.y);
                 text.color = tokens.ui.text_primary.to_iced();
@@ -309,13 +304,7 @@ impl canvas::Program<Message> for DragOverlay<'_> {
             return Vec::new();
         };
         let tokens = self.tokens;
-        let label = match &*payload {
-            DragPayload::Path(path) => path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            DragPayload::Asset(id) => id.to_string(),
-        };
+        let label = payload.display_label();
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         let mut text = canvas::Text::from(label);
         text.position = Point::new(pos.x + 10.0, pos.y + 6.0);
@@ -324,5 +313,17 @@ impl canvas::Program<Message> for DragOverlay<'_> {
         text.font = fonts::GEIST_MONO;
         frame.fill_text(text);
         vec![frame.into_geometry()]
+    }
+}
+
+impl DragPayload {
+    fn display_label(&self) -> String {
+        match self {
+            Self::Path(path) => path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            Self::Asset(id) => id.to_string(),
+        }
     }
 }

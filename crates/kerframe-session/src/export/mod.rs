@@ -18,3 +18,8 @@ pub use native::{
 };
 pub use preview::PreviewEncoding;
 pub use service::ExportService;
+
+#[must_use]
+pub fn normalize_codec_option_key(key: &str) -> &str {
+    key.trim().trim_start_matches('-').trim_end_matches(":v")
+}

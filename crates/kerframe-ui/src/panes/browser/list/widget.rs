@@ -42,11 +42,7 @@ impl<'a, M: CardListModel + 'a> Widget<Message, Theme, iced::Renderer> for CardL
         let list = ListLayout::new(node.bounds(), &self.model);
         let b = list.content;
         let state = _tree.state.downcast_mut::<ListState>();
-        if state.render.get_mut().visual_key.is_none_or(|key| {
-            key.width_bits != b.width.to_bits() || key.height_bits != b.height.to_bits()
-        }) {
-            state.visible_dirty = true;
-        }
+        state.invalidate_resized(b);
         scroll_offset(&self.model, state, list.max_scroll);
         node
     }
@@ -72,11 +68,7 @@ impl<'a, M: CardListModel + 'a> Widget<Message, Theme, iced::Renderer> for CardL
         let inside = pos.is_some_and(|point| bounds.contains(point));
         scroll_offset(&self.model, state, list.max_scroll);
         let content_revision = self.revision;
-        if state.render.borrow().visual_key.is_none_or(|k| {
-            k.width_bits != bounds.width.to_bits() || k.height_bits != bounds.height.to_bits()
-        }) {
-            state.visible_dirty = true;
-        }
+        state.invalidate_resized(bounds);
         if state.content_revision != content_revision {
             state.tooltip = None;
             state.cancel_tooltip_request();
