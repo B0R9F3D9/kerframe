@@ -26,7 +26,7 @@ bash scripts/ci/sources.sh "$work" mac
 echo "Building OpenH264..."
 tar xzf "$work/openh264.tar.gz" -C "$work"
 make -C "$work/openh264-2.6.0" -j "$jobs" \
-    BUILDTYPE=Release USE_ASM=No STATIC_LDFLAGS=-lc++ PREFIX="$deps" install-static
+    BUILDTYPE=Release USE_ASM=Yes STATIC_LDFLAGS=-lc++ PREFIX="$deps" install-static
 cp "$work/openh264-2.6.0/LICENSE" "$prefix/licenses/openh264-LICENSE.txt"
 
 echo "Building libvpx..."
@@ -56,22 +56,23 @@ tar xzf "$work/dav1d.tar.gz" -C "$work"
 (
     cd "$work/dav1d-1.4.3"
     meson setup build --prefix="$deps" --buildtype=release --default-library=static \
-        -Denable_asm=false -Denable_tools=false -Denable_tests=false -Denable_docs=false
+        -Denable_asm=true -Denable_tools=false -Denable_tests=false -Denable_docs=false
     ninja -C build install
     cp COPYING "$prefix/licenses/dav1d-LICENSE.txt"
 )
 
 echo "Building SVT-AV1..."
-tar xzf "$work/svtav1.tar.gz" -C "$work"
-patch -d "$work/SVT-AV1-2.3.0" -p1 < vendor/svt-av1/macos-reference-semaphore.patch
-cmake -S "$work/SVT-AV1-2.3.0" -B "$work/svtav1-build" \
+mkdir "$work/svtav1"
+tar xf "$work/svtav1-4.0.1.tar.gz" -C "$work/svtav1" --strip-components=1
+patch -d "$work/svtav1" -p1 < vendor/svt-av1/macos-reference-semaphore.patch
+cmake -S "$work/svtav1" -B "$work/svtav1-build" \
     -DCMAKE_INSTALL_PREFIX="$deps" -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_INSTALL_INCLUDEDIR=include \
     -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF -DBUILD_APPS=OFF \
     -DSVT_AV1_LTO=OFF
 cmake --build "$work/svtav1-build" --parallel "$jobs"
 cmake --install "$work/svtav1-build"
-cp "$work/SVT-AV1-2.3.0/LICENSE.md" "$prefix/licenses/svt-av1-LICENSE.txt"
-cp "$work/SVT-AV1-2.3.0/LICENSE-BSD2.md" "$prefix/licenses/svt-av1-LICENSE-BSD2.txt"
+cp "$work/svtav1/LICENSE.md" "$prefix/licenses/svt-av1-LICENSE.txt"
+cp "$work/svtav1/LICENSE-BSD2.md" "$prefix/licenses/svt-av1-LICENSE-BSD2.txt"
 
 for lib in x264 x265 rubberband vidstab; do
     mkdir "$work/$lib"
@@ -107,8 +108,8 @@ cmake --install "$work/stabilize"
 cp "$work/vidstab/LICENSE" "$prefix/licenses/vidstab-LICENSE.txt"
 
 echo "Building FFmpeg..."
-tar xzf "$work/ffmpeg.tar.xz" -C "$work"
-cd "$work/ffmpeg-8.0.1"
+tar xf "$work/ffmpeg-27b8d1a017.tar.gz" -C "$work"
+cd "$work/FFmpeg-27b8d1a017"
 PKG_CONFIG_LIBDIR="$deps/lib/pkgconfig" PKG_CONFIG_PATH="" \
 ./configure --prefix="$prefix" --enable-shared --disable-static --disable-doc \
     --disable-autodetect --pkg-config-flags="--static" \
@@ -129,9 +130,11 @@ for format in yuv420p yuv420p10le; do
     else
         rate=(-crf 30)
     fi
-    "$prefix/bin/ffmpeg" -v error -f lavfi -i color=size=576x1024:rate=30 -frames:v 3 \
-        -c:v libsvtav1 -preset 8 -pix_fmt "$format" "${rate[@]}" "$work/$format.mp4"
-    "$prefix/bin/ffmpeg" -v error -xerror -i "$work/$format.mp4" -f null -
+    for attempt in 1 2 3 4; do
+        "$prefix/bin/ffmpeg" -v error -f lavfi -i color=size=576x1024:rate=30 -frames:v 3 \
+            -c:v libsvtav1 -preset 8 -pix_fmt "$format" "${rate[@]}" "$work/$format-$attempt.mp4"
+        "$prefix/bin/ffmpeg" -v error -xerror -c:v libdav1d -i "$work/$format-$attempt.mp4" -f null -
+    done
 done
 for encoder in libx264 libx265; do
     "$prefix/bin/ffmpeg" -v error -f lavfi -i color=size=64x64 -frames:v 1 \

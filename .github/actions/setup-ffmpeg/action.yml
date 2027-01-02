@@ -52,7 +52,7 @@ runs:
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/ffmpeg8
-        key: ffmpeg8-linux-gpl-8.0.1-20260228 # keep in sync with scripts/setup-ffmpeg-linux.sh pins
+        key: ffmpeg8-linux-gpl-8.0.1-20260228-38f5363bef58 # keep in sync with scripts/setup-ffmpeg-linux.sh pins
 
     - name: Install FFmpeg 8 (Linux)
       if: runner.os == 'Linux' && steps.cache-ffmpeg-linux.outputs.cache-hit != 'true'
@@ -94,7 +94,7 @@ runs:
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: C:\deps\ffmpeg8
-        key: ffmpeg8-win-gpl-8.0.1-20260228 # keep in sync with scripts/setup-ffmpeg-win.ps1 pins
+        key: ffmpeg8-win-gpl-8.0.1-20260228-8b90cd275b35 # keep in sync with scripts/setup-ffmpeg-win.ps1 pins
 
     - name: Install FFmpeg 8 (Windows)
       if: runner.os == 'Windows' && steps.cache-ffmpeg-win.outputs.cache-hit != 'true'

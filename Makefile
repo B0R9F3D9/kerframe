@@ -1,10 +1,9 @@
 .DEFAULT_GOAL := help
 SHELL := /bin/sh
 
-# rsmpeg 0.18 targets FFmpeg 8.x. Use a local FFmpeg 8 install automatically when
-# present (Linux setup script, /opt/ffmpeg8, or keg-only Homebrew ffmpeg@8) so the
-# CLI and linked libraries come from one install instead of a system FFmpeg 9+.
-FFMPEG8_PREFIX ?= $(shell for d in "$$HOME/.local/share/kerframe/ffmpeg8" "$$HOME/ffmpeg8-gpl" "$$HOME/ffmpeg8" /opt/ffmpeg8 /opt/homebrew/opt/ffmpeg@8 /usr/local/opt/ffmpeg@8; do if [ -f "$$d/lib/pkgconfig/libavcodec.pc" ]; then printf '%s' "$$d"; break; fi; done)
+ifndef FFMPEG8_PREFIX
+FFMPEG8_PREFIX := $(shell scripts/pkg-config-ffmpeg8.sh --kerframe-prefix 2>/dev/null)
+endif
 UNAME_S := $(shell uname -s)
 ifneq ($(strip $(FFMPEG8_PREFIX)),)
 export PKG_CONFIG_PATH := $(FFMPEG8_PREFIX)/lib/pkgconfig$(if $(PKG_CONFIG_PATH),:$(PKG_CONFIG_PATH))

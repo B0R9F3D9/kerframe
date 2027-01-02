@@ -1,6 +1,6 @@
 --- a/Source/Lib/Globals/enc_handle.c
 +++ b/Source/Lib/Globals/enc_handle.c
-@@ -1816,3 +1816,6 @@
+@@ -1213,3 +1213,6 @@
 -    EB_CREATE_SEMAPHORE(scs->ref_buffer_available_semaphore,
 -        ref_pic_list_length,
 -        ref_pic_list_length);

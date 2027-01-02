@@ -6,8 +6,7 @@
 .DESCRIPTION
     rsmpeg 0.18 links against FFmpeg 8.x through rusty_ffmpeg 0.16.7. This script
     downloads the pinned BtbN FFmpeg-Builds GPL shared win64 archive for the
-    requested FFmpeg 8.x release line (8.0 or 8.1; never FFmpeg master, 7.x or
-    9.x), verifies the archive size and SHA-256, validates its FFmpeg artifacts,
+    FFmpeg 8.0 release line, verifies the archive size and SHA-256,
     installs it safely (staging + backup + rollback), and configures the
     following environment variables for the current session and persistently for
     the current user:
@@ -42,16 +41,7 @@
     not support ARM64 or non-Windows hosts.
 
 .PARAMETER Version
-    FFmpeg 8.x version to install. Defaults to "8.0". Accepted forms: "8"
-    (normalized to "8.0"), "8.0", "8.0.1", "8.1", "8.1.4", and other patch
-    versions within the pinned 8.0 or 8.1 release lines. PATCH VERSIONS ARE NOT
-    MATCHED EXACTLY: the requested minor line selects the pinned archive for
-    that line (8.0 -> ffmpeg-n8.0.1-66-g27b8d1a017-win64-gpl-shared-8.0.zip;
-    8.1 -> ffmpeg-n8.1.4-54-gc9f829d653-win64-gpl-shared-8.1.zip), so for example "8.1.999"
-    installs the pinned 8.1.4 archive. Non-8 majors (7.x, 9.x), unsupported
-    minor lines (for example 8.2), "master", "latest" and invalid strings are
-    rejected with an error. Existing-installation reuse also compares the 8.x
-    release line (major.minor), not the patch version.
+    Accepts 8, 8.0 or 8.0.x. All select the pinned 8.0 archive.
 
 .PARAMETER InstallDir
     Destination directory. Defaults to %LOCALAPPDATA%\kerframe\ffmpeg8 when
@@ -74,7 +64,7 @@
     powershell -ExecutionPolicy Bypass -File scripts\setup-ffmpeg-win.ps1
 
 .EXAMPLE
-    powershell -ExecutionPolicy Bypass -File scripts\setup-ffmpeg-win.ps1 -Version 8.1 -InstallDir D:\tools\ffmpeg8 -Force
+    powershell -ExecutionPolicy Bypass -File scripts\setup-ffmpeg-win.ps1 -Version 8.0 -InstallDir D:\tools\ffmpeg8 -Force
 
 .NOTES
     Run from a 64-bit Windows PowerShell 5.1 (or newer) prompt. Restart your
@@ -97,21 +87,12 @@ $ErrorActionPreference = "Stop"
 # asset, an exact byte size and a SHA-256 digest; add new 8.x lines explicitly
 # rather than falling back to rolling/master builds.
 #
-# Patch versions in -Version select a release line; they are not matched to an
-# exact archive patch (for example, -Version 8.1.999 selects the pinned 8.1.4
-# archive for line 8.1).
 $PinnedArchives = @{
     "8.0" = @{
         Tag    = "autobuild-2026-02-28-12-59"
         Asset  = "ffmpeg-n8.0.1-66-g27b8d1a017-win64-gpl-shared-8.0.zip"
         Size   = 92335263
         Sha256 = "8b90cd275b3502ba0e16ef00f3bf1844130a8340ea63831eab3398d1907b38d1"
-    }
-    "8.1" = @{
-        Tag    = "autobuild-2026-12-31-12-43"
-        Asset  = "ffmpeg-n8.1.4-54-gc9f829d653-win64-gpl-shared-8.1.zip"
-        Size   = 92843539
-        Sha256 = "db6107430089b8c09ba0b1ea90a92e866d14b86b74e7b1065103f8c37545b3c6"
     }
 }
 $ReleaseBaseUrl = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download"
@@ -341,6 +322,21 @@ function Get-InstallationProblems {
         foreach ($encoder in @("libx264", "libx265", "libsvtav1")) {
             if ($encoders.ExitCode -ne 0 -or $encoders.Output -notmatch "\s$encoder\s") {
                 $problems.Add("missing encoder $encoder")
+                continue
+            }
+            $help = Invoke-CapturedCommand $ffmpeg @("-hide_banner", "-h", "encoder=$encoder")
+            $formats = [regex]::Match($help.Output, 'Supported pixel formats:.*').Value
+            foreach ($format in @("yuv420p", "yuv420p10le", "yuv422p10le")) {
+                if ($encoder -eq "libsvtav1" -and $format -eq "yuv422p10le") { continue }
+                if ($help.ExitCode -ne 0 -or $formats -cnotmatch "\b$format\b") {
+                    $problems.Add("missing $encoder format $format")
+                }
+            }
+        }
+        $filters = Invoke-CapturedCommand $ffmpeg @("-hide_banner", "-filters")
+        foreach ($filter in @("rubberband", "vidstabdetect", "vidstabtransform")) {
+            if ($filters.ExitCode -ne 0 -or $filters.Output -cnotmatch "\s$filter\s") {
+                $problems.Add("missing filter $filter")
             }
         }
     }
@@ -735,7 +731,7 @@ try {
         $versionRaw = $Version.Trim()
     }
     if ($versionRaw.Length -eq 0) {
-        throw "Invalid -Version ''. Pass an FFmpeg 8.x release such as 8, 8.0, 8.0.1, 8.1 or 8.1.4."
+        throw "Invalid -Version ''. Pass an FFmpeg 8.x release such as 8, 8.0 or 8.0.1."
     }
     $major = 0
     $minor = 0
@@ -746,13 +742,13 @@ try {
     } else {
         $versionMatch = [regex]::Match($versionRaw, '^([0-9]+)\.([0-9]+)(?:\.([0-9]+))?$')
         if (-not $versionMatch.Success) {
-            throw "Invalid -Version '$Version'. Use an FFmpeg 8.x release such as 8 (normalized to 8.0), 8.0, 8.0.1, 8.1 or 8.1.4. 'master', 'latest' and malformed values are rejected."
+            throw "Invalid -Version '$Version'. Use an FFmpeg 8.x release such as 8 (normalized to 8.0), 8.0 or 8.0.1. 'master', 'latest' and malformed values are rejected."
         }
         $major = [int]$versionMatch.Groups[1].Value
         $minor = [int]$versionMatch.Groups[2].Value
     }
     if ($major -ne 8) {
-        throw "Unsupported FFmpeg version '$Version': major version must be 8 for rsmpeg 0.18 / rusty_ffmpeg 0.16.7 (FFmpeg 9.x, 7.x and other majors are not supported). Use 8, 8.0, 8.0.1, 8.1 or 8.1.4."
+        throw "Unsupported FFmpeg version '$Version': major version must be 8 for rsmpeg 0.18 / rusty_ffmpeg 0.16.7 (FFmpeg 9.x, 7.x and other majors are not supported). Use 8, 8.0 or 8.0.1."
     }
     $releaseLine = ("8.{0}" -f $minor)
     if (-not $PinnedArchives.ContainsKey($releaseLine)) {
@@ -895,7 +891,7 @@ try {
             if (Test-Path -LiteralPath $zipPath) {
                 Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
             }
-            throw "Failed to download '$downloadUrl' after 3 attempts: $downloadError. If this pinned BtbN archive is no longer published, try another supported FFmpeg 8.x release line with -Version (for example -Version 8.1)."
+            throw "Failed to download '$downloadUrl' after 3 attempts: $downloadError."
         }
 
         # Verify exact size and SHA-256 before trusting or extracting the archive.
