@@ -786,6 +786,7 @@ pub fn ffmpeg_runtime_info() -> FfmpegRuntimeInfo {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::probe_encoders_with_timeout;
     use crate::probe::encoders::detect_encoder_candidate;
     use std::collections::BTreeSet;

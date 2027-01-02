@@ -20,7 +20,7 @@ pub(crate) struct WorkerPool {
 impl WorkerPool {
     pub(crate) fn spawn(name: &'static str, threads: usize, capacity: usize) -> Self {
         let (sender, receiver) = crossbeam_channel::bounded::<WorkerJob>(capacity);
-        for index in 0..threads {
+        for index in 0..threads.max(1) {
             let jobs = receiver.clone();
             if let Err(error) = thread::Builder::new()
                 .name(format!("kerframe-{name}-{index}"))

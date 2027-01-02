@@ -742,6 +742,7 @@ fn is_hwaccel_format(format: ffi::AVPixelFormat) -> bool {
     any(target_os = "macos", target_os = "windows", target_os = "linux")
 ))]
 mod tests {
+    #[cfg(target_os = "linux")]
     use super::shared_library_loadable;
     use super::{HwDecodeLimiter, base_context, pick_format, resolve_hw_policy};
     use kerframe_core::settings::{HardwareSettings, HwDecodeBackend, HwDecodePolicy};

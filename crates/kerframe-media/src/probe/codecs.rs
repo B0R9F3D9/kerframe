@@ -502,6 +502,7 @@ fn write_cache(
 mod tests {
     use super::cached_or_probe_cancellable;
     use super::preload_codec_cache;
+    #[cfg(unix)]
     use super::spawn_codec_probe;
     use crate::probe::encoders::detect_encoders;
     use crate::probe::encoders::encoder_candidate_ids;

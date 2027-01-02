@@ -129,10 +129,7 @@ impl PrintfPattern {
 pub fn first_sequence_frame(pattern: &Path) -> Option<PathBuf> {
     let file_name = pattern.file_name()?.to_str()?;
     let pattern_spec = parse_printf_pattern(file_name)?;
-    let directory = pattern
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let directory = parent_dir(pattern);
 
     // Deterministic key: (frame number, digit length). Two files with the same prefix/suffix,
     // numeric value and digit length necessarily have identical names, so no further tie-break

@@ -283,6 +283,7 @@ pub fn available_disk_space(_path: &Path) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::available_bytes;
     #[cfg(unix)]
     use super::available_disk_space;
