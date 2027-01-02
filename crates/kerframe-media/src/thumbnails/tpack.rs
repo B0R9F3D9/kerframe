@@ -787,7 +787,7 @@ impl BatchTileStore {
 
 fn validate_batch_request(request: &ThumbnailBatchRequest) -> Result<BatchSourceInfo, MediaError> {
     ensure_online(&request.asset)?;
-    if !matches!(request.asset.kind, AssetKind::Video | AssetKind::Image) {
+    if !request.asset.kind.supports_filmstrip() {
         return Err(MediaError::Unsupported(format!(
             "asset {} ({:?}) has no video thumbnails",
             request.asset.id, request.asset.kind

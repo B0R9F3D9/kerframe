@@ -43,6 +43,14 @@ pub struct FrameRing {
     pub len: u8,
 }
 
+impl FrameRing {
+    #[must_use]
+    pub fn latest_sample(&self) -> FrameTimingSample {
+        let size = self.samples.len();
+        self.samples[(usize::from(self.head) + size - 1) % size]
+    }
+}
+
 const _: fn() = || {
     fn assert_copy<T: Copy>() {}
     assert_copy::<FrameRing>();

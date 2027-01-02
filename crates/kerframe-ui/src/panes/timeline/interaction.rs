@@ -1,3 +1,4 @@
+use kerframe_core::EditCommand;
 use std::collections::BTreeSet;
 
 use iced::mouse::ScrollDelta;
@@ -480,7 +481,7 @@ impl<'a> TimelineProgram<'a> {
         } else {
             vec![drag.clip_id.clone()]
         };
-        let cmd = kerframe_core::EditCommand::DuplicateClips {
+        let cmd = EditCommand::DuplicateClips {
             clip_ids: ids,
             delta_us: candidate.timeline_start - drag.source_start,
             target_track_offset: index as i32 - drag.source_track_index as i32,
@@ -511,7 +512,7 @@ impl<'a> TimelineProgram<'a> {
                 drag.group_ids
                     .iter()
                     .cloned()
-                    .map(|clip_id| kerframe_core::EditCommand::RemoveClip { clip_id }),
+                    .map(|clip_id| EditCommand::RemoveClip { clip_id }),
             );
         }
         let mut valid = true;
@@ -544,12 +545,12 @@ impl<'a> TimelineProgram<'a> {
             if overwrite {
                 let mut copy = clip.clone();
                 copy.timeline_start = new_start;
-                commands.push(kerframe_core::EditCommand::OverwriteClip {
+                commands.push(EditCommand::OverwriteClip {
                     track_id: target_track.id.clone(),
                     clip: Box::new(copy),
                 });
             } else {
-                commands.push(kerframe_core::EditCommand::MoveClip {
+                commands.push(EditCommand::MoveClip {
                     clip_id: id.clone(),
                     target_track_id: target_track.id.clone(),
                     timeline_start: new_start,
@@ -560,6 +561,14 @@ impl<'a> TimelineProgram<'a> {
             self.cancel_move_drag(drag, true);
             return canvas::Action::request_redraw().and_capture();
         }
+        self.release_move_with_commands(drag, commands)
+    }
+
+    fn release_move_with_commands<Message: TimelineMessage>(
+        &self,
+        drag: &ClipDrag,
+        commands: Vec<EditCommand>,
+    ) -> canvas::Action<Message> {
         let Some(message) = Message::move_clips(drag.base_identity, drag.base_revision, commands)
         else {
             self.cancel_move_drag(drag, true);
@@ -583,21 +592,15 @@ impl<'a> TimelineProgram<'a> {
         let mut copy = clip.clone();
         copy.timeline_start = candidate.timeline_start;
         let commands = vec![
-            kerframe_core::EditCommand::RemoveClip {
+            EditCommand::RemoveClip {
                 clip_id: drag.clip_id.clone(),
             },
-            kerframe_core::EditCommand::OverwriteClip {
+            EditCommand::OverwriteClip {
                 track_id: target_track_id.clone(),
                 clip: Box::new(copy),
             },
         ];
-        let Some(message) = Message::move_clips(drag.base_identity, drag.base_revision, commands)
-        else {
-            self.cancel_move_drag(drag, true);
-            return canvas::Action::capture();
-        };
-        self.cancel_move_drag(drag, false);
-        canvas::Action::publish(message).and_capture()
+        self.release_move_with_commands(drag, commands)
     }
 
     pub(crate) fn pan_action<M: TimelineMessage>(dx: f32, width: f32) -> canvas::Action<M> {

@@ -3,9 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use kerframe_core::{
-    Clip, ClipId, Project, Rational, TimeUs, Track, TrackId, TrackKind, round_i128,
-};
+use kerframe_core::{Clip, ClipId, Project, Rational, TimeUs, Track, TrackId, TrackKind};
 use thiserror::Error;
 
 pub use crate::protocol::ui_layout::{DEFAULT_TRACK_HEIGHT, RULER_HEIGHT};
@@ -593,29 +591,7 @@ pub enum TimelineHit<'a> {
 /// Computes the nearest rounded frame boundary of the project in absolute time.
 #[must_use]
 pub fn nearest_frame_boundary_us(fps: Rational, time_us: TimeUs) -> TimeUs {
-    if !fps.is_valid() {
-        return time_us.max(0);
-    }
-    let time_us = time_us.max(0);
-    let approx = round_i128(
-        i128::from(time_us) * i128::from(fps.num),
-        i128::from(fps.den) * 1_000_000,
-    )
-    .clamp(0, i128::from(i64::MAX)) as i64;
-    let mut best_boundary = fps.frame_to_us_round(approx).max(0);
-    let mut best_distance = (i128::from(best_boundary) - i128::from(time_us)).abs();
-    for candidate in [approx.saturating_sub(1), approx.saturating_add(1)] {
-        if candidate < 0 {
-            continue;
-        }
-        let boundary = fps.frame_to_us_round(candidate).max(0);
-        let distance = (i128::from(boundary) - i128::from(time_us)).abs();
-        if distance < best_distance {
-            best_boundary = boundary;
-            best_distance = distance;
-        }
-    }
-    best_boundary
+    fps.nearest_frame_boundary_us(time_us)
 }
 
 /// Hit-tests a canvas-relative pointer position against ruler, tracks and visible clip parts.

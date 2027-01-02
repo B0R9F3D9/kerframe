@@ -792,30 +792,30 @@ pub(crate) fn trim_clip_animations_end(clip: &mut Clip, new_duration_us: TimeUs)
 }
 
 impl TextClipData {
+    fn rebuild_text_from_words(&mut self, had_words: bool) {
+        if !had_words {
+            return;
+        }
+        self.text = self
+            .words
+            .iter()
+            .map(|word| word.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+
     pub(crate) fn retain_words_before(&mut self, cut: TimeUs) {
         let had_words = !self.words.is_empty();
         self.words = split_words_left(&self.words, cut);
-        rebuild_text_from_words(self, had_words);
+        self.rebuild_text_from_words(had_words);
     }
 
     pub(crate) fn retain_words_after(&mut self, cut: TimeUs) -> Result<(), CoreError> {
         let had_words = !self.words.is_empty();
         self.words = split_words_right(&self.words, cut)?;
-        rebuild_text_from_words(self, had_words);
+        self.rebuild_text_from_words(had_words);
         Ok(())
     }
-}
-
-fn rebuild_text_from_words(text: &mut TextClipData, had_words: bool) {
-    if !had_words {
-        return;
-    }
-    text.text = text
-        .words
-        .iter()
-        .map(|word| word.text.as_str())
-        .collect::<Vec<_>>()
-        .join(" ");
 }
 
 fn split_words_left(words: &[WordTiming], cut: TimeUs) -> Vec<WordTiming> {

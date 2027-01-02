@@ -683,7 +683,7 @@ impl App {
         let ui = &self.tokens.ui;
         let t = &self.hud.snapshot;
         let ring = &t.frame.ring;
-        let x = ring.samples[(ring.head as usize + 119) % 120];
+        let x = ring.latest_sample();
         let budget = t.frame.budget_us.unwrap_or(1e6 / 60.);
         let health = if self.preview_failure().is_some() {
             ui.danger
@@ -794,8 +794,7 @@ impl App {
         bar: iced::widget::Row<'a, Message>,
         s: f32,
     ) -> Element<'a, Message> {
-        let x = self.hud.snapshot.frame.ring.samples
-            [(self.hud.snapshot.frame.ring.head as usize + 119) % 120];
+        let x = self.hud.snapshot.frame.ring.latest_sample();
         let hint = self.telemetry_hint(x);
         tooltip(
             button(container(bar).center_y(22. * s).width(Fill).clip(true))

@@ -220,13 +220,7 @@ impl canvas::Program<Message> for DropTarget<'_> {
                     Size::new(tokens.metrics.border_width, bounds.height),
                     color,
                 );
-                let label = match &*payload {
-                    DragPayload::Path(path) => path
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                    DragPayload::Asset(id) => id.to_string(),
-                };
+                let label = payload.display_label();
                 let mut text = canvas::Text::from(label);
                 text.position = Point::new(pos.x + 8.0, pos.y);
                 text.color = tokens.ui.text_primary.to_iced();
@@ -310,13 +304,7 @@ impl canvas::Program<Message> for DragOverlay<'_> {
             return Vec::new();
         };
         let tokens = self.tokens;
-        let label = match &*payload {
-            DragPayload::Path(path) => path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            DragPayload::Asset(id) => id.to_string(),
-        };
+        let label = payload.display_label();
         let mut frame = canvas::Frame::new(renderer, bounds.size());
         let mut text = canvas::Text::from(label);
         text.position = Point::new(pos.x + 10.0, pos.y + 6.0);
@@ -325,5 +313,17 @@ impl canvas::Program<Message> for DragOverlay<'_> {
         text.font = fonts::GEIST_MONO;
         frame.fill_text(text);
         vec![frame.into_geometry()]
+    }
+}
+
+impl DragPayload {
+    fn display_label(&self) -> String {
+        match self {
+            Self::Path(path) => path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            Self::Asset(id) => id.to_string(),
+        }
     }
 }

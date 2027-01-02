@@ -335,18 +335,7 @@ impl TimelineMediaState {
                 }
             }
             MediaEvent::Thumbnails { batch_id, .. } => {
-                if let Some(pending) = self.pending_thumbnails.remove(batch_id) {
-                    if let Some(cancel) = pending.cancel {
-                        cancel.cancel();
-                    }
-                    for target in pending.targets {
-                        self.pending_thumbnail_targets.remove(&(
-                            pending.asset_id.clone(),
-                            pending.generation,
-                            target,
-                        ));
-                    }
-                }
+                self.cancel_pending_batch(*batch_id);
             }
         }
     }
@@ -386,16 +375,29 @@ impl TimelineMediaState {
         }
     }
 
-    fn discard_thumbnail_batch(&mut self, batch_id: u64) {
-        if let Some(pending) = self.pending_thumbnails.remove(&batch_id) {
-            for target in pending.targets {
-                self.pending_thumbnail_targets.remove(&(
-                    pending.asset_id.clone(),
-                    pending.generation,
-                    target,
-                ));
-            }
+    fn take_thumbnail_batch(&mut self, batch_id: u64) -> Option<PendingThumbnail> {
+        let pending = self.pending_thumbnails.remove(&batch_id)?;
+        for &target in &pending.targets {
+            self.pending_thumbnail_targets.remove(&(
+                pending.asset_id.clone(),
+                pending.generation,
+                target,
+            ));
         }
+        Some(pending)
+    }
+
+    fn cancel_pending_batch(&mut self, batch_id: u64) {
+        if let Some(cancel) = self
+            .take_thumbnail_batch(batch_id)
+            .and_then(|pending| pending.cancel)
+        {
+            cancel.cancel();
+        }
+    }
+
+    fn discard_thumbnail_batch(&mut self, batch_id: u64) {
+        self.take_thumbnail_batch(batch_id);
     }
 }
 

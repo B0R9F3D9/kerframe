@@ -3,6 +3,7 @@
 use crate::commands::paste_attribute_commands;
 use crate::panes::timeline::display_order;
 use crate::panes::timeline::geometry::apply_track_heights;
+use kerframe_session::audio::AudioOutputConfig;
 use kerframe_session::playback::preview_control::InteractiveEditKind;
 mod boot;
 mod keymap;
@@ -254,6 +255,13 @@ pub struct App {
 }
 
 impl App {
+    fn apply_audio_hardware_config(&self) {
+        let config = AudioOutputConfig::from_hardware(&self.settings.hardware);
+        if config != AudioOutputConfig::default() {
+            self.transport.reconfigure_audio(config);
+        }
+    }
+
     fn refit_settings_modal(&mut self) {
         if let Some(state) = self.settings_modal.as_mut() {
             state.fit_to_window(&self.tokens, self.viewport_size);
@@ -1083,12 +1091,7 @@ impl App {
                         .unwrap_or_else(|| transport_end_us(self.snapshot.project())),
                 );
                 self.transport.attach_playback(playback);
-                let config = kerframe_session::audio::AudioOutputConfig::from_hardware(
-                    &self.settings.hardware,
-                );
-                if config != kerframe_session::audio::AudioOutputConfig::default() {
-                    self.transport.reconfigure_audio(config);
-                }
+                self.apply_audio_hardware_config();
             }
             Some(Err(error)) => {
                 self.transport

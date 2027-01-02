@@ -69,17 +69,21 @@ struct BootState {
 }
 
 impl App {
-    /// Boots state from `settings.json`, user themes and a blank project canvas.
-    #[must_use]
-    pub fn boot() -> Self {
-        let settings = kerframe_session::settings_io::load_or_default();
+    pub(super) fn load_theme_registry() -> ThemeRegistry {
         let mut registry = ThemeRegistry::builtin();
         if let Some(dir) = kerframe_design::theme::user_themes_dir() {
             for (path, error) in registry.load_user_dir(&dir) {
                 tracing::warn!(path = %path.display(), %error, "skipping user theme");
             }
         }
-        Self::from_settings(settings, registry)
+        registry
+    }
+
+    /// Boots state from `settings.json`, user themes and a blank project canvas.
+    #[must_use]
+    pub fn boot() -> Self {
+        let settings = kerframe_session::settings_io::load_or_default();
+        Self::from_settings(settings, Self::load_theme_registry())
     }
 
     /// Deterministic constructor from explicit settings and a prepared theme registry.
@@ -426,11 +430,7 @@ impl App {
         });
         app.configure_browser_busy_probe();
         app.configure_export_bridge();
-        let audio_config =
-            kerframe_session::audio::AudioOutputConfig::from_hardware(&app.settings.hardware);
-        if audio_config != kerframe_session::audio::AudioOutputConfig::default() {
-            app.transport.reconfigure_audio(audio_config);
-        }
+        app.apply_audio_hardware_config();
         if app.project_path.is_some() {
             app.notify_missing_media(None);
         }

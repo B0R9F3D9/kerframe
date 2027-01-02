@@ -292,3 +292,14 @@ pub(crate) fn inspector_empty_state<'a>(
     .width(Fill)
     .into()
 }
+
+fn cycle_index(len: usize, current: usize, forward: bool) -> Option<usize> {
+    if len <= 1 {
+        return None;
+    }
+    Some(if forward {
+        (current + 1) % len
+    } else {
+        (current + len - 1) % len
+    })
+}

@@ -8,7 +8,7 @@ use crate::ffmpeg_util::frame_raw_pts;
 use crate::ffmpeg_util::packet_is_keyframe;
 use crate::ffmpeg_util::sane_time_base;
 use crate::ffmpeg_util::stream_base_us;
-use crate::ffmpeg_util::video_stream;
+use crate::index::video_stream;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

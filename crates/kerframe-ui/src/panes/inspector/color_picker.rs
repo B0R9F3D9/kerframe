@@ -19,6 +19,10 @@ use kerframe_design::widgets::color_picker::{
 };
 use kerframe_session::playback::preview_control::{ActiveInteractiveEdit, InteractiveEditKind};
 
+fn normalized_color(project: &Project, target: &ColorPickerTarget) -> Option<Rgba> {
+    hex_color_for(project, target).map(|value| normalize_target_color(target, value))
+}
+
 impl ColorPickerTarget {
     #[must_use]
     pub(crate) fn key(&self) -> String {
@@ -292,8 +296,7 @@ fn apply_picker_color(host: &mut impl InspectorHost, hsva: Hsva, gesture: bool) 
         });
         (target, color)
     };
-    let current = hex_color_for(host.insp_snapshot().project(), &target)
-        .map(|value| normalize_target_color(&target, value));
+    let current = normalized_color(host.insp_snapshot().project(), &target);
     if current.is_some_and(|existing| same_rgba(existing, color)) {
         return false;
     }
@@ -329,8 +332,7 @@ fn finish_picker_drag(host: &mut impl InspectorHost, hsva: Hsva) {
     } else {
         final_hsva.with_alpha(1.0).to_rgba()
     });
-    let current = hex_color_for(host.insp_snapshot().project(), &target)
-        .map(|value| normalize_target_color(&target, value));
+    let current = normalized_color(host.insp_snapshot().project(), &target);
     let changed = current.is_none_or(|existing| !same_rgba(existing, final_color));
     if let Some(token) = token {
         host.insp_preview_controller()
@@ -576,8 +578,7 @@ fn picker_open(
 
 fn picker_reset(host: &mut impl InspectorHost, target: &ColorPickerTarget) -> Task<Message> {
     let color = normalize_target_color(target, target.default_color());
-    let current = hex_color_for(host.insp_snapshot().project(), target)
-        .map(|value| normalize_target_color(target, value));
+    let current = normalized_color(host.insp_snapshot().project(), target);
     if !current.is_some_and(|existing| same_rgba(existing, color))
         && let Some(command) = color_command(host.insp_snapshot().project(), target, color)
     {

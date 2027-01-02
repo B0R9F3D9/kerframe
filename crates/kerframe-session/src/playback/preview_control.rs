@@ -714,8 +714,7 @@ impl PreviewController {
         self.inner.submit_locked(&mut state);
     }
 
-    fn scrub_seek_locked(&self, state: &mut ControlState, time_us: TimeUs, moving: bool) {
-        self.inner.transport.scrub_seek(time_us);
+    fn schedule_seek_locked(&self, state: &mut ControlState, moving: bool) {
         let now = Instant::now();
         let debounce = state.scrub_debounce;
         let interactive = state.has_timer
@@ -733,24 +732,15 @@ impl PreviewController {
         self.inner.submit_locked(state);
     }
 
+    fn scrub_seek_locked(&self, state: &mut ControlState, time_us: TimeUs, moving: bool) {
+        self.inner.transport.scrub_seek(time_us);
+        self.schedule_seek_locked(state, moving);
+    }
+
     fn seek_locked(&self, state: &mut ControlState, time_us: TimeUs, moving: bool) {
         state.preroll = None;
         self.inner.transport.seek(time_us);
-        let now = Instant::now();
-        let debounce = state.scrub_debounce;
-        let interactive = state.has_timer
-            && state.scrub_downscale_enabled
-            && (moving
-                || state.interactive_scrub
-                || state
-                    .scrub_last_seek_at
-                    .is_some_and(|last| now.saturating_duration_since(last) < debounce));
-        state.scrub_last_seek_at = Some(now);
-        let generation = state.next_scrub_generation();
-        state.interactive_scrub = interactive;
-        state.deadline = interactive.then_some((generation, now + debounce));
-        self.inner.wake.notify_all();
-        self.inner.submit_locked(state);
+        self.schedule_seek_locked(state, moving);
     }
 
     /// Updates an active scrub gesture: seeks locally, enters interactive downscale and resets

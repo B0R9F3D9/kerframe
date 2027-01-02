@@ -1,6 +1,7 @@
 //! Color inspector tab: numeric ColorGrade controls and LUT selection.
 
 use super::super::InspectorHost;
+use super::cycle_index;
 use iced::widget::{column, row, text};
 use iced::{Alignment, Element, Fill};
 use kerframe_core::{AssetId, ClipId, EffectId, EffectKind, EffectParam, Project, PropertyChange};
@@ -226,14 +227,7 @@ fn color_lut_row<'a>(
     let lut_wheel = wheel_pick(
         select,
         Box::new(move |forward| {
-            if lut_for_wheel.len() <= 1 {
-                return None;
-            }
-            let next = if forward {
-                (current_index + 1) % lut_for_wheel.len()
-            } else {
-                (current_index + lut_for_wheel.len() - 1) % lut_for_wheel.len()
-            };
+            let next = cycle_index(lut_for_wheel.len(), current_index, forward)?;
             Some(Message::Property(Box::new(
                 PropertyChange::EffectLutAssetId {
                     clip_id: clip_for_wheel.clone(),

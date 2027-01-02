@@ -69,10 +69,7 @@ impl ExplorerListModel<'_> {
             ui.border_subtle,
             ui.border_strong,
         ] {
-            let packed = (u32::from(color.r) << 24)
-                | (u32::from(color.g) << 16)
-                | (u32::from(color.b) << 8)
-                | u32::from(color.a);
+            let packed = u32::from_be_bytes([color.r, color.g, color.b, color.a]);
             hash = hash.rotate_left(7) ^ u64::from(packed);
         }
         hash

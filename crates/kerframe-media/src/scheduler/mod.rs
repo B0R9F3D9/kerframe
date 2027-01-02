@@ -393,7 +393,7 @@ impl MediaScheduler {
             || request.offsets.as_slice() != [0]
             || request.stream_index.is_some()
             || request.asset.status != AssetStatus::Online
-            || !matches!(request.asset.kind, AssetKind::Video | AssetKind::Image)
+            || !request.asset.kind.supports_filmstrip()
         {
             return None;
         }

@@ -28,18 +28,7 @@ impl TimelineMediaState {
             }
         }
         for batch_id in remove {
-            if let Some(pending) = self.pending_thumbnails.remove(&batch_id) {
-                if let Some(cancel) = pending.cancel {
-                    cancel.cancel();
-                }
-                for target in pending.targets {
-                    self.pending_thumbnail_targets.remove(&(
-                        pending.asset_id.clone(),
-                        pending.generation,
-                        target,
-                    ));
-                }
-            }
+            self.cancel_pending_batch(batch_id);
         }
     }
 
@@ -69,18 +58,7 @@ impl TimelineMediaState {
             .map(|(batch_id, _)| *batch_id)
             .collect();
         for batch_id in pending_thumb_ids {
-            if let Some(pending) = self.pending_thumbnails.remove(&batch_id) {
-                if let Some(cancel) = pending.cancel {
-                    cancel.cancel();
-                }
-                for target in pending.targets {
-                    self.pending_thumbnail_targets.remove(&(
-                        pending.asset_id.clone(),
-                        pending.generation,
-                        target,
-                    ));
-                }
-            }
+            self.cancel_pending_batch(batch_id);
         }
         let pending_peak_ids: Vec<u64> = self
             .pending_peaks
@@ -238,16 +216,9 @@ impl TimelineMediaState {
         batch_id: u64,
         result: Result<kerframe_session::media::ThumbnailBatchResult, MediaError>,
     ) {
-        let Some(pending) = self.pending_thumbnails.remove(&batch_id) else {
+        let Some(pending) = self.take_thumbnail_batch(batch_id) else {
             return;
         };
-        for target in &pending.targets {
-            self.pending_thumbnail_targets.remove(&(
-                pending.asset_id.clone(),
-                pending.generation,
-                *target,
-            ));
-        }
         if pending.session != self.session {
             return;
         }

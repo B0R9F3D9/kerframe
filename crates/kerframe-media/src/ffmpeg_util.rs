@@ -1,5 +1,5 @@
 use crate::contract::MediaError;
-use crate::index::select_video_stream;
+
 use crate::util::{container_base_us, stream_start_us};
 use kerframe_core::export::ExportPixelFormat;
 use rsmpeg::avformat::AVStreamRef;
@@ -52,19 +52,6 @@ pub(crate) fn export_pixel_format(format: ExportPixelFormat) -> ffi::AVPixelForm
         ExportPixelFormat::Yuv420p => ffi::AV_PIX_FMT_YUV420P,
         ExportPixelFormat::Yuv420p10le => ffi::AV_PIX_FMT_YUV420P10LE,
         ExportPixelFormat::Yuv422p10le => ffi::AV_PIX_FMT_YUV422P10LE,
-    }
-}
-
-pub(crate) fn video_stream<'a>(
-    streams: &'a [AVStreamRef<'a>],
-    requested: Option<u32>,
-) -> Option<&'a AVStreamRef<'a>> {
-    match requested {
-        Some(index) => streams.iter().find(|stream| {
-            u32::try_from(stream.index).ok() == Some(index)
-                && stream.codecpar().codec_type == ffi::AVMEDIA_TYPE_VIDEO
-        }),
-        None => select_video_stream(streams),
     }
 }
 

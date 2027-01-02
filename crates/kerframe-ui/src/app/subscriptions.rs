@@ -157,25 +157,40 @@ impl std::hash::Hash for TimelineMediaSubscriptionKey {
 pub(crate) type TimelineMediaEventStream =
     std::pin::Pin<Box<dyn Stream<Item = ()> + Send + 'static>>;
 
+fn service_event_stream<S: Send + Sync + 'static>(
+    service: &Arc<S>,
+    subscribe: fn(&S) -> Arc<tokio::sync::Notify>,
+    take_wake: fn(&S) -> bool,
+) -> TimelineMediaEventStream {
+    let weak = Arc::downgrade(service);
+    Box::pin(iced::futures::stream::unfold(
+        weak,
+        move |weak| async move {
+            loop {
+                let service = weak.upgrade()?;
+                let notify = subscribe(&service);
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if take_wake(&service) {
+                    drop(service);
+                    return Some(((), weak));
+                }
+                drop(service);
+                notified.await;
+            }
+        },
+    ))
+}
+
 pub(crate) fn timeline_media_event_stream(
     key: &TimelineMediaSubscriptionKey,
 ) -> TimelineMediaEventStream {
-    let weak = Arc::downgrade(&key.0);
-    Box::pin(iced::futures::stream::unfold(weak, |weak| async move {
-        loop {
-            let service = weak.upgrade()?;
-            let notify = service.subscribe_notify();
-            let notified = notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if service.take_wake() {
-                drop(service);
-                return Some(((), weak));
-            }
-            drop(service);
-            notified.await;
-        }
-    }))
+    service_event_stream(
+        &key.0,
+        TimelineMediaService::subscribe_notify,
+        TimelineMediaService::take_wake,
+    )
 }
 
 pub(crate) fn timeline_media_event_subscription(
@@ -200,22 +215,11 @@ impl std::hash::Hash for BrowserCardsSubscriptionKey {
 pub(crate) fn browser_cards_event_stream(
     key: &BrowserCardsSubscriptionKey,
 ) -> TimelineMediaEventStream {
-    let weak = Arc::downgrade(&key.0);
-    Box::pin(iced::futures::stream::unfold(weak, |weak| async move {
-        loop {
-            let service = weak.upgrade()?;
-            let notify = service.subscribe_notify();
-            let notified = notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if service.take_wake() {
-                drop(service);
-                return Some(((), weak));
-            }
-            drop(service);
-            notified.await;
-        }
-    }))
+    service_event_stream(
+        &key.0,
+        browser::BrowserCardsService::subscribe_notify,
+        browser::BrowserCardsService::take_wake,
+    )
 }
 
 pub(crate) fn browser_cards_event_subscription(
@@ -417,13 +421,7 @@ pub(crate) fn run_application(
 
 pub(crate) fn load_boot_assets() -> (Settings, ThemeRegistry) {
     let settings = kerframe_session::settings_io::load_or_default();
-    let mut registry = ThemeRegistry::builtin();
-    if let Some(dir) = kerframe_design::theme::user_themes_dir() {
-        for (path, error) in registry.load_user_dir(&dir) {
-            tracing::warn!(path = %path.display(), %error, "skipping user theme");
-        }
-    }
-    (settings, registry)
+    (settings, App::load_theme_registry())
 }
 
 /// Runs the native Kerframe editor window on the `iced_wgpu` backend.

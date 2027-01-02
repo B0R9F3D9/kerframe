@@ -64,6 +64,19 @@ pub(crate) struct IndexStream {
     pub video_delay: i32,
 }
 
+pub(crate) fn video_stream<'a>(
+    streams: &'a [AVStreamRef<'a>],
+    requested: Option<u32>,
+) -> Option<&'a AVStreamRef<'a>> {
+    match requested {
+        Some(index) => streams.iter().find(|stream| {
+            u32::try_from(stream.index).ok() == Some(index)
+                && stream.codecpar().codec_type == ffi::AVMEDIA_TYPE_VIDEO
+        }),
+        None => select_video_stream(streams),
+    }
+}
+
 /// Selects the primary visual stream consistently for probe, indexing and decoding.
 pub(crate) fn select_video_stream<'a>(
     streams: &'a [AVStreamRef<'a>],
